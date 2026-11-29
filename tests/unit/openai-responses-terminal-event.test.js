@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { FORMATS } from "../../open-sse/translator/formats.js";
-import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
+import { createSSETransformStreamWithLogger, createPassthroughStreamWithLogger } from "../../open-sse/utils/stream.js";
 
 async function runTransform(input, onStreamComplete = null) {
   const encoder = new TextEncoder();
@@ -40,7 +40,50 @@ async function runTransform(input, onStreamComplete = null) {
   return text;
 }
 
+async function runPassthrough(input, onStreamComplete = null) {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(input));
+      controller.close();
+    },
+  });
+  const output = stream.pipeThrough(createPassthroughStreamWithLogger(
+    "codex",
+    null,
+    "gpt-5.5",
+    null,
+    null,
+    onStreamComplete,
+  ));
+  const reader = output.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
 describe("OpenAI Responses streaming termination", () => {
+  it("fails a Droid/Codex passthrough stream that ends without a Responses terminal event", async () => {
+    let meta;
+    const output = await runPassthrough([
+      `event: response.created`,
+      `data: ${JSON.stringify({ type: "response.created", response: { id: "resp_test", status: "in_progress" } })}`,
+      "",
+      `event: response.output_text.delta`,
+      `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "partial" })}`,
+      "",
+    ].join("\n"), (_content, _usage, _ttft, completionMeta) => {
+      meta = completionMeta;
+    });
+
+    expect(output).toContain("event: response.failed");
+    expect(meta?.streamError).toMatchObject({ status: 502 });
+  });
+
   it("emits a response.failed event when a Responses stream closes before a terminal event", async () => {
     const output = await runTransform([
       `event: response.created`,

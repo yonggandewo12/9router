@@ -56,12 +56,13 @@ try {
     let t = {};
     try { t = row.tokens ? JSON.parse(row.tokens) : {}; } catch { t = {}; }
     const prompt = Number(t.prompt_tokens ?? t.input_tokens ?? row.promptTokens ?? 0);
-    const read = Number(t.cached_tokens ?? t.cache_read_input_tokens ?? 0);
+    const read = Number(t.cached_tokens ?? t.cache_read_input_tokens ?? t.prompt_tokens_details?.cached_tokens ?? 0);
     const write = Number(t.cache_creation_input_tokens ?? t.prompt_tokens_details?.cache_creation_tokens ?? 0);
     // A provider that never reports cache fields gives no share signal at all —
     // keep them in a separate bucket so the average isn't silently diluted.
     const reportsCache = t.cached_tokens !== undefined || t.cache_creation_input_tokens !== undefined ||
-      t.cache_read_input_tokens !== undefined || t.prompt_tokens_details?.cached_tokens !== undefined;
+      t.cache_read_input_tokens !== undefined || t.prompt_tokens_details?.cached_tokens !== undefined ||
+      t.prompt_tokens_details?.cache_creation_tokens !== undefined;
     const key = row.provider || "(unknown)";
     const acc = perProvider.get(key) || {
       provider: key, requests: 0, withCacheReport: 0, prompt: 0, read: 0, write: 0,
@@ -84,7 +85,9 @@ try {
   if (fs.existsSync(FILE)) {
     let details = [];
     try {
-      details = db.prepare(`SELECT provider, data FROM requestDetails WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT 5000`).all(since);
+      const where = "WHERE timestamp >= ?" + (providerFilter ? " AND provider = ?" : "");
+      const params = providerFilter ? [since, providerFilter] : [since];
+      details = db.prepare(`SELECT provider, data FROM requestDetails ${where} ORDER BY timestamp DESC LIMIT 5000`).all(...params);
     } catch {
       details = [];
     }

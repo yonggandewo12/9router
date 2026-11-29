@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   codebuddy: vi.fn(),
   qoder: vi.fn(),
   cursor: vi.fn(),
+  kiro: vi.fn(),
   commandcode: vi.fn(),
   proxyFetch: vi.fn(),
   refreshCn: vi.fn(),
@@ -51,6 +52,9 @@ vi.mock("open-sse/services/commandcodeModels.js", () => ({
 vi.mock("open-sse/services/cursorModels.js", () => ({
   resolveCursorModels: mocks.cursor,
 }));
+vi.mock("open-sse/services/kiroModels.js", () => ({
+  resolveKiroModels: mocks.kiro,
+}));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: mocks.proxyFetch,
 }));
@@ -66,6 +70,7 @@ beforeEach(() => {
   mocks.proxyFetch.mockResolvedValue(Response.json({ ok: true }));
   mocks.commandcode.mockResolvedValue({ models: [] });
   mocks.cursor.mockResolvedValue({ models: [] });
+  mocks.kiro.mockResolvedValue({ models: [] });
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ models: [] })));
 });
 
@@ -102,6 +107,22 @@ describe("live catalog connection-proxy wiring", () => {
 
     expect(mocks.cursor).toHaveBeenCalledTimes(1);
     expect(mocks.cursor.mock.calls[0][1]).toMatchObject({ proxyOptions: mocks.proxy });
+  });
+
+  it("threads the Kiro proxy through /v1/models", async () => {
+    mocks.connections = [{
+      id: "kiro-proxy-v1",
+      provider: "kiro",
+      isActive: true,
+      accessToken: "kiro-test",
+      providerSpecificData: { profileArn: "arn:aws:codewhisperer:us-east-1:1:profile/p" },
+    }];
+    mocks.kiro.mockResolvedValue({ models: [{ id: "auto", name: "Auto" }] });
+
+    await buildModelsList(["llm"]);
+
+    expect(mocks.kiro).toHaveBeenCalledTimes(1);
+    expect(mocks.kiro.mock.calls[0][1]).toMatchObject({ proxyOptions: mocks.proxy });
   });
 
   it("threads the CodeBuddy proxy through catalog fetch and probes in /v1/models", async () => {
@@ -188,6 +209,23 @@ describe("dashboard catalog refresh and proxy wiring", () => {
 
     expect(response.status).toBe(200);
     expect(mocks.cursor.mock.calls[0][1]).toMatchObject({ forceRefresh: true, proxyOptions: mocks.proxy });
+  });
+
+  it("threads the Kiro proxy through the dashboard catalog", async () => {
+    mocks.connection = {
+      id: "kiro-dashboard",
+      provider: "kiro",
+      accessToken: "kiro-test",
+      providerSpecificData: { profileArn: "arn:aws:codewhisperer:us-east-1:1:profile/p" },
+    };
+    mocks.kiro.mockResolvedValue({ models: [{ id: "auto", name: "Auto" }] });
+
+    const response = await GET(new Request("http://localhost/api/providers/kiro-dashboard/models"), {
+      params: Promise.resolve({ id: "kiro-dashboard" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(mocks.kiro.mock.calls[0][1]).toMatchObject({ proxyOptions: mocks.proxy });
   });
 
   it("threads the Cursor proxy through combo presets", async () => {

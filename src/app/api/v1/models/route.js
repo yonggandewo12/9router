@@ -154,11 +154,12 @@ const LIVE_MODEL_RESOLVERS = {
     }
   },
   kiro: async (conn) => {
+    const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
     const result = await resolveKiroModels({
       accessToken: conn.accessToken,
       refreshToken: conn.refreshToken,
       providerSpecificData: conn.providerSpecificData || {}
-    }, { log: console });
+    }, { log: console, proxyOptions });
     return result?.models?.length ? { models: result.models } : null;
   },
   qoder: async (conn) => resolveQoderLiveModels(conn, "qoder"),

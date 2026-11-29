@@ -233,6 +233,7 @@ export function createSSEStream(options = {}) {
   let currentOpenAIResponsesEvent = null;
   let openAIResponsesTerminalSeen = false;
   let openAIResponsesDoneSent = false;
+  let sawOpenAIResponsesEvent = false;
   let streamDoneSent = false;  // track duplicate [DONE] across transform + flush
   let streamFailed = false;
   let finalized = false;
@@ -241,6 +242,10 @@ export function createSSEStream(options = {}) {
   const releasePending = createPendingReleaser(abortSignal, (failed) => {
     trackPendingRequest(model, provider, connectionId, false, failed);
   });
+
+  if (mode === STREAM_MODE.TRANSLATE && targetFormat === FORMATS.OPENAI && sourceFormat === FORMATS.CLAUDE) {
+    state.deferClaudeTerminalForUsage = true;
+  }
 
   // Lane quirk: upstream streams thinking under the OpenRouter aliases
   // (`reasoning` / `reasoning_details[]`) instead of reasoning_content — OpenCode
@@ -313,6 +318,23 @@ export function createSSEStream(options = {}) {
     finalizeStream();
   };
 
+  const noteResponsesPassthroughEvent = (eventName, payload) => {
+    if (eventName?.startsWith("response.") || payload?.type?.startsWith("response.")) {
+      sawOpenAIResponsesEvent = true;
+    }
+    if (isOpenAIResponsesTerminalEvent(eventName, payload)) openAIResponsesTerminalSeen = true;
+  };
+
+  const appendIncompleteResponsesFailure = (controller) => {
+    if (!sawOpenAIResponsesEvent || openAIResponsesTerminalSeen) return;
+    streamError ||= { message: "Upstream Responses stream ended before a terminal event", status: 502 };
+    const failedOutput = formatIncompleteOpenAIResponsesStreamFailure();
+    reqLogger?.appendConvertedChunk?.(failedOutput);
+    controller.enqueue(sharedEncoder.encode(failedOutput));
+    openAIResponsesTerminalSeen = true;
+    sseEmittedCount++;
+  };
+
   const clientUsage = (usage) => {
     const buffered = addBufferToUsage(usage);
     if (sourceFormat === FORMATS.CLAUDE) {
@@ -373,6 +395,11 @@ export function createSSEStream(options = {}) {
 
   const emitTranslated = (item, controller) => {
     if (item === null || item === undefined) return;
+    if (item?.error && item.type !== "error") {
+      const status = Number(item.error.status) || 502;
+      failStream(controller, new Error(item.error.message || "Upstream stream failed"), status);
+      return;
+    }
     if (!hasValuableContent(item, sourceFormat)) return;
     const payload = item.event && item.data ? item.data : item;
     outputAccumulator.push(payload, sourceFormat);
@@ -439,6 +466,7 @@ export function createSSEStream(options = {}) {
         // Passthrough mode: normalize and forward
         if (mode === STREAM_MODE.PASSTHROUGH) {
           if (parsed.done) {
+            appendIncompleteResponsesFailure(controller);
             streamDoneSent = true;
             const output = "data: [DONE]\n\n";
             reqLogger?.appendConvertedChunk?.(output);
@@ -510,6 +538,7 @@ export function createSSEStream(options = {}) {
           const extracted = extractUsage(payload);
           if (extracted) usage = mergeUsage(usage, extracted);
 
+          noteResponsesPassthroughEvent(parsedEvent.event, payload);
           const responsesTerminal = isOpenAIResponsesTerminalEvent(parsedEvent.event, payload);
           const isFinishChunk = Boolean(payload.choices?.[0]?.finish_reason);
           if (isFinishChunk && !hasValidUsage(payload.usage)) {
@@ -561,6 +590,10 @@ export function createSSEStream(options = {}) {
         // For Ollama: done=true is the final chunk with finish_reason/usage, must translate
         // For other formats: done=true is the [DONE] sentinel, skip
         if (parsed && parsed.done && targetFormat !== FORMATS.OLLAMA) {
+          if (sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.OPENAI && state.claudeFinishPending) {
+            const terminal = translateResponse(targetFormat, sourceFormat, null, state);
+            for (const item of terminal || []) emitTranslated(item, controller);
+          }
           // A direct Chat-to-Responses translation can defer response.completed
           // while waiting for a usage trailer. [DONE] ends that opportunity even
           // if the upstream keeps the HTTP connection open, so finish now.
@@ -683,6 +716,7 @@ export function createSSEStream(options = {}) {
             } else if (parsedEvent?.data) {
               const payload = parsedEvent.data;
               noteInBandError(payload);
+              noteResponsesPassthroughEvent(parsedEvent.event, payload);
               outputAccumulator.push(payload, FORMATS.OPENAI);
               const extracted = extractUsage(payload);
               if (extracted) usage = mergeUsage(usage, extracted);
@@ -705,6 +739,7 @@ export function createSSEStream(options = {}) {
             }
           }
 
+          appendIncompleteResponsesFailure(controller);
           // Some clients require the OpenAI-style sentinel. Gemini-family clients
           // reject it, and an upstream sentinel is never duplicated.
           const isGeminiFamily = provider === "antigravity" || provider === "gemini" || provider === "vertex";

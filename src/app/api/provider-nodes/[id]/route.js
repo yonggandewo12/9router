@@ -74,14 +74,13 @@ export async function PUT(request, { params }) {
 
     const connections = await getProviderConnections({ provider: id });
     await Promise.all(connections.map((connection) => (
-      updateProviderConnection(connection.id, {
-        providerSpecificData: {
-          ...(connection.providerSpecificData || {}),
+      updateProviderConnection(connection.id, {}, {
+        mergeProviderSpecificData: {
           prefix: prefix.trim(),
-          apiType: node.type === "openai-compatible" ? apiType : undefined,
+          ...(node.type === "openai-compatible" ? { apiType } : {}),
           baseUrl: sanitizedBaseUrl,
           nodeName: updated.name,
-        }
+        },
       })
     )));
 

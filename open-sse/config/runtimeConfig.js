@@ -81,6 +81,9 @@ export const MEDIA_DOWNLOAD_MAX_BYTES = envMs("MEDIA_DOWNLOAD_MAX_BYTES", 20 * 1
 export const ASSEMBLYAI_TIMEOUT_MS = envMs("ASSEMBLYAI_TIMEOUT_MS", 120_000);
 export const ASSEMBLYAI_POLL_INTERVAL_MS = envMs("ASSEMBLYAI_POLL_INTERVAL_MS", 2_000);
 
+// Local-device TTS renders through short-lived OS subprocesses.
+export const LOCAL_TTS_TIMEOUT_MS = envMs("LOCAL_TTS_TIMEOUT_MS", 120_000);
+
 // How long an idle pooled socket to an upstream may be kept for reuse.
 // undici honours an advertised `Keep-Alive: timeout=` from the upstream and only
 // falls back to its own 4s default when the upstream says nothing — and none of

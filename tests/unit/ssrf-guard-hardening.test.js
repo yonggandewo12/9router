@@ -173,6 +173,8 @@ describe("fetchPublic: redirect request reconstruction", () => {
     Authorization: "Bearer test-credential",
     Cookie: "session=test-session",
     "Proxy-Authorization": "Basic test-proxy-credential",
+    "X-API-Key": "test-api-key",
+    Accept: "application/json",
     "X-Keep": "keep-me",
   };
 
@@ -245,7 +247,9 @@ describe("fetchPublic: redirect request reconstruction", () => {
     expect(nextHeaders.get("authorization")).toBeNull();
     expect(nextHeaders.get("cookie")).toBeNull();
     expect(nextHeaders.get("proxy-authorization")).toBeNull();
-    expect(nextHeaders.get("x-keep")).toBe("keep-me");
+    expect(nextHeaders.get("x-api-key")).toBeNull();
+    expect(nextHeaders.get("x-keep")).toBeNull();
+    expect(nextHeaders.get("accept")).toBe("application/json");
     expect(headers.get("authorization")).toBe("Bearer test-credential");
   });
 
@@ -266,7 +270,9 @@ describe("fetchPublic: redirect request reconstruction", () => {
     expect(headersOf(nextInit).get("authorization")).toBeNull();
     expect(headersOf(nextInit).get("cookie")).toBeNull();
     expect(headersOf(nextInit).get("proxy-authorization")).toBeNull();
-    expect(headersOf(nextInit).get("x-keep")).toBe("keep-me");
+    expect(headersOf(nextInit).get("x-api-key")).toBeNull();
+    expect(headersOf(nextInit).get("x-keep")).toBeNull();
+    expect(headersOf(nextInit).get("accept")).toBe("application/json");
   });
 
   it.each([307, 308])("cancels and rejects a non-replayable body on HTTP %s", async (status) => {

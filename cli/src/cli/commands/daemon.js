@@ -441,24 +441,49 @@ function terminateTree(pid, signal, {
   }
 }
 
-function cmdStop() {
-  const pid = readPid();
-  if (!pid || !isOurServer(pid, { pidRecordFile: pidFile })) {
-    try { fs.unlinkSync(pidFile); } catch { /* ignore */ }
-    console.log("Not running.");
+async function cmdStop(deps = {}) {
+  const stopPidFile = deps.pidFile || pidFile;
+  const lockFile = `${stopPidFile}.lock`;
+  const acquire = deps.acquireStartLock || acquireStartLock;
+  const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const ourServer = deps.isOurServer || ((pid) => isOurServer(pid, { pidRecordFile: stopPidFile }));
+  const terminate = deps.terminateTree || terminateTree;
+  const alive = deps.isAlive || isAlive;
+  const wait = deps.sleepSync || sleepSync;
+  let releaseLock = acquire(lockFile);
+  if (!releaseLock) {
+    const deadline = Date.now() + START_TIMEOUT_MS + 5000;
+    while (!releaseLock && Date.now() < deadline) {
+      await sleep(100);
+      releaseLock = acquire(lockFile);
+    }
+  }
+  if (!releaseLock) {
+    console.error("❌ Another 9Router start is still in progress. Try again shortly.");
+    return 1;
+  }
+
+  try {
+    const pid = readPid(stopPidFile);
+    if (!pid || !ourServer(pid)) {
+      try { fs.unlinkSync(stopPidFile); } catch { /* ignore */ }
+      console.log("Not running.");
+      return 0;
+    }
+    terminate(pid, "SIGTERM");
+    let deadline = Date.now() + 5000;
+    while (Date.now() < deadline && alive(pid)) wait(100);
+    if (alive(pid)) {
+      terminate(pid, "SIGKILL");
+      deadline = Date.now() + 2000;
+      while (Date.now() < deadline && alive(pid)) wait(100);
+    }
+    removePidIfOwner(stopPidFile, pid);
+    console.log(`Stopped (PID ${pid}).`);
     return 0;
+  } finally {
+    releaseLock();
   }
-  terminateTree(pid, "SIGTERM");
-  let deadline = Date.now() + 5000;
-  while (Date.now() < deadline && isAlive(pid)) sleepSync(100);
-  if (isAlive(pid)) {
-    terminateTree(pid, "SIGKILL");
-    deadline = Date.now() + 2000;
-    while (Date.now() < deadline && isAlive(pid)) sleepSync(100);
-  }
-  removePidIfOwner(pidFile, pid);
-  console.log(`Stopped (PID ${pid}).`);
-  return 0;
 }
 
 async function cmdStatus(opts) {
@@ -503,7 +528,7 @@ async function runDaemon(verb, argv, deps = {}) {
     return 0;
   }
   if (verb === "start") return cmdStart(opts, deps);
-  if (verb === "stop") return cmdStop();
+  if (verb === "stop") return cmdStop(deps);
   return cmdStatus(opts);
 }
 
@@ -511,7 +536,7 @@ module.exports = {
   runDaemon,
   __test__: {
     parseOpts, pidFile, logFile, isOurServer, terminateTree, processCommandLine,
-    cmdStart, waitReady, readPid, readPidRecord, writePidAtomic, removePidIfOwner, acquireStartLock,
+    cmdStart, cmdStop, waitReady, readPid, readPidRecord, writePidAtomic, removePidIfOwner, acquireStartLock,
     commandHasExactPath, processStartToken,
   },
 };

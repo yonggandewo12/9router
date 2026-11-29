@@ -1,4 +1,4 @@
-const { exec, spawn, execSync } = require("child_process");
+const { exec, spawn, execSync, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
@@ -133,6 +133,76 @@ function isProcessAlive(pid) {
   } catch (err) {
     return err.code === "EACCES";
   }
+}
+
+function processStartToken(pid) {
+  try {
+    if (IS_WIN) {
+      return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CreationDate | ConvertTo-Json -Compress`], {
+        encoding: "utf8", windowsHide: true, timeout: 2000,
+      }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 2000 }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function processCommandLine(pid) {
+  try {
+    if (IS_WIN) {
+      return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], {
+        encoding: "utf8", windowsHide: true, timeout: 2000,
+      }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 2000 }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function readMitmPidRecord() {
+  try {
+    const raw = fs.readFileSync(PID_FILE, "utf8").trim();
+    try {
+      const parsed = JSON.parse(raw);
+      const pid = Number(parsed?.pid);
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        return {
+          pid,
+          startToken: typeof parsed.startToken === "string" ? parsed.startToken : "",
+          serverPath: typeof parsed.serverPath === "string" ? parsed.serverPath : "",
+        };
+      }
+    } catch { /* legacy plain-PID record */ }
+    const pid = parseInt(raw, 10);
+    return Number.isSafeInteger(pid) && pid > 0 ? { pid, startToken: "", serverPath: "" } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeMitmPidRecord(pid) {
+  fs.writeFileSync(PID_FILE, JSON.stringify({
+    pid,
+    startToken: processStartToken(pid),
+    serverPath: SERVER_PATH,
+  }));
+}
+
+function mitmPidMatches(record) {
+  if (!record || !Number.isSafeInteger(record.pid) || record.pid <= 0 || !isProcessAlive(record.pid)) return false;
+  const expectedPath = record.serverPath || SERVER_PATH;
+  const command = processCommandLine(record.pid);
+  const normalize = (value) => String(value || "").replace(/\\/g, "/").toLowerCase();
+  if (!expectedPath || !normalize(command).includes(normalize(expectedPath))) return false;
+  if (record.startToken && processStartToken(record.pid) !== record.startToken) return false;
+  return true;
+}
+
+function getTrackedMitmPid() {
+  const record = readMitmPidRecord();
+  return mitmPidMatches(record) ? record.pid : null;
 }
 
 function killProcess(pid, force = false, sudoPassword = null) {
@@ -320,8 +390,8 @@ async function killLeftoverMitm(sudoPassword) {
   }
   try {
     if (fs.existsSync(PID_FILE)) {
-      const savedPid = parseInt(fs.readFileSync(PID_FILE, "utf-8").trim(), 10);
-      if (savedPid && isProcessAlive(savedPid)) {
+      const savedPid = getTrackedMitmPid();
+      if (savedPid) {
         killProcess(savedPid, true, sudoPassword);
         await new Promise(r => setTimeout(r, 500));
       }
@@ -379,8 +449,8 @@ async function getMitmStatus() {
   if (!running) {
     try {
       if (fs.existsSync(PID_FILE)) {
-        const savedPid = parseInt(fs.readFileSync(PID_FILE, "utf-8").trim(), 10);
-        if (savedPid && isProcessAlive(savedPid)) {
+        const savedPid = getTrackedMitmPid();
+        if (savedPid) {
           running = true;
           pid = savedPid;
         } else {
@@ -472,8 +542,8 @@ async function startServer(apiKey, sudoPassword, forceKillPort443 = false) {
   if (!serverProcess || serverProcess.killed) {
     try {
       if (fs.existsSync(PID_FILE)) {
-        const savedPid = parseInt(fs.readFileSync(PID_FILE, "utf-8").trim(), 10);
-        if (savedPid && isProcessAlive(savedPid)) {
+        const savedPid = getTrackedMitmPid();
+        if (savedPid) {
           serverPid = savedPid;
           log(`♻️ Reusing existing process (PID: ${savedPid})`);
           await saveMitmSettings(true, sudoPassword);
@@ -653,7 +723,7 @@ async function startServer(apiKey, sudoPassword, forceKillPort443 = false) {
 
   if (serverProcess) {
     serverPid = serverProcess.pid;
-    fs.writeFileSync(PID_FILE, String(serverPid));
+    writeMitmPidRecord(serverPid);
     mitmLastStartTime = Date.now();
   }
 
@@ -719,6 +789,7 @@ async function startServer(apiKey, sudoPassword, forceKillPort443 = false) {
   if (_updateSettings) await _updateSettings({ mitmCertInstalled: true }).catch(() => { });
 
   log(`✅ Server healthy (PID: ${serverPid || health.pid})`);
+  if (serverPid) writeMitmPidRecord(serverPid);
 
   // Log DNS status per tool
   const dnsStatus = checkAllDNSStatus();
@@ -753,7 +824,7 @@ async function stopServer(sudoPassword) {
   const proc = serverProcess;
   const pidToKill = proc && !proc.killed
     ? proc.pid
-    : (() => { try { return parseInt(fs.readFileSync(PID_FILE, "utf-8").trim(), 10); } catch { return null; } })();
+    : getTrackedMitmPid();
 
   if (pidToKill && isProcessAlive(pidToKill)) {
     log(`Killing server (PID: ${pidToKill})...`);
@@ -880,4 +951,5 @@ module.exports = {
   restoreToolDNS,
   hasDnsPrivilege,
   removeAllDNSEntriesSync,
+  __test__: { readMitmPidRecord, writeMitmPidRecord, mitmPidMatches, getTrackedMitmPid },
 };

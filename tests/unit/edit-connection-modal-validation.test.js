@@ -24,6 +24,16 @@ describe("edit connection validation state", () => {
     expect(getCurrentValidationResult(null, "key-a", "key-a")).toBeNull();
   });
 
+  it("invalidates a successful result when provider configuration changes", async () => {
+    const { getCurrentValidationResult } = await validationHelpers();
+    const result = { status: "success", error: null };
+    const contextA = JSON.stringify({ providerSpecificData: { azureEndpoint: "https://a.test", deployment: "model-a" } });
+    const contextB = JSON.stringify({ providerSpecificData: { azureEndpoint: "https://b.test", deployment: "model-b" } });
+
+    expect(getCurrentValidationResult(result, "key-a", "key-a", contextA, contextA)).toEqual(result);
+    expect(getCurrentValidationResult(result, "key-a", "key-a", contextA, contextB)).toBeNull();
+  });
+
   it("maps upstream inconclusive responses without displaying them as Invalid", async () => {
     const { validationResultFromResponse, getValidationBadge } = await validationHelpers();
     const result = validationResultFromResponse({

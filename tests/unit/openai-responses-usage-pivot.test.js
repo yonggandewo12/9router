@@ -16,7 +16,7 @@ import { openaiResponsesToOpenAIResponse } from "../../open-sse/translator/respo
  * Signature is (targetFormat, sourceFormat, ...) — targetFormat is what the
  * UPSTREAM speaks, sourceFormat is what the CLIENT speaks.
  */
-async function runTransform(chunks, targetFormat, provider) {
+async function runTransform(chunks, targetFormat, provider, sourceFormat = FORMATS.OPENAI_RESPONSES) {
   const encoder = new TextEncoder();
   const input = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("");
 
@@ -30,7 +30,7 @@ async function runTransform(chunks, targetFormat, provider) {
   const output = stream.pipeThrough(
     createSSETransformStreamWithLogger(
       targetFormat,
-      FORMATS.OPENAI_RESPONSES,
+      sourceFormat,
       provider,
       null,
       null,
@@ -84,6 +84,20 @@ const CLAUDE_CHUNKS_WITH_USAGE = [
   { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 42 } },
   { type: "message_stop" },
 ];
+
+describe("Responses failure pivot", () => {
+  it("emits an error frame instead of a successful stop finish", async () => {
+    const failed = { type: "response.failed", response: { id: "resp_1", status: "failed", error: { message: "upstream exploded" } } };
+    expect(openaiResponsesToOpenAIResponse(failed, {})).toEqual({
+      error: { message: "upstream exploded", type: undefined, code: undefined },
+    });
+    const output = await runTransform([failed], FORMATS.OPENAI_RESPONSES, "codex", FORMATS.OPENAI);
+    expect(output).toContain('"error"');
+    expect(output).toContain("upstream exploded");
+    expect(output).not.toContain('"finish_reason":"stop"');
+    expect(output).toContain("data: [DONE]");
+  });
+});
 
 describe("Responses incomplete finish mapping", () => {
   it.each([

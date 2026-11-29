@@ -1,4 +1,4 @@
-import { spawn, execSync } from "child_process";
+import { spawn, execSync, execFileSync } from "child_process";
 import path from "path";
 import fs from "fs";
 import { DATA_DIR } from "@/lib/dataDir";
@@ -7,13 +7,75 @@ import { UPDATER_CONFIG } from "@/shared/constants/config";
 const KILL_TIMEOUT_MS = 5000;
 const PROCESS_WAIT_MS = 1500;
 
+function readMitmPidRecord(file) {
+  try {
+    const raw = fs.readFileSync(file, "utf8").trim();
+    try {
+      const record = JSON.parse(raw);
+      const pid = Number(record?.pid);
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        return {
+          pid,
+          startToken: typeof record.startToken === "string" ? record.startToken : "",
+          serverPath: typeof record.serverPath === "string" ? record.serverPath : "",
+        };
+      }
+    } catch { /* legacy plain-PID record */ }
+    const pid = parseInt(raw, 10);
+    return Number.isSafeInteger(pid) && pid > 0 ? { pid, startToken: "", serverPath: "" } : null;
+  } catch {
+    return null;
+  }
+}
+
+function mitmProcessCommand(pid) {
+  try {
+    if (process.platform === "win32") {
+      return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], {
+        encoding: "utf8", windowsHide: true, timeout: 2000,
+      }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 2000 }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function mitmProcessStartToken(pid) {
+  try {
+    if (process.platform === "win32") {
+      return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CreationDate | ConvertTo-Json -Compress`], {
+        encoding: "utf8", windowsHide: true, timeout: 2000,
+      }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 2000 }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function mitmPidMatches(record) {
+  if (!record) return false;
+  try {
+    process.kill(record.pid, 0);
+  } catch (error) {
+    if (error?.code !== "EACCES") return false;
+  }
+  const normalize = (value) => String(value || "").replace(/\\/g, "/").toLowerCase();
+  const command = mitmProcessCommand(record.pid);
+  const expectedPath = record.serverPath || path.join(DATA_DIR, "runtime", "mitm", "server.js");
+  if (!normalize(command).includes(normalize(expectedPath))) return false;
+  return !record.startToken || mitmProcessStartToken(record.pid) === record.startToken;
+}
+
 // Kill MITM server by PID file (MITM may run as admin/sudo)
 function killMitmByPidFile() {
   try {
     const mitmPidFile = path.join(DATA_DIR, "mitm", ".mitm.pid");
     if (!fs.existsSync(mitmPidFile)) return;
-    const pid = parseInt(fs.readFileSync(mitmPidFile, "utf8").trim(), 10);
-    if (!pid) return;
+    const record = readMitmPidRecord(mitmPidFile);
+    if (!mitmPidMatches(record)) return;
+    const pid = record.pid;
 
     if (process.platform === "win32") {
       // taskkill first (works if same user); fallback to PowerShell Stop-Process which can kill admin process if our token allows

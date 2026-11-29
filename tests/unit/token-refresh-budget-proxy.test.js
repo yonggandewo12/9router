@@ -69,25 +69,24 @@ describe("token refresh dedup retirement", () => {
     expect(upstreamSignal?.aborted).toBe(true);
   });
 
-  it("does not split one rotating refresh token across proxy policies", async () => {
+  it("fails closed on cross-egress reuse without double-rotating the token", async () => {
     let release;
     const gate = new Promise((resolve) => { release = resolve; });
     const fn = vi.fn(async () => { await gate; return { accessToken: "at" }; });
-    const first = dedupRefresh("rotation-shared", "rt", fn, null, {
-      connectionProxyEnabled: true,
-      connectionProxyUrl: "127.0.0.1:8080",
-      strictProxy: true,
-    });
-    const second = dedupRefresh("rotation-shared", "rt", fn, null, {
+    const proxyOptions = {
       connectionProxyEnabled: true,
       connectionProxyUrl: "http://127.0.0.1:8080",
       strictProxy: true,
-    });
-    const third = dedupRefresh("rotation-shared", "rt", fn);
+    };
+    const first = dedupRefresh("rotation-shared", "rt", fn, null, proxyOptions);
+    const conflicting = dedupRefresh("rotation-shared", "rt", fn);
+    const equivalent = dedupRefresh("rotation-shared", "rt", fn, null, { ...proxyOptions });
     await Promise.resolve();
     expect(fn).toHaveBeenCalledTimes(1);
+    await expect(conflicting).resolves.toBeNull();
     release();
-    await Promise.all([first, second, third]);
+    await expect(first).resolves.toEqual({ accessToken: "at" });
+    await expect(equivalent).resolves.toEqual({ accessToken: "at" });
   });
 });
 

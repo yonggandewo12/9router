@@ -91,6 +91,34 @@ describe("daemon start serialization", () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
+  it("waits for an in-progress start before applying a stop", async () => {
+    const file = path.join(dir, "server.pid");
+    fs.writeFileSync(file, "4242\n");
+    let lockAttempts = 0;
+    let released = false;
+    const terminated = [];
+    const code = await daemon.__test__.cmdStop({
+      pidFile: file,
+      acquireStartLock: () => {
+        lockAttempts++;
+        return lockAttempts === 1 ? null : () => { released = true; };
+      },
+      sleep: async () => {
+        daemon.__test__.writePidAtomic(file, 4242, { startToken: "ready-token" });
+      },
+      isOurServer: () => daemon.__test__.readPidRecord(file)?.startToken === "ready-token",
+      isAlive: () => false,
+      terminateTree: (pid, signal) => terminated.push([pid, signal]),
+      sleepSync: () => {},
+    });
+
+    expect(code).toBe(0);
+    expect(lockAttempts).toBe(2);
+    expect(terminated).toEqual([[4242, "SIGTERM"]]);
+    expect(released).toBe(true);
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
   it("recovers an old lock only after its owner is dead", () => {
     const file = path.join(dir, "server.pid.lock");
     fs.writeFileSync(file, JSON.stringify({ pid: 123, nonce: "old" }));

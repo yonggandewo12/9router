@@ -219,10 +219,30 @@ async function _getAccessTokenInternal(provider, credentials, log) {
   return handler(credentials, log);
 }
 
-export async function refreshTokenByProvider(provider, credentials, log) {
+function credentialsWithProxyOptions(credentials, proxyOptions) {
+  if (!proxyOptions) return credentials;
+  const providerSpecificData = { ...(credentials?.providerSpecificData || {}) };
+  const fields = {
+    connectionProxyEnabled: proxyOptions.connectionProxyEnabled ?? proxyOptions.enabled,
+    connectionProxyUrl: proxyOptions.connectionProxyUrl ?? proxyOptions.url,
+    connectionNoProxy: proxyOptions.connectionNoProxy ?? proxyOptions.noProxy,
+    connectionProxyPoolId: proxyOptions.connectionProxyPoolId ?? proxyOptions.proxyPoolId,
+    vercelRelayUrl: proxyOptions.vercelRelayUrl,
+    strictProxy: proxyOptions.strictProxy,
+  };
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) providerSpecificData[key] = value;
+  }
+  return { ...credentials, providerSpecificData };
+}
+
+export async function refreshTokenByProvider(provider, credentials, log, proxyOptions = null) {
   if (!credentials.refreshToken) return null;
+  const effectiveCredentials = credentialsWithProxyOptions(credentials, proxyOptions);
   const handler = REFRESH_HANDLERS[provider];
-  return handler ? handler(credentials, log) : refreshAccessToken(provider, credentials.refreshToken, credentials, log, connectionProxyOptions(credentials));
+  return handler
+    ? handler(effectiveCredentials, log)
+    : refreshAccessToken(provider, credentials.refreshToken, effectiveCredentials, log, connectionProxyOptions(effectiveCredentials));
 }
 
 export function formatProviderCredentials(provider, credentials, log) {

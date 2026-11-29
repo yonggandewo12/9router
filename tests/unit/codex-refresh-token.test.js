@@ -17,6 +17,7 @@ describe("Codex Refresh Token", () => {
 
   afterEach(() => {
     vi.doUnmock("undici");
+    vi.doUnmock("../../open-sse/utils/proxyFetch.js");
   });
 
   function mockFetchWithJson(payload) {
@@ -100,6 +101,28 @@ describe("Codex Refresh Token", () => {
       expect(result.idToken).toBe("old-id-token");
       expect(result.lastRefreshAt).toBeTruthy();
       expect(result.expiresAt).toBeTruthy();
+    });
+
+    it("forwards runtime proxy options through credential refresh", async () => {
+      const proxyFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ access_token: "new-access", refresh_token: "rotated", expires_in: 3600 }),
+      });
+      vi.doMock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: proxyFetch }));
+      const { CodexExecutor } = await import("../../open-sse/executors/codex.js");
+      const proxyOptions = {
+        connectionProxyEnabled: true,
+        connectionProxyUrl: "socks5://127.0.0.1:9050",
+        strictProxy: true,
+      };
+
+      await new CodexExecutor().refreshCredentials({ refreshToken: "rt-proxy" }, null, proxyOptions);
+
+      expect(proxyFetch).toHaveBeenCalledWith(
+        "https://auth.openai.com/oauth/token",
+        expect.any(Object),
+        expect.objectContaining(proxyOptions),
+      );
     });
 
     it("should refresh Codex when lastRefreshAt is older than the upstream stale window", async () => {

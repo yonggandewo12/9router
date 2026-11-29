@@ -20,8 +20,8 @@ export function validationResultFromResponse(data, responseOk = true) {
   return { status: "invalid", error: data?.error || "Invalid API key" };
 }
 
-export function getCurrentValidationResult(result, validatedApiKey, apiKey) {
-  return result && validatedApiKey === apiKey ? result : null;
+export function getCurrentValidationResult(result, validatedApiKey, apiKey, validatedContext = null, context = null) {
+  return result && validatedApiKey === apiKey && (context === null || validatedContext === context) ? result : null;
 }
 
 export function getValidationBadge(result) {
@@ -51,7 +51,9 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
   const [validatedApiKey, setValidatedApiKey] = useState(null);
+  const [validatedContext, setValidatedContext] = useState(null);
   const validationInputRef = useRef("");
+  const validationContextRef = useRef("");
   const validationRequestRef = useRef(0);
   const [saving, setSaving] = useState(false);
 
@@ -93,6 +95,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       setTestResult(null);
       setValidationResult(null);
       setValidatedApiKey(null);
+      setValidatedContext(null);
       validationInputRef.current = "";
       validationRequestRef.current += 1;
       setValidating(false);
@@ -107,8 +110,6 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     ? (isOpenAICompatibleProvider(connection.provider) || isAnthropicCompatibleProvider(connection.provider))
     : false;
   const providerRegions = connection ? (AI_PROVIDERS?.[connection.provider]?.regions || null) : null;
-  const currentValidationResult = getCurrentValidationResult(validationResult, validatedApiKey, formData.apiKey);
-  const validationBadge = currentValidationResult ? getValidationBadge(currentValidationResult) : null;
 
   // Build providerSpecificData for region-aware providers
   const buildRegionSpecificData = () => {
@@ -124,6 +125,28 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     accessKeyId: awsData.accessKeyId.trim(),
     sessionToken: clearAwsSessionToken ? null : awsData.sessionToken.trim(),
   });
+
+  const validationProviderData = {
+    ...(isAzure ? azureData : {}),
+    ...(isCloudflareAi ? cloudflareData : {}),
+    ...(usesAwsCredentialForm ? buildAwsSpecificData() : {}),
+    ...(providerRegions ? buildRegionSpecificData() : {}),
+  };
+  const validationContext = JSON.stringify({
+    provider: connection?.provider,
+    ...(Object.keys(validationProviderData).length ? { providerSpecificData: validationProviderData } : {}),
+  });
+  useEffect(() => {
+    validationContextRef.current = validationContext;
+  }, [validationContext]);
+  const currentValidationResult = getCurrentValidationResult(
+    validationResult,
+    validatedApiKey,
+    formData.apiKey,
+    validatedContext,
+    validationContext,
+  );
+  const validationBadge = currentValidationResult ? getValidationBadge(currentValidationResult) : null;
 
   const handleTest = async () => {
     if (!connection?.provider) return;
@@ -145,7 +168,11 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     setValidating(true);
     setValidationResult(null);
     setValidatedApiKey(null);
-    const isCurrent = () => requestId === validationRequestRef.current && validationInputRef.current === apiKey;
+    setValidatedContext(null);
+    const context = validationContextRef.current;
+    const isCurrent = () => requestId === validationRequestRef.current
+      && validationInputRef.current === apiKey
+      && validationContextRef.current === context;
     try {
       const res = await fetch("/api/providers/validate", {
         method: "POST",
@@ -153,10 +180,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         body: JSON.stringify({
           provider: connection.provider,
           apiKey,
-          ...(isAzure ? { providerSpecificData: azureData } : {}),
-          ...(isCloudflareAi ? { providerSpecificData: cloudflareData } : {}),
-          ...(usesAwsCredentialForm ? { providerSpecificData: buildAwsSpecificData() } : {}),
-          ...(providerRegions ? { providerSpecificData: buildRegionSpecificData() } : {}),
+          ...(Object.keys(validationProviderData).length ? { providerSpecificData: validationProviderData } : {}),
         }),
       });
       const data = await res.json();
@@ -164,12 +188,14 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       const result = validationResultFromResponse(data, res.ok);
       setValidationResult(result);
       setValidatedApiKey(apiKey);
+      setValidatedContext(context);
       return result;
     } catch {
       if (!isCurrent()) return null;
       const result = validationResultFromResponse(null, false);
       setValidationResult(result);
       setValidatedApiKey(apiKey);
+      setValidatedContext(context);
       return result;
     } finally {
       if (requestId === validationRequestRef.current) setValidating(false);
@@ -192,9 +218,15 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       if (!isOAuth && formData.apiKey) {
         const apiKey = formData.apiKey;
         updates.apiKey = apiKey;
-        let result = getCurrentValidationResult(validationResult, validatedApiKey, apiKey);
+        let result = getCurrentValidationResult(
+          validationResult,
+          validatedApiKey,
+          apiKey,
+          validatedContext,
+          validationContextRef.current,
+        );
         if (result?.status !== "success") result = await requestValidation(apiKey);
-        if (validationInputRef.current !== apiKey) return;
+        if (validationInputRef.current !== apiKey || validationContextRef.current !== validationContext) return;
         if (result?.status === "success") {
           updates.testStatus = "active";
           updates.lastError = null;

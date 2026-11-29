@@ -115,6 +115,53 @@ describe("compatible provider connections API", () => {
     });
   });
 
+  it("updates node routing fields without rolling back a concurrently saved key", async () => {
+    const ctx = await setupTestContext({
+      id: "openai-compatible-race",
+      type: "openai-compatible",
+      name: "Race Node",
+      prefix: "race",
+      apiType: "chat",
+      baseUrl: "https://old.example.test/v1",
+    });
+    cleanup = ctx.cleanup;
+    const { createProviderConnection, updateProviderConnection, getProviderConnectionById } = await import("@/models/index.js");
+    const connection = await createProviderConnection({
+      provider: ctx.node.id,
+      authType: "apikey",
+      name: "Race connection",
+      apiKey: "old-key",
+      providerSpecificData: {
+        prefix: "race",
+        apiType: "chat",
+        baseUrl: "https://old.example.test/v1",
+        nodeName: "Race Node",
+      },
+    });
+    await updateProviderConnection(connection.id, { apiKey: "new-key" });
+    const { PUT } = await import("@/app/api/provider-nodes/[id]/route.js");
+    const response = await PUT(new Request(`https://9router.local/api/provider-nodes/${ctx.node.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Renamed Node",
+        prefix: "renamed",
+        apiType: "responses",
+        baseUrl: "https://new.example.test/v1",
+      }),
+    }), { params: Promise.resolve({ id: ctx.node.id }) });
+
+    expect(response.status).toBe(200);
+    const updated = await getProviderConnectionById(connection.id);
+    expect(updated.apiKey).toBe("new-key");
+    expect(updated.providerSpecificData).toMatchObject({
+      prefix: "renamed",
+      apiType: "responses",
+      baseUrl: "https://new.example.test/v1",
+      nodeName: "Renamed Node",
+    });
+  });
+
   it("creates one API-key connection for an Anthropic-compatible node", async () => {
     const ctx = await setupTestContext({
       id: "anthropic-compatible-test",

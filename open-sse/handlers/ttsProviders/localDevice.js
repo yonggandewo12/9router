@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LOCAL_TTS_TIMEOUT_MS } from "../../config/runtimeConfig.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -105,28 +106,32 @@ export async function fetchLocalDeviceVoices() {
 
 // `say` parses a leading "-" in an argv text as an option, and long texts hit the
 // argv size limit, so the text always goes through stdin.
-function execWithStdin(cmd, args, input) {
+function execWithStdin(cmd, args, input, signal) {
   return new Promise((resolve, reject) => {
-    const child = execFile(cmd, args, (err) => (err ? reject(err) : resolve()));
+    const child = execFile(cmd, args, {
+      signal,
+      timeout: LOCAL_TTS_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    }, (err) => (err ? reject(err) : resolve()));
     child.stdin.end(input);
   });
 }
 
-async function synthesizeMac(text, voiceId) {
+async function synthesizeMac(text, voiceId, signal) {
   const dir = await mkdtemp(join(tmpdir(), "tts-"));
   const aiffPath = join(dir, "out.aiff");
   try {
     const args = voiceId ? ["-v", voiceId, "-f", "-", "-o", aiffPath] : ["-f", "-", "-o", aiffPath];
-    await execWithStdin("say", args, text);
+    await execWithStdin("say", args, text, signal);
     try {
-      await execFileAsync("ffmpeg", ["-y", "-i", aiffPath, "-codec:a", "libmp3lame", "-qscale:a", "4", join(dir, "out.mp3")]);
+      await execFileAsync("ffmpeg", ["-y", "-i", aiffPath, "-codec:a", "libmp3lame", "-qscale:a", "4", join(dir, "out.mp3")], { signal, timeout: LOCAL_TTS_TIMEOUT_MS, killSignal: "SIGKILL" });
       return { base64: (await readFile(join(dir, "out.mp3"))).toString("base64"), format: "mp3" };
     } catch (err) {
       // ffmpeg is not a macOS built-in; afconvert is, so the absence of ffmpeg must
       // not take the whole provider down (a genuine ffmpeg failure still throws).
       if (err?.code !== "ENOENT") throw err;
       const wavPath = join(dir, "out.wav");
-      await execFileAsync("afconvert", ["-f", "WAVE", "-d", "LEI16", aiffPath, wavPath]);
+      await execFileAsync("afconvert", ["-f", "WAVE", "-d", "LEI16", aiffPath, wavPath], { signal, timeout: LOCAL_TTS_TIMEOUT_MS, killSignal: "SIGKILL" });
       return { base64: (await readFile(wavPath)).toString("base64"), format: "wav" };
     }
   } finally {
@@ -136,7 +141,7 @@ async function synthesizeMac(text, voiceId) {
 
 // The text is user-controlled: it goes to a temp file read by PowerShell, never
 // spliced into a command line or an env var (env vars cap out around 32KB).
-async function synthesizeWin(text, voiceId) {
+async function synthesizeWin(text, voiceId, signal) {
   const dir = await mkdtemp(join(tmpdir(), "tts-"));
   const wavPath = join(dir, "out.wav");
   const textPath = join(dir, "in.txt");
@@ -153,7 +158,7 @@ async function synthesizeWin(text, voiceId) {
     await execFileAsync(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      { windowsHide: true, env: { ...process.env, TTS_VOICE: voiceId || "", TTS_OUT: wavPath, TTS_IN: textPath } }
+      { windowsHide: true, signal, timeout: LOCAL_TTS_TIMEOUT_MS, killSignal: "SIGKILL", env: { ...process.env, TTS_VOICE: voiceId || "", TTS_OUT: wavPath, TTS_IN: textPath } }
     );
     return { base64: (await readFile(wavPath)).toString("base64"), format: "wav" };
   } finally {
@@ -161,7 +166,7 @@ async function synthesizeWin(text, voiceId) {
   }
 }
 
-async function synthesizeLinux(text, voiceId) {
+async function synthesizeLinux(text, voiceId, signal) {
   const dir = await mkdtemp(join(tmpdir(), "tts-"));
   const wavPath = join(dir, "out.wav");
   try {
@@ -169,7 +174,7 @@ async function synthesizeLinux(text, voiceId) {
     for (const bin of ["espeak-ng", "espeak"]) {
       const args = voiceId ? ["-v", voiceId, "-w", wavPath, text] : ["-w", wavPath, text];
       try {
-        await execFileAsync(bin, args);
+        await execFileAsync(bin, args, { signal, timeout: LOCAL_TTS_TIMEOUT_MS, killSignal: "SIGKILL" });
         return { base64: (await readFile(wavPath)).toString("base64"), format: "wav" };
       } catch (err) {
         lastError = err;
@@ -189,12 +194,12 @@ const MAX_LOCAL_TEXT = 1000;
 
 export default {
   noAuth: true,
-  async synthesize(text, model) {
+  async synthesize(text, model, _credentials, _responseFormat, { signal = null } = {}) {
     if (text.length > MAX_LOCAL_TEXT) {
       throw new Error(`local-device TTS accepts at most ${MAX_LOCAL_TEXT} characters per request (got ${text.length}) — split the text or use a cloud provider`);
     }
-    if (process.platform === "win32") return synthesizeWin(text, model);
-    if (process.platform === "darwin") return synthesizeMac(text, model);
-    return synthesizeLinux(text, model);
+    if (process.platform === "win32") return synthesizeWin(text, model, signal);
+    if (process.platform === "darwin") return synthesizeMac(text, model, signal);
+    return synthesizeLinux(text, model, signal);
   },
 };

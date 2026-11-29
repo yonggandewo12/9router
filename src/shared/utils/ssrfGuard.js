@@ -199,7 +199,10 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const REDIRECT_BODY_HEADERS = [
   "content-length", "content-type", "content-encoding", "content-language", "content-location",
 ];
-const CROSS_ORIGIN_SENSITIVE_HEADERS = ["authorization", "cookie", "proxy-authorization"];
+const CROSS_ORIGIN_SAFE_HEADERS = new Set([
+  "accept", "accept-language", "content-type", "user-agent",
+  "range", "if-range", "if-none-match", "if-modified-since",
+]);
 
 function isReplayableBody(body) {
   if (body === undefined || body === null) return true;
@@ -215,8 +218,10 @@ function isReplayableBody(body) {
 function buildRedirectInit(currentUrl, nextUrl, status, init) {
   const nextInit = { ...init };
   if (new URL(currentUrl).origin !== new URL(nextUrl).origin) {
-    const headers = new Headers(init.headers);
-    for (const name of CROSS_ORIGIN_SENSITIVE_HEADERS) headers.delete(name);
+    const headers = new Headers();
+    for (const [name, value] of new Headers(init.headers)) {
+      if (CROSS_ORIGIN_SAFE_HEADERS.has(name.toLowerCase())) headers.set(name, value);
+    }
     nextInit.headers = headers;
   }
 

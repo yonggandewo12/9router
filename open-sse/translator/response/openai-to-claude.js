@@ -86,6 +86,35 @@ function stopTextBlock(state, results) {
   state.textBlockStarted = false;
 }
 
+function trackOpenAIUsage(state, usage) {
+  const promptTokens = typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0;
+  const outputTokens = typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0;
+  const cacheReadTokens = usage.prompt_tokens_details?.cached_tokens || 0;
+  const cacheCreateTokens = usage.prompt_tokens_details?.cache_creation_tokens || 0;
+  state.usage = {
+    input_tokens: Math.max(0, promptTokens - cacheReadTokens - cacheCreateTokens),
+    output_tokens: outputTokens,
+  };
+  if (cacheReadTokens > 0) state.usage.cache_read_input_tokens = cacheReadTokens;
+  if (cacheCreateTokens > 0) state.usage.cache_creation_input_tokens = cacheCreateTokens;
+}
+
+function hasUsage(state) {
+  return Boolean(state.usage && ["input_tokens", "output_tokens"].some((field) => state.usage[field] > 0));
+}
+
+function emitClaudeTerminal(state, results) {
+  if (state.claudeFinishSent) return;
+  state.claudeFinishSent = true;
+  state.claudeFinishPending = false;
+  results.push({
+    type: "message_delta",
+    delta: { stop_reason: convertFinishReason(state.claudeFinishReason) },
+    usage: state.usage || { input_tokens: 0, output_tokens: 0 },
+  });
+  results.push({ type: "message_stop" });
+}
+
 // Convert OpenAI stream chunk to Claude format
 export function openaiToClaudeResponse(chunk, state) {
   // Mid-stream upstream failure (HTTP 200 already committed) arrives as a
@@ -102,44 +131,26 @@ export function openaiToClaudeResponse(chunk, state) {
     }];
   }
 
-  if (!chunk || !chunk.choices?.[0]) return null;
+  if (!chunk) {
+    const results = [];
+    if (state.claudeFinishPending) emitClaudeTerminal(state, results);
+    return results.length ? results : null;
+  }
+
+  if (!chunk.choices?.[0]) {
+    if (!chunk.usage || typeof chunk.usage !== "object") return null;
+    trackOpenAIUsage(state, chunk.usage);
+    const results = [];
+    if (state.claudeFinishPending) emitClaudeTerminal(state, results);
+    return results.length ? results : null;
+  }
 
   const results = [];
   const choice = chunk.choices[0];
   const delta = choice.delta;
 
-  // Track usage from OpenAI chunk if available
   if (chunk.usage && typeof chunk.usage === "object") {
-    const promptTokens = typeof chunk.usage.prompt_tokens === "number" ? chunk.usage.prompt_tokens : 0;
-    const outputTokens = typeof chunk.usage.completion_tokens === "number" ? chunk.usage.completion_tokens : 0;
-
-    // Extract cache tokens from prompt_tokens_details
-    const cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens;
-    const cacheCreationTokens = chunk.usage.prompt_tokens_details?.cache_creation_tokens;
-    const cacheReadTokens = typeof cachedTokens === "number" ? cachedTokens : 0;
-    const cacheCreateTokens = typeof cacheCreationTokens === "number" ? cacheCreationTokens : 0;
-
-    // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens
-    // Because OpenAI's prompt_tokens includes all prompt-side tokens
-    const inputTokens = promptTokens - cacheReadTokens - cacheCreateTokens;
-
-    state.usage = {
-      input_tokens: inputTokens,
-      output_tokens: outputTokens
-    };
-
-    // Add cache_read_input_tokens if present
-    if (cacheReadTokens > 0) {
-      state.usage.cache_read_input_tokens = cacheReadTokens;
-    }
-
-    // Add cache_creation_input_tokens if present
-    if (cacheCreateTokens > 0) {
-      state.usage.cache_creation_input_tokens = cacheCreateTokens;
-    }
-
-    // Note: completion_tokens_details.reasoning_tokens is already included in output_tokens
-    // No need to add separately as Claude expects total output_tokens
+    trackOpenAIUsage(state, chunk.usage);
   }
 
   // First chunk - ALWAYS send message_start first
@@ -275,20 +286,15 @@ export function openaiToClaudeResponse(chunk, state) {
   }
 
   // Finish
-  if (choice.finish_reason) {
-    // Some upstreams emit finish_reason on multiple chunks; re-processing
-    // would duplicate tool stops / message_delta / message_stop in the SSE.
-    // NOT state.finishReasonSent: on the responses→openai→claude pivot both
-    // stages share one state object and the upstream stage sets that flag on
-    // the SAME chunk, which would skip this stage's arg flush.
-    if (state.claudeFinishSent) return null;
-    state.claudeFinishSent = true;
+  if (choice.finish_reason && !state.claudeFinishPending && !state.claudeFinishSent) {
+    state.claudeFinishReason = choice.finish_reason;
+    state.claudeFinishPending = true;
+    state.finishReason = choice.finish_reason;
 
     stopThinkingBlock(state, results);
     stopTextBlock(state, results);
 
     for (const [idx, toolInfo] of state.toolCalls) {
-      // Emit buffered + sanitized args as single delta before stop
       const buffered = state.toolArgBuffers?.get(idx);
       if (buffered) {
         const sanitized = sanitizeToolArgs(toolInfo.name, buffered);
@@ -300,17 +306,7 @@ export function openaiToClaudeResponse(chunk, state) {
       });
     }
 
-    // Mark finish for later usage injection in stream.js
-    state.finishReason = choice.finish_reason;
-
-    // Use tracked usage (will be estimated in stream.js if not valid)
-    const finalUsage = state.usage || { input_tokens: 0, output_tokens: 0 };
-    results.push({
-      type: "message_delta",
-      delta: { stop_reason: convertFinishReason(choice.finish_reason) },
-      usage: finalUsage
-    });
-    results.push({ type: "message_stop" });
+    if (hasUsage(state) || !state.deferClaudeTerminalForUsage) emitClaudeTerminal(state, results);
   }
 
   return results.length > 0 ? results : null;

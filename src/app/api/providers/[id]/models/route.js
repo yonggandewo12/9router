@@ -573,10 +573,20 @@ export const PROVIDER_MODELS_CONFIG = {
         refreshToken: connection.refreshToken,
         providerSpecificData: connection.providerSpecificData || {}
       };
+      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      const proxyOptions = {
+        ...proxy,
+        connectionProxyEnabled: proxy.connectionProxyEnabled === true,
+        connectionProxyUrl: proxy.connectionProxyUrl || "",
+        connectionNoProxy: proxy.connectionNoProxy || "",
+        vercelRelayUrl: proxy.vercelRelayUrl || "",
+        strictProxy: proxy.strictProxy === true,
+      };
       let warning;
       try {
         const result = await resolveKiroModels(credentials, {
           log: console,
+          proxyOptions,
           onCredentialsRefreshed: async (refreshed) => {
             if (refreshed?.accessToken) {
               await updateProviderCredentials(connection.id, {

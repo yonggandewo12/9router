@@ -478,7 +478,10 @@ function killProxyByPidFile() {
   try {
     const pidFile = path.join(getDataDir(), "mitm", ".mitm.pid");
     if (!fs.existsSync(pidFile)) return;
-    const pid = parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+    const raw = fs.readFileSync(pidFile, "utf8").trim();
+    let record = null;
+    try { record = JSON.parse(raw); } catch { /* legacy plain-PID record */ }
+    const pid = Number(record?.pid) || parseInt(raw, 10);
     if (!pid) return;
     const command = commandLineForPid(pid);
     const runtimeServer = path.join(getDataDir(), "runtime", "mitm", "server.js").replace(/\\/g, "/");

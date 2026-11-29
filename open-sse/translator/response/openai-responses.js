@@ -704,13 +704,8 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
     if (error) {
       state.error = error;
       state.finishReasonSent = true;
-
-      // Surface the error as an OpenAI-compatible error chunk
-      return buildChunk(
-        { id: state.chatId || `chatcmpl-${Date.now()}`, created: state.created || Math.floor(Date.now() / 1000), model: state.model || MODEL_FALLBACK },
-        { content: `[Error] ${error.message || JSON.stringify(error)}` },
-        OPENAI_FINISH.STOP
-      );
+      const message = typeof error === "string" ? error : error.message || JSON.stringify(error);
+      return { error: { message, type: error.type, code: error.code } };
     }
     return null;
   }
