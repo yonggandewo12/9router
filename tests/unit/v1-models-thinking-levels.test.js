@@ -22,7 +22,7 @@ async function listFor(providerId, modelId) {
     isActive: true,
     providerSpecificData: { enabledModels: [modelId] },
   }]);
-  const models = await buildModelsList(["llm"]);
+  const models = await buildModelsList(["llm"], { skipDynamicFetch: true });
   return models.find((m) => m.id.endsWith(`/${modelId}`));
 }
 

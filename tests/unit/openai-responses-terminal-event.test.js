@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
 
-async function runTransform(input) {
+async function runTransform(input, onStreamComplete = null) {
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     start(controller) {
@@ -20,6 +20,9 @@ async function runTransform(input) {
       null,
       null,
       "gpt-5.5",
+      null,
+      null,
+      onStreamComplete,
     ),
   );
 
@@ -54,6 +57,22 @@ describe("OpenAI Responses streaming termination", () => {
     expect(output).toContain("data: [DONE]");
   });
 
+  it("marks a synthesized DONE-path failure as an error for usage accounting", async () => {
+    let meta;
+    const output = await runTransform([
+      `event: response.created`,
+      `data: ${JSON.stringify({ type: "response.created", response: { id: "resp_test", status: "in_progress" } })}`,
+      "",
+      "data: [DONE]",
+      "",
+      "",
+    ].join("\n"), (_content, _usage, _ttft, completionMeta) => {
+      meta = completionMeta;
+    });
+    expect(output).toContain("event: response.failed");
+    expect(meta?.streamError).toMatchObject({ status: 502, message: "stream closed before response.completed" });
+  });
+
   it("does not add response.failed when a Responses stream already completed", async () => {
     const output = await runTransform([
       `event: response.completed`,
@@ -64,7 +83,7 @@ describe("OpenAI Responses streaming termination", () => {
     expect(output).toContain("event: response.completed");
     expect(output).not.toContain("event: response.failed");
     expect(output).not.toContain("data: null");
-    expect(output).toContain("data: [DONE]");
+    expect(output).not.toContain("data: [DONE]");
   });
 
   it("does not add response.failed when a Responses stream sends response.done", async () => {
@@ -77,7 +96,19 @@ describe("OpenAI Responses streaming termination", () => {
     expect(output).toContain("event: response.done");
     expect(output).not.toContain("event: response.failed");
     expect(output).not.toContain("data: null");
-    expect(output).toContain("data: [DONE]");
+    expect(output).not.toContain("data: [DONE]");
+  });
+
+  it("treats response.incomplete as a terminal event without inventing response.failed", async () => {
+    const output = await runTransform([
+      `event: response.incomplete`,
+      `data: ${JSON.stringify({ type: "response.incomplete", response: { id: "resp_test", status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } })}`,
+      "",
+    ].join("\n"));
+
+    expect(output).toContain("event: response.incomplete");
+    expect(output).not.toContain("event: response.failed");
+    expect(output).not.toContain("data: [DONE]");
   });
 
   it("emits response.failed before DONE when a Responses stream sends DONE without a terminal event", async () => {

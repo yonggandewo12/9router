@@ -265,6 +265,48 @@ describe("handleVideoProxyCore", () => {
     expect(result.error).toContain("[redacted]");
   });
 
+  it("returns 499 instead of success when cancellation aborts a stalled response body", async () => {
+    const controller = new AbortController();
+    global.fetch.mockImplementationOnce(async (_url, init) => new Response(new ReadableStream({
+      start(stream) {
+        init.signal.addEventListener("abort", () => stream.error(init.signal.reason), { once: true });
+      },
+    }), { status: 200 }));
+
+    const pending = handleVideoProxyCore({
+      provider: "xai",
+      action: "generations",
+      rawBody: "{}",
+      credentials: { apiKey: "test" },
+      signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1));
+    controller.abort(new Error("client disconnected"));
+
+    const result = await pending;
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(499);
+  });
+
+  it("returns 504 instead of success when the deadline aborts a stalled response body", async () => {
+    global.fetch.mockImplementationOnce(async (_url, init) => new Response(new ReadableStream({
+      start(stream) {
+        init.signal.addEventListener("abort", () => stream.error(init.signal.reason), { once: true });
+      },
+    }), { status: 200 }));
+
+    const result = await handleVideoProxyCore({
+      provider: "xai",
+      action: "generations",
+      rawBody: "{}",
+      credentials: { apiKey: "test" },
+      timeoutMs: 10,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(504);
+  });
+
   it("maps client aborts to 408 without retrying", async () => {
     const abortError = new Error("This operation was aborted");
     abortError.name = "AbortError";

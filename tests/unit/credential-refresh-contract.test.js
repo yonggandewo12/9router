@@ -5,7 +5,9 @@
 // refreshWithRetry slept 1s + 2s before returning the client its 401 — and the
 // "All 3 retry attempts failed" line blamed a transient failure for what is
 // really an expired paste.
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+
+const { directFetchMock } = vi.hoisted(() => ({ directFetchMock: vi.fn() }));
 
 // The refresh POSTs below must never reach the network.
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
@@ -94,7 +96,15 @@ describe("codebuddy reactive refresh", () => {
   // refresh" and the request died — even though the working refresh (with its
   // de-dup lock) already existed in services/tokenRefresh/providers.js and the
   // proactive path was using it happily.
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    directFetchMock.mockReset().mockResolvedValue(new Response(JSON.stringify({ code: 0, data: { accessToken: "new-access", refreshToken: "new-refresh", expiresIn: 5184000 } }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    }));
+    vi.stubGlobal("fetch", directFetchMock);
+  });
+  afterEach(() => vi.unstubAllGlobals());
 
   it("mints a new token through the shared implementation", async () => {
     const out = await new CodeBuddyExecutor().refreshCredentials({ refreshToken: "old-cn" }, null);
@@ -104,7 +114,7 @@ describe("codebuddy reactive refresh", () => {
   it("does the same for the intl gateway, on its own host", async () => {
     const out = await new CodeBuddyIntlExecutor().refreshCredentials({ refreshToken: "old-intl" }, null);
     expect(out?.accessToken).toBe("new-access");
-    const [url] = proxyAwareFetch.mock.calls[0];
+    const [url] = directFetchMock.mock.calls[0];
     expect(url).toContain("codebuddy.ai");
   });
 
@@ -123,6 +133,7 @@ describe("codebuddy reactive refresh", () => {
     expect(await new CodeBuddyExecutor().refreshCredentials({ accessToken: "only" }, null)).toBe(false);
     expect(await new CodeBuddyIntlExecutor().refreshCredentials({ accessToken: "only" }, null)).toBe(false);
     expect(proxyAwareFetch).not.toHaveBeenCalled();
+    expect(directFetchMock).not.toHaveBeenCalled();
   });
 
   it("survives the retry loop: a 401 now costs one refresh attempt, not three sleeps", async () => {
@@ -136,29 +147,29 @@ describe("codebuddy reactive refresh", () => {
 
   it("surfaces invalid_grant when the gateway rejects the refresh token (401)", async () => {
     // Probed live: a dead RT answers HTTP 401 { code: 12153, "token format error" }.
-    proxyAwareFetch.mockResolvedValueOnce(new Response(JSON.stringify({ code: 12153, msg: "token format error" }), { status: 401 }));
+    directFetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ code: 12153, msg: "token format error" }), { status: 401 }));
     const out = await new CodeBuddyExecutor().refreshCredentials({ refreshToken: "dead-cn-401" }, null);
     expect(out).toEqual({ error: "invalid_grant" });
     expect(isUnrecoverableRefreshError(out)).toBe(true);
   });
 
   it("does the same for the intl gateway on 403", async () => {
-    proxyAwareFetch.mockResolvedValueOnce(new Response("{}", { status: 403 }));
+    directFetchMock.mockResolvedValueOnce(new Response("{}", { status: 403 }));
     const out = await new CodeBuddyIntlExecutor().refreshCredentials({ refreshToken: "dead-intl-403" }, null);
     expect(out).toEqual({ error: "invalid_grant" });
   });
 
   it("keeps a 5xx refresh failure transient (null, retryable)", async () => {
-    proxyAwareFetch.mockResolvedValueOnce(new Response("busy", { status: 503 }));
+    directFetchMock.mockResolvedValueOnce(new Response("busy", { status: 503 }));
     const out = await new CodeBuddyExecutor().refreshCredentials({ refreshToken: "blip-cn-503" }, null);
     expect(out).toBeNull();
   });
 
   it("stops the retry loop immediately on invalid_grant instead of burning three attempts", async () => {
-    proxyAwareFetch.mockResolvedValueOnce(new Response("{}", { status: 401 }));
+    directFetchMock.mockResolvedValueOnce(new Response("{}", { status: 401 }));
     const executor = new CodeBuddyExecutor();
     const out = await refreshWithRetry(() => executor.refreshCredentials({ refreshToken: "dead-loop-cn" }, null), 3, null);
     expect(out).toEqual({ error: "invalid_grant" });
-    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    expect(directFetchMock).toHaveBeenCalledTimes(1);
   });
 });

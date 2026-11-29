@@ -253,8 +253,8 @@ describe("CommandCode in Combo Fallback", () => {
     const data = await comboResponse.json();
     expect(data.choices[0].message.content).toBe("Fallback success!");
     expect(handleSingleModel).toHaveBeenCalledTimes(2);
-    expect(handleSingleModel).toHaveBeenNthCalledWith(1, expect.anything(), "commandcode/poolside/laguna-s-2.1-free");
-    expect(handleSingleModel).toHaveBeenNthCalledWith(2, expect.anything(), "openai/gpt-4o-mini");
+    expect(handleSingleModel.mock.calls[0].slice(0, 2)).toEqual([expect.anything(), "commandcode/poolside/laguna-s-2.1-free"]);
+    expect(handleSingleModel.mock.calls[1].slice(0, 2)).toEqual([expect.anything(), "openai/gpt-4o-mini"]);
   });
 });
 

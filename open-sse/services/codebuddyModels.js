@@ -85,10 +85,12 @@ const catalogs = new Map(); // accountKey → { models, at }
 const reportedDead = new Map(); // providerId → Map(modelId → { reason, at })
 const reasoningRequired = new Map(); // providerId → Set(modelId)
 const verifying = new Map(); // accountKey → in-flight verification promise
+const generations = new Map(); // accountKey → latest verification generation
 // Two tabs opening the same provider page must not each run a probe pass: the second
 // caller joins the first one's promise instead of spending another 18 completions. Keyed
 // by provider + token + mode, so a waiter never joins a poller's half-answer.
 const inFlight = new Map(); // providerId|token|mode → Promise<result>
+const forceTasks = new Map(); // accountKey -> current forced refresh
 
 export function clearCodeBuddyCatalogCache() {
   verdicts.clear();
@@ -96,6 +98,8 @@ export function clearCodeBuddyCatalogCache() {
   reportedDead.clear();
   reasoningRequired.clear();
   verifying.clear();
+  generations.clear();
+  forceTasks.clear();
   inFlight.clear();
 }
 
@@ -298,7 +302,7 @@ async function probeModel(baseUrl, headers, token, id, fetchFn, timeoutMs, effor
  * Verdicts are per id, not per pass: a model the server published since the last refresh
  * has none at all and must be probed even when everything around it is still cached.
  */
-function splitByVerdicts(providerId, store, models, { forceRefresh = false, now = Date.now() } = {}) {
+function splitByVerdicts(providerId, store, models, { forceRefresh = false, now = Date.now(), isCurrent = () => true } = {}) {
   const kept = [];
   const dropped = [];
   const pending = [];
@@ -311,7 +315,7 @@ function splitByVerdicts(providerId, store, models, { forceRefresh = false, now 
     }
     const reported = reportedUnusable(providerId, model.id);
     if (reported) {
-      store.set(model.id, { usable: false, reason: reported.reason, at: reported.at });
+      if (isCurrent()) store.set(model.id, { usable: false, reason: reported.reason, at: reported.at });
       dropped.push({ id: model.id, reason: reported.reason });
       continue;
     }
@@ -330,7 +334,7 @@ function splitByVerdicts(providerId, store, models, { forceRefresh = false, now 
     // call. But 7 usable ids are absent from it too, so non-membership proves nothing.
     // That asymmetry is what saves ~20 real chat calls per pass.
     if (model.agentListed) {
-      store.set(model.id, { usable: true, reason: "", agentListed: true, at: now });
+      if (isCurrent()) store.set(model.id, { usable: true, reason: "", agentListed: true, at: now });
       kept.push(model);
       continue;
     }
@@ -345,9 +349,10 @@ function splitByVerdicts(providerId, store, models, { forceRefresh = false, now 
  * caching of anything the gateway did not state. `store` is mutated in place so a caller
  * watching the verdicts sees each id land as it is answered.
  */
-async function probePending(providerId, store, pending, { token, baseUrl, headers, fetchFn, log }) {
+async function probePending(providerId, store, pending, { token, baseUrl, headers, fetchFn, log, isCurrent = () => true }) {
   const probeOne = async (model) => {
     const probe = await probeModel(baseUrl, headers, token, model.id, fetchFn, PROBE_TIMEOUT_MS);
+    if (!isCurrent()) return;
     if (probe.answered) {
       store.set(model.id, { usable: true, reason: "", at: Date.now() });
       reportedDead.get(providerId)?.delete(model.id);
@@ -357,6 +362,7 @@ async function probePending(providerId, store, pending, { token, baseUrl, header
       // reasoning_effort. Retry once with "low" — the level probed safe on glm-5.1 and
       // glm-5.0-turbo — and keep the model, remembering that the executor has to inject.
       const retry = await probeModel(baseUrl, headers, token, model.id, fetchFn, PROBE_TIMEOUT_MS, "low");
+      if (!isCurrent()) return;
       if (retry.answered) {
         store.set(model.id, { usable: true, reason: "", thinkingRequired: true, at: Date.now() });
         markReasoningRequired(providerId, model.id);
@@ -476,17 +482,31 @@ export async function resolveCodeBuddyModels(options = {}) {
   // stops two tabs each paying for a pass; the probe itself is shared across modes through
   // `verifying`, so a poll that started it does not make the waiter pay twice.
   const mode = options.forceRefresh ? "force" : options.wait ? "wait" : "poll";
-  const key = `${accountKey(providerId, options.accessToken)}|${mode}`;
+  const account = accountKey(providerId, options.accessToken);
+  const forcing = forceTasks.get(account);
+  if (forcing && !options.forceRefresh) {
+    if (options.wait) return forcing;
+    // Keep polls non-blocking during an explicit refresh: serve the last
+    // immutable table instead of starting a competing verification generation.
+    const cached = catalogs.get(account);
+    return { models: cached?.models || [], dropped: [], warning: cached?.warning };
+  }
+  const key = `${account}|${mode}`;
   const running = inFlight.get(key);
   if (running) return running;
-  const task = resolveCatalog(options).finally(() => inFlight.delete(key));
+  const task = resolveCatalog(options).finally(() => {
+    if (inFlight.get(key) === task) inFlight.delete(key);
+    if (forceTasks.get(account) === task) forceTasks.delete(account);
+  });
   inFlight.set(key, task);
+  if (options.forceRefresh) forceTasks.set(account, task);
   return task;
 }
 
 async function resolveCatalog({
   providerId,
   accessToken,
+  accountId,
   forceRefresh = false,
   wait = false,
   log = null,
@@ -498,13 +518,21 @@ async function resolveCatalog({
 
   const headers = { ...(transport.headers || {}) };
   const account = accountKey(providerId, accessToken);
+  // A forced refresh supersedes every older background pass for this account.
+  // The generation is checked before each shared-state write so a late probe
+  // cannot replace the fresh table or republish stale capabilities.
+  const generation = forceRefresh
+    ? (generations.get(account) || 0) + 1
+    : (generations.get(account) || 1);
+  generations.set(account, generation);
+  const isCurrent = () => generations.get(account) === generation;
   if (!catalogs.has(account)) pruneStaleCaches(Date.now());
   const cached = catalogs.get(account);
   // Hold a failure briefly so a dead credential or a down gateway does not make
   // every /v1/models poll pay a fresh 20s round-trip. forceRefresh (the dashboard
   // button) bypasses this below; a success overwrites the negative entry.
   const fail = (warning) => {
-    catalogs.set(account, { models: [], at: Date.now(), warning });
+    if (isCurrent()) catalogs.set(account, { models: [], at: Date.now(), warning });
     return { models: [], dropped: [], warning };
   };
   let models = null;
@@ -540,10 +568,11 @@ async function resolveCatalog({
     }
     models = normalizeCodeBuddyModels(data, providerId);
     if (!models.length) return fail(`${providerId} catalog empty`);
-    catalogs.set(account, { models, at: Date.now() });
+    if (isCurrent()) catalogs.set(account, { models, at: Date.now() });
   }
 
   const publish = (rows) => {
+    if (!isCurrent()) return;
     setLiveCapabilities(providerId, rows.map((row) => ({
       id: row.id,
       capabilities: {
@@ -553,25 +582,25 @@ async function resolveCatalog({
         // inject one. Without this the routing layer would keep sending a rejected shape.
         ...(requiresReasoningEffort(providerId, row.id) ? { thinkingRequired: true } : {}),
       },
-    })));
+    })), { accountId: accountId || account });
   };
 
   let store = verdicts.get(account);
-  if (!store) {
+  if (!store || forceRefresh) {
     store = new Map();
-    verdicts.set(account, store);
+    if (isCurrent()) verdicts.set(account, store);
   }
 
   // Capabilities are the table's own words — publish them before verifying anything, so
   // the router stops guessing (31 of 33 ids wrong) without waiting on a single completion.
   const now = Date.now();
-  const split = splitByVerdicts(providerId, store, models, { forceRefresh, now });
+  const split = splitByVerdicts(providerId, store, models, { forceRefresh, now, isCurrent });
   publish(split.kept);
 
   const settled = () => {
     // Re-split rather than reuse `split`: the ids just probed now have verdicts, so this
     // is what turns "the gateway refuses it" into a pruned list.
-    const done = splitByVerdicts(providerId, store, models, { now: Date.now() });
+    const done = splitByVerdicts(providerId, store, models, { now: Date.now(), isCurrent });
     publish(done.kept);
     return { models: done.kept, dropped: done.dropped };
   };
@@ -583,6 +612,7 @@ async function resolveCatalog({
       headers,
       fetchFn,
       log,
+      isCurrent,
     });
   };
 
@@ -599,10 +629,13 @@ async function resolveCatalog({
 
   // Start the pass for the ids nobody has a verdict for — once per account, however many
   // callers arrive while it runs.
-  let task = verifying.get(account);
-  if (!task) {
-    task = verify().catch(() => {}).finally(() => verifying.delete(account));
-    verifying.set(account, task);
+  let task = verifying.get(account)?.promise;
+  if (!task || verifying.get(account)?.generation !== generation) {
+    const started = verify().catch(() => {}).finally(() => {
+      if (verifying.get(account)?.promise === started) verifying.delete(account);
+    });
+    task = started;
+    verifying.set(account, { promise: started, generation });
   }
 
   // A client-facing poll must not block: /v1/models is what an SDK hits on startup, and a

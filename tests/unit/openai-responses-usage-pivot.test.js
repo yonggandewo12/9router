@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
+import { openaiResponsesToOpenAIResponse } from "../../open-sse/translator/response/openai-responses.js";
 
 /**
  * Usage must survive the PIVOT, not just the direct openai:openai-responses route.
@@ -83,6 +84,19 @@ const CLAUDE_CHUNKS_WITH_USAGE = [
   { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 42 } },
   { type: "message_stop" },
 ];
+
+describe("Responses incomplete finish mapping", () => {
+  it.each([
+    ["content_filter", "content_filter"],
+    ["max_output_tokens", "length"],
+  ])("maps %s to %s on the Chat Completions pivot", (reason, expected) => {
+    const chunk = openaiResponsesToOpenAIResponse({
+      type: "response.incomplete",
+      response: { id: "resp_1", status: "incomplete", incomplete_details: { reason } },
+    }, {});
+    expect(chunk.choices[0].finish_reason).toBe(expected);
+  });
+});
 
 describe("OpenAI Responses usage across the pivot", () => {
   // The reported failure: a Codex session on a Claude connection grew unbounded

@@ -3,6 +3,7 @@ import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { fetchWithConnectTimeout } from "../utils/fetchTimeout.js";
 import { getExecutor } from "../executors/index.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
+import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 import { getEmbeddingAdapter } from "./embeddingProviders/index.js";
 import { getModelUpstreamId, PROVIDER_ID_TO_ALIAS, getModelParams } from "../config/providerModels.js";
 import { resolveInputType } from "../config/embeddingParams.js";
@@ -31,6 +32,8 @@ export async function handleEmbeddingsCore({
   log,
   onCredentialsRefreshed,
   onRequestSuccess,
+  proxyOptions = null,
+  signal = null,
 }) {
   const { provider, model } = modelInfo;
 
@@ -88,7 +91,8 @@ export async function handleEmbeddingsCore({
       method: "POST",
       headers,
       body: JSON.stringify(requestBody),
-    });
+      signal,
+    }, undefined, proxyOptions);
   } catch (error) {
     const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
     log?.debug?.("EMBEDDINGS", `Fetch error: ${errMsg}`);
@@ -102,11 +106,13 @@ export async function handleEmbeddingsCore({
     (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
       providerResponse.status === HTTP_STATUS.FORBIDDEN)
   ) {
-    const newCredentials = await refreshWithRetry(
-      () => executor.refreshCredentials(credentials, log),
+    // Do not hold the rejected response's socket while a refresh is pending.
+    try { await providerResponse.body?.cancel?.(); } catch { /* noop */ }
+    const newCredentials = await withCredentialRefreshLock(provider, credentials, () => refreshWithRetry(
+      () => executor.refreshCredentials(credentials, log, proxyOptions),
       3,
       log
-    );
+    ));
 
     if (newCredentials?.accessToken || newCredentials?.apiKey) {
       log?.info?.("TOKEN", `${provider.toUpperCase()} | refreshed for embeddings`);
@@ -120,9 +126,8 @@ export async function handleEmbeddingsCore({
           method: "POST",
           headers: retryHeaders,
           body: JSON.stringify(requestBody),
-        });
-        // The 401/403 being replaced has an unread body holding its socket.
-        try { await providerResponse.body?.cancel?.(); } catch { /* noop */ }
+          signal,
+        }, undefined, proxyOptions);
         providerResponse = retryResponse;
       } catch {
         log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);

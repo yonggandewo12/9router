@@ -18,6 +18,21 @@ const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_MODEL = "xai/grok-imagine-video";
 const DEFAULT_TIMEOUT_SEC = 600;
 const DEFAULT_POLL_INTERVAL_MS = 5000;
+const MAX_JSON_RESPONSE_BYTES = 1024 * 1024;
+const DEFAULT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+
+function configuredByteLimit(name, fallback) {
+  const match = String(process.env[name] || "").trim().match(/^(\d+)\s*(b|kb|mb|gb)?$/i);
+  if (!match) return fallback;
+  const units = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3 };
+  const value = Number(match[1]) * units[(match[2] || "b").toLowerCase()];
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function abortReason(signal, fallback = "aborted") {
+  const reason = signal?.reason;
+  return reason instanceof Error ? reason : new Error(fallback);
+}
 
 const TERMINAL_STATUSES = new Set(["done", "failed", "completed", "error", "expired", "cancelled"]);
 const FAILED_STATUSES = new Set(["failed", "error", "expired", "cancelled"]);
@@ -89,6 +104,39 @@ function imageInputToUrl(input) {
   return `data:${mime};base64,${buf.toString("base64")}`;
 }
 
+function readBoundedJsonResponse(res, req) {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    let bytes = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      res.destroy();
+      req.destroy();
+      reject(err);
+    };
+    res.on("data", (chunk) => {
+      if (settled) return;
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > MAX_JSON_RESPONSE_BYTES) {
+        fail(new Error(`Gateway JSON response body exceeds the ${MAX_JSON_RESPONSE_BYTES}-byte limit`));
+        return;
+      }
+      data += chunk;
+    });
+    res.once("end", () => {
+      if (settled) return;
+      settled = true;
+      let parsed = null;
+      try { parsed = data ? JSON.parse(data) : null; } catch { /* keep raw */ }
+      resolve({ status: res.statusCode, headers: res.headers, body: parsed, raw: data });
+    });
+    res.once("error", fail);
+    res.once("aborted", () => fail(new Error("Gateway response was interrupted")));
+  });
+}
+
 /** Minimal JSON request against the local gateway. Returns { status, headers, body }. */
 function gatewayRequest({ host, port, apiKey, method, reqPath, body, signal }) {
   return new Promise((resolve, reject) => {
@@ -101,13 +149,7 @@ function gatewayRequest({ host, port, apiKey, method, reqPath, body, signal }) {
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
     const req = http.request({ hostname: host, port, path: reqPath, method, headers, signal }, (res) => {
-      let data = "";
-      res.on("data", (c) => (data += c));
-      res.on("end", () => {
-        let parsed = null;
-        try { parsed = data ? JSON.parse(data) : null; } catch { /* keep raw */ }
-        resolve({ status: res.statusCode, headers: res.headers, body: parsed, raw: data });
-      });
+      readBoundedJsonResponse(res, req).then(resolve, reject);
     });
     req.on("error", reject);
     if (payload) req.write(payload);
@@ -117,8 +159,16 @@ function gatewayRequest({ host, port, apiKey, method, reqPath, body, signal }) {
 
 const sleep = (ms, signal) =>
   new Promise((resolve, reject) => {
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener?.("abort", () => { clearTimeout(t); reject(new Error("aborted")); }, { once: true });
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(abortReason(signal));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
 
 /**
@@ -128,7 +178,7 @@ const sleep = (ms, signal) =>
 async function pollUntilDone({ host, port, apiKey, requestId, connectionId, timeoutSec, pollIntervalMs, signal, onProgress }) {
   const deadline = Date.now() + timeoutSec * 1000;
   while (true) {
-    if (signal?.aborted) throw new Error("aborted");
+    if (signal?.aborted) throw abortReason(signal);
     if (Date.now() > deadline) {
       throw new Error(`Timed out after ${timeoutSec}s waiting for video job ${requestId}`);
     }
@@ -156,15 +206,7 @@ function gatewayRequestWithConnection({ host, port, apiKey, requestId, connectio
     if (connectionId) headers["x-connection-id"] = connectionId;
     const req = http.request(
       { hostname: host, port, path: `/v1/videos/${encodeURIComponent(requestId)}`, method: "GET", headers, signal },
-      (res) => {
-        let data = "";
-        res.on("data", (c) => (data += c));
-        res.on("end", () => {
-          let parsed = null;
-          try { parsed = data ? JSON.parse(data) : null; } catch { /* keep raw */ }
-          resolve({ status: res.statusCode, body: parsed, raw: data });
-        });
-      }
+      (res) => readBoundedJsonResponse(res, req).then(resolve, reject)
     );
     req.on("error", reject);
     req.end();
@@ -177,12 +219,25 @@ function gatewayRequestWithConnection({ host, port, apiKey, requestId, connectio
  */
 async function downloadToFile(url, outputPath, { signal } = {}) {
   const partPath = `${outputPath}.part`;
+  const maxBytes = configuredByteLimit("NINEROUTER_XAI_VIDEO_MAX_DOWNLOAD_BYTES", DEFAULT_MAX_DOWNLOAD_BYTES);
   await new Promise((resolve, reject) => {
-    const cleanupAnd = (fn) => (err) => {
-      try { fs.unlinkSync(partPath); } catch { /* not created yet */ }
-      fn(err);
+    let settled = false;
+    let out = null;
+    let activeRequest = null;
+    const cleanupAndReject = (err) => {
+      if (settled) return;
+      settled = true;
+      try { activeRequest?.destroy(); } catch {}
+      if (out) out.destroy();
+      const done = () => {
+        try { fs.unlinkSync(partPath); } catch { /* not created yet */ }
+        reject(err);
+      };
+      if (out && !out.closed) out.once("close", done);
+      else done();
     };
     const get = (target, redirectsLeft) => {
+      if (signal?.aborted) return cleanupAndReject(abortReason(signal));
       const mod = target.startsWith("https:") ? https : http;
       const req = mod.get(target, { signal }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
@@ -191,19 +246,43 @@ async function downloadToFile(url, outputPath, { signal } = {}) {
         }
         if (res.statusCode !== 200) {
           res.resume();
-          return cleanupAnd(reject)(new Error(`Download failed: HTTP ${res.statusCode}`));
+          return cleanupAndReject(new Error(`Download failed: HTTP ${res.statusCode}`));
         }
-        const out = fs.createWriteStream(partPath);
+        const declaredLength = Number(res.headers["content-length"] || 0);
+        if (Number.isSafeInteger(declaredLength) && declaredLength > maxBytes) {
+          res.resume();
+          return cleanupAndReject(new Error(`Download exceeds the ${maxBytes}-byte size limit`));
+        }
+        out = fs.createWriteStream(partPath);
+        activeRequest = req;
+        let received = 0;
+        res.on("data", (chunk) => {
+          if (settled) return;
+          received += chunk.length;
+          if (received > maxBytes) {
+            cleanupAndReject(new Error(`Download exceeds the ${maxBytes}-byte size limit`));
+          }
+        });
         res.pipe(out);
-        out.on("finish", () => out.close(resolve));
-        out.on("error", cleanupAnd(reject));
-        res.on("error", cleanupAnd(reject));
+        out.once("finish", () => out.close((err) => {
+          if (err) cleanupAndReject(err);
+          else { settled = true; resolve(); }
+        }));
+        out.once("error", cleanupAndReject);
+        res.once("error", cleanupAndReject);
+        res.once("aborted", () => cleanupAndReject(new Error("Download was interrupted")));
       });
-      req.on("error", cleanupAnd(reject));
+      activeRequest = req;
+      req.once("error", cleanupAndReject);
     };
     get(url, 5);
   });
-  fs.renameSync(partPath, outputPath);
+  try {
+    fs.renameSync(partPath, outputPath);
+  } catch (err) {
+    try { fs.unlinkSync(partPath); } catch { /* already absent */ }
+    throw err;
+  }
 }
 
 async function run(argv) {
@@ -226,12 +305,15 @@ async function run(argv) {
   }
 
   const controller = new AbortController();
+  const timeoutMs = opts.timeoutSec * 1000;
+  const deadlineTimer = setTimeout(() => {
+    controller.abort(new Error(`Timed out after ${opts.timeoutSec}s for video job`));
+  }, timeoutMs);
   const partPath = `${opts.output}.part`;
+  let interrupted = false;
   const onSigint = () => {
-    controller.abort();
-    try { fs.unlinkSync(partPath); } catch { /* absent */ }
-    console.error("\n✋ Cancelled");
-    process.exit(130);
+    interrupted = true;
+    controller.abort(new Error("Cancelled"));
   };
   process.on("SIGINT", onSigint);
 
@@ -290,9 +372,11 @@ async function run(argv) {
     return 0;
   } catch (err) {
     if (process.stdout.isTTY) process.stdout.write("\n");
-    console.error(`❌ ${sanitizeText(err?.message || String(err))}`);
-    return 1;
+    const error = controller.signal.aborted ? abortReason(controller.signal, err?.message) : err;
+    console.error(`❌ ${sanitizeText(error?.message || String(error))}`);
+    return interrupted ? 130 : 1;
   } finally {
+    clearTimeout(deadlineTimer);
     process.removeListener("SIGINT", onSigint);
   }
 }

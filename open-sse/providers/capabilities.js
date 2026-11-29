@@ -649,6 +649,15 @@ export const PROVIDER_CAPABILITIES = {
   },
 };
 
+// Intl and CN are the same OpenAI-compatible gateway family. Reuse only the rows
+// whose model ids are actually published by intl; aliasing the whole CN table
+// advertised retired CN-only ids and left intl-only ids on vendor-native defaults.
+PROVIDER_CAPABILITIES["codebuddy-intl"] = Object.fromEntries(
+  ["glm-5.2", "glm-5.1", "glm-5.0-turbo", "minimax-m3", "deepseek-v4-pro", "deepseek-v4.1-flash"]
+    .map((id) => [id, PROVIDER_CAPABILITIES["codebuddy-cn"][id]])
+    .filter(([, caps]) => caps)
+);
+
 // Qoder model capability table. The model ids are opaque (`dmodel`, `kmodel`,
 // `qmodel_38max`), so the name heuristics in PATTERN_CAPABILITIES match none of
 // them — without this table every Qoder model is reported text-only and an
@@ -1133,8 +1142,14 @@ export function getCapabilitiesForModel(provider, model) {
   // provider id ("codebuddy-cn") or the wire alias ("cbcn"), and a miss here is exactly
   // the split brain this layer exists to close — advertised numbers right, routed numbers
   // wrong.
-  const live = getLiveCapabilities(provider, baseModel) || getLiveCapabilities(PROVIDER_ID_BY_ALIAS.get(provider), baseModel);
-  return live ? { ...base, ...live } : base;
+  const canonicalProvider = PROVIDER_ID_BY_ALIAS.get(provider) || provider;
+  const live = getLiveCapabilities(provider, baseModel) || getLiveCapabilities(canonicalProvider, baseModel);
+  const resolved = live ? { ...base, ...live } : base;
+  // CodeBuddy intl publishes the same OpenAI reasoning_effort wire as CN for every
+  // model, including ids whose numeric limits still come from generic patterns.
+  return canonicalProvider === "codebuddy-intl"
+    ? { ...resolved, thinkingFormat: "openai" }
+    : resolved;
 }
 
 // Gemini 4 (Hydrogen/Carbon/Argon) drops sampling params and requires functionResponse-last merged user turns.

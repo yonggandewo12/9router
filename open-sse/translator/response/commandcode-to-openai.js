@@ -152,14 +152,17 @@ export function commandCodeToOpenAIResponse(chunk, state) {
     }
     case "finish-step": {
       state.finishReason = mapFinishReason(event.finishReason);
-      if (event.usage) state.usage = event.usage;
+      if (event.usage) state.usage = toOpenAIUsage(event.usage, "commandcode");
       break;
     }
     case "finish": {
       const finishReason = state.finishReason || mapFinishReason(event.finishReason || "stop");
       const finalChunk = makeChunk(state, {}, finishReason);
-      const totalUsage = event.totalUsage || state.usage;
-      const usage = toOpenAIUsage(totalUsage, "commandcode");
+      // state.usage is already OpenAI-shaped. Normalize a native totalUsage once,
+      // then keep state and the client chunk on that same representation.
+      const totalUsage = event.totalUsage ? toOpenAIUsage(event.totalUsage, "commandcode") : null;
+      const usage = totalUsage || state.usage;
+      if (totalUsage) state.usage = totalUsage;
       if (usage) finalChunk.usage = usage;
       out.push(finalChunk);
       break;

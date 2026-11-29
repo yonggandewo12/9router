@@ -1,10 +1,10 @@
 import { Buffer } from "node:buffer";
 import { createErrorResult } from "../utils/error.js";
-import { fetchWithConnectTimeout } from "../utils/fetchTimeout.js";
+import { fetchWithConnectTimeout, readResponseTextLimited, hasConfiguredProxy } from "../utils/fetchTimeout.js";
 import { transcribeGeminiLive } from "./geminiLiveStt.js";
 import { transcribeCodex } from "./codexStt.js";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelUpstreamId } from "../config/providerModels.js";
-import { HTTP_STATUS } from "../config/runtimeConfig.js";
+import { HTTP_STATUS, ASSEMBLYAI_TIMEOUT_MS, ASSEMBLYAI_POLL_INTERVAL_MS } from "../config/runtimeConfig.js";
 
 // Next.js polyfills globalThis.FormData with a Web API implementation that lacks
 // internal undici symbols. When passed to fetch(), undici cannot serialize it as
@@ -44,14 +44,14 @@ function resolveAudioContentType(file) {
 
 async function upstreamError(res) {
   let txt = "";
-  try { txt = await res.text(); } catch {}
+  try { txt = await readResponseTextLimited(res); } catch {}
   let msg = txt || `Upstream error (${res.status})`;
   try { const j = JSON.parse(txt); msg = j?.error?.message || j?.error || j?.message || msg; } catch {}
   return createErrorResult(res.status, typeof msg === "string" ? msg : JSON.stringify(msg));
 }
 
 // Deepgram: raw binary POST + model query param
-async function transcribeDeepgram(cfg, file, model, token, formData) {
+async function transcribeDeepgram(cfg, file, model, token, formData, fetchImpl) {
   const url = new URL(cfg.baseUrl);
   url.searchParams.set("model", model);
   url.searchParams.set("smart_format", "true");
@@ -61,7 +61,7 @@ async function transcribeDeepgram(cfg, file, model, token, formData) {
   else url.searchParams.set("detect_language", "true");
 
   const buf = await file.arrayBuffer();
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     method: "POST",
     headers: { ...buildAuthHeaders(cfg, token), "Content-Type": resolveAudioContentType(file) },
     body: buf,
@@ -72,55 +72,92 @@ async function transcribeDeepgram(cfg, file, model, token, formData) {
   return jsonResponse({ text });
 }
 
-// AssemblyAI: upload → submit → poll (max 120s)
-async function transcribeAssemblyAI(cfg, file, model, token) {
-  const auth = buildAuthHeaders(cfg, token);
-  const buf = await file.arrayBuffer();
-  const up = await fetch("https://api.assemblyai.com/v2/upload", {
-    method: "POST", headers: { ...auth, "Content-Type": "application/octet-stream" }, body: buf,
-  });
-  if (!up.ok) return upstreamError(up);
-  const { upload_url } = await up.json();
-
-  const sub = await fetch(cfg.baseUrl, {
-    method: "POST",
-    headers: { ...auth, "Content-Type": "application/json" },
-    body: JSON.stringify({ audio_url: upload_url, speech_models: [model], language_detection: true }),
-  });
-  if (!sub.ok) return upstreamError(sub);
-  const { id } = await sub.json();
-
-  const start = Date.now();
-  while (Date.now() - start < 120_000) {
-    await new Promise((r) => setTimeout(r, 2000));
-    // Bounded like the image poll loops: the deadline is only re-checked after a poll
-    // returns, so one hung request would outrun the 120s budget entirely.
-    const poll = await fetchWithConnectTimeout(`${cfg.baseUrl}/${id}`, { headers: auth });
-    if (!poll.ok) {
-      // An unread error body keeps its socket, and this loop can run sixty times.
-      try { await poll.body?.cancel?.(); } catch { /* noop */ }
-      continue;
+function abortableSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
     }
-    const r = await poll.json();
-    if (r.status === "completed") return jsonResponse({ text: r.text || "" });
-    if (r.status === "error") return createErrorResult(500, r.error || "AssemblyAI failed");
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+// AssemblyAI: upload → submit → poll, all bounded by one 120s deadline that
+// starts before the upload (not after it) and also aborts body reads and sleeps.
+async function transcribeAssemblyAI(cfg, file, model, token, fetchImpl, callerSignal = null) {
+  const timeoutSignal = AbortSignal.timeout(ASSEMBLYAI_TIMEOUT_MS);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+  const interruptedResult = () => callerSignal?.aborted
+    ? createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "AssemblyAI transcription cancelled")
+    : createErrorResult(HTTP_STATUS.GATEWAY_TIMEOUT, "AssemblyAI timeout after 120s");
+  try {
+    const auth = buildAuthHeaders(cfg, token);
+    const buf = await file.arrayBuffer();
+    const up = await fetchImpl("https://api.assemblyai.com/v2/upload", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/octet-stream" },
+      body: buf,
+      signal,
+    });
+    if (!up.ok) {
+      const errorResult = await upstreamError(up);
+      return signal.aborted ? interruptedResult() : errorResult;
+    }
+    const { upload_url } = await up.json();
+
+    const sub = await fetchImpl(cfg.baseUrl, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ audio_url: upload_url, speech_models: [model], language_detection: true }),
+      signal,
+    });
+    if (!sub.ok) {
+      const errorResult = await upstreamError(sub);
+      return signal.aborted ? interruptedResult() : errorResult;
+    }
+    const { id } = await sub.json();
+
+    while (!signal.aborted) {
+      await abortableSleep(ASSEMBLYAI_POLL_INTERVAL_MS, signal);
+      const poll = await fetchImpl(`${cfg.baseUrl}/${id}`, { headers: auth, signal });
+      if (!poll.ok) {
+        // An unread error body keeps its socket, and this loop can run sixty times.
+        try { await poll.body?.cancel?.(); } catch { /* noop */ }
+        continue;
+      }
+      const r = await poll.json();
+      if (signal.aborted) break;
+      if (r.status === "completed") return jsonResponse({ text: r.text || "" });
+      if (r.status === "error") return createErrorResult(500, r.error || "AssemblyAI failed");
+    }
+  } catch (error) {
+    if (!callerSignal?.aborted && !timeoutSignal.aborted) throw error;
   }
-  return createErrorResult(504, "AssemblyAI timeout after 120s");
+
+  return interruptedResult();
 }
 
 // Nvidia NIM: multipart, normalize response
-async function transcribeNvidia(cfg, file, model, token) {
+async function transcribeNvidia(cfg, file, model, token, fetchImpl) {
   const fd = new FormData();
   fd.append("file", file, file.name || "audio.wav");
   fd.append("model", model);
-  const res = await fetch(cfg.baseUrl, { method: "POST", headers: buildAuthHeaders(cfg, token), body: fd });
+  const res = await fetchImpl(cfg.baseUrl, { method: "POST", headers: buildAuthHeaders(cfg, token), body: fd });
   if (!res.ok) return upstreamError(res);
   const data = await res.json();
   return jsonResponse({ text: data.text || data.transcript || "" });
 }
 
 // Gemini: generateContent with inline_data audio + transcription prompt
-async function transcribeGemini(cfg, file, model, token, formData) {
+async function transcribeGemini(cfg, file, model, token, formData, fetchImpl) {
   const buf = await file.arrayBuffer();
   const b64 = Buffer.from(buf).toString("base64");
   const mime = resolveAudioContentType(file);
@@ -132,7 +169,7 @@ async function transcribeGemini(cfg, file, model, token, formData) {
   if (typeof lang === "string" && lang.trim()) promptText += ` Language: ${lang.trim()}.`;
 
   const url = `${cfg.baseUrl}/${model}:generateContent?key=${token}`;
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -148,7 +185,7 @@ async function transcribeGemini(cfg, file, model, token, formData) {
 // ElevenLabs Scribe: multipart POST /v1/speech-to-text (xi-api-key).
 // Optional renderings (srt/vtt/seg_json) come back as `additional_formats`; the
 // requested one is served verbatim instead of being fabricated from the JSON body.
-async function transcribeElevenLabs(cfg, file, model, token, formData) {
+async function transcribeElevenLabs(cfg, file, model, token, formData, fetchImpl) {
   const fd = new FormData();
   fd.append("file", file, file.name || "audio.wav");
   fd.append("model_id", model);
@@ -186,7 +223,7 @@ async function transcribeElevenLabs(cfg, file, model, token, formData) {
     fd.append("additional_formats", JSON.stringify([{ format: extraFormat }]));
   }
 
-  const res = await fetch(cfg.baseUrl, { method: "POST", headers: buildAuthHeaders(cfg, token), body: fd });
+  const res = await fetchImpl(cfg.baseUrl, { method: "POST", headers: buildAuthHeaders(cfg, token), body: fd });
   if (!res.ok) return upstreamError(res);
 
   const data = await res.json();
@@ -232,11 +269,11 @@ function textResponse(body) {
 }
 
 // HuggingFace: POST raw binary to {baseUrl}/{model_id}
-async function transcribeHuggingFace(cfg, file, model, token) {
+async function transcribeHuggingFace(cfg, file, model, token, fetchImpl) {
   if (model.includes("..") || model.includes("//")) return createErrorResult(400, "Invalid model ID");
   const url = `${cfg.baseUrl.replace(/\/+$/, "")}/${model}`;
   const buf = await file.arrayBuffer();
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     method: "POST",
     headers: { ...buildAuthHeaders(cfg, token), "Content-Type": resolveAudioContentType(file) },
     body: buf,
@@ -247,7 +284,7 @@ async function transcribeHuggingFace(cfg, file, model, token) {
 }
 
 // Default: OpenAI/Groq/Whisper-compatible multipart
-async function transcribeOpenAICompatible(cfg, file, model, token, formData) {
+async function transcribeOpenAICompatible(cfg, file, model, token, formData, fetchImpl) {
   const fd = new FormData();
   fd.append("file", file, file.name || "audio.wav");
   fd.append("model", model);
@@ -255,7 +292,7 @@ async function transcribeOpenAICompatible(cfg, file, model, token, formData) {
     const v = formData.get(k);
     if (v !== null && v !== undefined && v !== "") fd.append(k, v);
   }
-  const res = await fetch(cfg.baseUrl, { method: "POST", headers: buildAuthHeaders(cfg, token), body: fd });
+  const res = await fetchImpl(cfg.baseUrl, { method: "POST", headers: buildAuthHeaders(cfg, token), body: fd });
   if (!res.ok) return upstreamError(res);
   const ct = res.headers.get("content-type") || "application/json";
   const txt = await res.text();
@@ -325,11 +362,22 @@ export async function handleSttCore({ provider, model, formData, credentials, st
   // restored before it goes upstream. resolveModelTransport above must keep
   // matching on the bare id, which is what the registry stores.
   const wireModel = getModelUpstreamId(PROVIDER_ID_TO_ALIAS[provider] || provider, model) || model;
+  const fetchImpl = (url, init = {}) => fetchWithConnectTimeout(
+    url,
+    { ...init, signal: init.signal || signal },
+    undefined,
+    proxyOptions
+  );
 
   try {
     switch (marker || cfg.format) {
       case "gemini-live": {
-        const live = await transcribeGeminiLive({ cfg, file, model: wireModel, token, formData, mimeType: resolveAudioContentType(file) });
+        // The global WebSocket transport has no proxy dispatcher. Never silently
+        // bypass a configured egress policy, even when strictProxy is false.
+        if (hasConfiguredProxy(proxyOptions)) {
+          return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Gemini Live STT does not support a configured proxy");
+        }
+        const live = await transcribeGeminiLive({ cfg, file, model: wireModel, token, formData, mimeType: resolveAudioContentType(file), signal });
         // response_format parity with the OpenAI-compatible transport: default
         // envelope stays {text}; verbose_json adds segments mapped from the
         // Live API's incremental inputTranscription deltas. Those frames carry
@@ -345,13 +393,13 @@ export async function handleSttCore({ provider, model, formData, credentials, st
         }
         return jsonResponse({ text: live.text });
       }
-      case "deepgram":        return await transcribeDeepgram(cfg, file, wireModel, token, formData);
-      case "assemblyai":      return await transcribeAssemblyAI(cfg, file, wireModel, token);
-      case "nvidia-asr":      return await transcribeNvidia(cfg, file, wireModel, token);
-      case "huggingface-asr": return await transcribeHuggingFace(cfg, file, wireModel, token);
-      case "gemini-stt":      return await transcribeGemini(cfg, file, wireModel, token, formData);
-      case "elevenlabs-stt":  return await transcribeElevenLabs(cfg, file, wireModel, token, formData);
-      default:                return await transcribeOpenAICompatible(cfg, file, wireModel, token, formData);
+      case "deepgram":        return await transcribeDeepgram(cfg, file, wireModel, token, formData, fetchImpl);
+      case "assemblyai":      return await transcribeAssemblyAI(cfg, file, wireModel, token, fetchImpl, signal);
+      case "nvidia-asr":      return await transcribeNvidia(cfg, file, wireModel, token, fetchImpl);
+      case "huggingface-asr": return await transcribeHuggingFace(cfg, file, wireModel, token, fetchImpl);
+      case "gemini-stt":      return await transcribeGemini(cfg, file, wireModel, token, formData, fetchImpl);
+      case "elevenlabs-stt":  return await transcribeElevenLabs(cfg, file, wireModel, token, formData, fetchImpl);
+      default:                return await transcribeOpenAICompatible(cfg, file, wireModel, token, formData, fetchImpl);
     }
   } catch (err) {
     return createErrorResult(err.status || HTTP_STATUS.BAD_GATEWAY, err.message || "STT request failed");

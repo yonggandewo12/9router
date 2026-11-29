@@ -41,7 +41,7 @@ describe("Fal API-key validation (#993)", () => {
     fetch.mockResolvedValueOnce(new Response("", { status }));
     const response = await POST(request());
     expect(await response.json()).toEqual({
-      valid: false, error: `Unable to verify API key (Fal returned ${status})`,
+      valid: false, inconclusive: true, error: `Unable to verify API key (Fal returned ${status})`,
     });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -49,7 +49,7 @@ describe("Fal API-key validation (#993)", () => {
   it("preserves a network error rather than reporting unsupported validation", async () => {
     fetch.mockRejectedValueOnce(new Error("network unavailable"));
     const response = await POST(request());
-    expect(await response.json()).toEqual({ valid: false, error: "network unavailable" });
+    expect(await response.json()).toEqual({ valid: false, inconclusive: true, error: "network unavailable" });
   });
 
   it("still requires a key before making any probe", async () => {

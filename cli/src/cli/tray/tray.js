@@ -110,9 +110,16 @@ function handleClick(index, options, onAutostartToggle) {
     } catch (e) {}
   } else if (index === MENU_INDEX.QUIT) {
     console.log("\n👋 Shutting down...");
-    if (onQuit) onQuit();
-    killTray();
-    setTimeout(() => process.exit(0), 500);
+    const quit = async () => {
+      try {
+        if (onQuit) await onQuit();
+        else await killTray();
+      } finally {
+        // Never bypass an asynchronous onQuit cleanup with a fixed timer.
+        process.exit(0);
+      }
+    };
+    Promise.resolve().then(quit).catch(() => process.exit(1));
   }
 }
 
@@ -326,15 +333,19 @@ function initUnixTray(options) {
   }
 }
 
+function defaultTrayProcessAlive(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return err && err.code === "EPERM"; }
+}
+
 /**
  * Kill tray, wait Go binary fully exit (returns Promise).
  * Critical for hide-to-tray: macOS must release NSStatusItem before bgProcess
  * spawns a new tray, otherwise the new icon silently fails to register.
  */
-function killTray() {
-  const instance = trayInstance;
+function killTray(instance = trayInstance, { isAlive = defaultTrayProcessAlive } = {}) {
+  if (instance === trayInstance) trayInstance = null;
   const wasWin = isWinTray;
-  trayInstance = null;
   if (!instance) return Promise.resolve();
 
   if (wasWin) {
@@ -362,20 +373,32 @@ function killTray() {
 
   return new Promise((resolve) => {
     let done = false;
-    const finish = () => { if (done) return; done = true; closeIpc(); resolve(); };
+    let termTimer = null;
+    let killTimer = null;
+    let poll = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (termTimer) clearTimeout(termTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (poll) clearInterval(poll);
+      proc.off("exit", finish);
+      closeIpc();
+      resolve();
+    };
 
     proc.once("exit", finish);
     gracefulQuit();
+    if (done) return;
 
     // Escalate: SIGTERM after 800ms, SIGKILL after 1600ms if still alive.
-    setTimeout(() => { try { process.kill(proc.pid, 0); proc.kill("SIGTERM"); } catch (e) {} }, 800);
-    setTimeout(() => { try { process.kill(proc.pid, 0); proc.kill("SIGKILL"); } catch (e) {} }, 1600);
+    termTimer = setTimeout(() => { try { if (isAlive(proc.pid)) proc.kill("SIGTERM"); } catch (e) {} }, 800);
+    killTimer = setTimeout(() => { try { if (isAlive(proc.pid)) proc.kill("SIGKILL"); } catch (e) {} }, 1600);
 
     // Fallback poll in case "exit" never fires (detached child, pipe closed)
     const deadline = Date.now() + 3000;
-    const poll = setInterval(() => {
-      try { process.kill(proc.pid, 0); } catch { clearInterval(poll); finish(); return; }
-      if (Date.now() > deadline) { clearInterval(poll); finish(); }
+    poll = setInterval(() => {
+      if (!isAlive(proc.pid) || Date.now() > deadline) finish();
     }, 50);
   });
 }

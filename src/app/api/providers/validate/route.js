@@ -18,8 +18,43 @@ import { normalizeProviderId } from "@/lib/providerNormalization";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { hasWebIdentityProbe, fetchWebIdentity } from "open-sse/services/webIdentity.js";
 
+function authProbeResult(status, { acceptedStatuses = [], credential = "API key" } = {}) {
+  if (status === 401 || status === 403) {
+    return { valid: false, error: `Invalid ${credential}` };
+  }
+  if ((status >= 200 && status < 300) || acceptedStatuses.includes(status)) {
+    return { valid: true, error: null };
+  }
+  return {
+    valid: false,
+    inconclusive: true,
+    error: `Unable to verify ${credential} (upstream returned ${status})`,
+  };
+}
+
+async function responseHasKnownAuthError(res) {
+  let body;
+  try {
+    body = typeof res.text === "function" ? await res.text() : JSON.stringify(await res.json());
+  } catch {
+    return false;
+  }
+  return /api[_\s-]?key[_\s-]?(?:invalid|not[_\s-]?valid|expired|revoked|missing)/i.test(body || "")
+    || /invalid[_\s-]?(?:api[_\s-]?)?key/i.test(body || "")
+    || /\b(?:unauthenticated|unauthorized|authentication[_\s-]?failed|invalid[_\s-]?credential|permission[_\s-]?denied)\b/i.test(body || "");
+}
+
+async function vertexProbeResult(res) {
+  // Vertex can report an invalid key as HTTP 400 (API_KEY_INVALID). Other 400s
+  // and model 404s only prove that the request passed authentication.
+  if ((res.status === 400 || res.status === 404) && await responseHasKnownAuthError(res)) {
+    return { valid: false, error: "Invalid API key" };
+  }
+  return authProbeResult(res.status, { acceptedStatuses: [400, 404] });
+}
+
 // Probe a webSearch/webFetch provider using its searchConfig/fetchConfig.
-// Returns true if API key is accepted (status !== 401 && !== 403).
+// Returns null when this provider is not handled by the web probe.
 async function probeWebProvider(provider, apiKey) {
   const p = AI_PROVIDERS[provider];
   if (!p) return null;
@@ -29,7 +64,7 @@ async function probeWebProvider(provider, apiKey) {
   if (!isWebOnly) return null;
   const cfg = p.searchConfig || p.fetchConfig;
   if (!cfg) return null;
-  if (cfg.authType === "none") return true; // no-auth (e.g. searxng)
+  if (cfg.authType === "none") return { valid: true, error: null }; // no-auth (e.g. searxng)
 
   let url = cfg.validateUrl || cfg.baseUrl;
   const headers = { "Content-Type": "application/json" };
@@ -50,11 +85,11 @@ async function probeWebProvider(provider, apiKey) {
   }
 
   const res = await fetch(url, { method: cfg.method, headers, body, signal: AbortSignal.timeout(8000) });
-  return res.status !== 401 && res.status !== 403;
+  return authProbeResult(res.status);
 }
 
 // Probe a media provider (tts/embedding/stt/image/video) using *Config.
-// Returns true if API key is accepted; null to skip (let default handler decide).
+// Returns a validation result, or null to skip (let default handler decide).
 async function probeMediaProvider(provider, apiKey) {
   const p = AI_PROVIDERS[provider];
   if (!p) return null;
@@ -69,11 +104,15 @@ async function probeMediaProvider(provider, apiKey) {
   const isMediaOnly = kinds.every((k) => MEDIA_KINDS.has(k));
   if (!isMediaOnly) return null;
   const cfg = p.ttsConfig || p.sttConfig || p.embeddingConfig || p.imageConfig || p.videoConfig || p.musicConfig;
-  // No probe config → best-effort accept (validate at usage time)
-  if (!cfg) return true;
-  if (p.noAuth || cfg.authType === "none") return true;
-  // Skip auth schemes that need provider-specific data
-  if (cfg.authHeader === "playht" || cfg.authHeader === "aws-sigv4") return true;
+  // Without an authentication probe there is no evidence to mark the key valid.
+  if (!cfg) {
+    return { valid: false, inconclusive: true, error: "No authentication probe is available for this provider" };
+  }
+  if (p.noAuth || cfg.authType === "none") return { valid: true, error: null };
+  // These schemes need provider-specific data that this endpoint does not have.
+  if (cfg.authHeader === "playht" || cfg.authHeader === "aws-sigv4") {
+    return { valid: false, inconclusive: true, error: "No authentication probe is available for this provider" };
+  }
 
   const headers = { "Content-Type": "application/json", ...(cfg.extraHeaders || {}) };
 
@@ -95,7 +134,7 @@ async function probeMediaProvider(provider, apiKey) {
     body: method === "GET" ? undefined : JSON.stringify({ input: "ping", text: "ping", prompt: "ping", model: getDefaultModel(provider) || "test" }),
     signal: AbortSignal.timeout(8000),
   });
-  return res.status !== 401 && res.status !== 403;
+  return authProbeResult(res.status);
 }
 
 // POST /api/providers/validate - Validate API key with provider
@@ -116,6 +155,12 @@ export async function POST(request) {
 
     let isValid = false;
     let error = null;
+    let inconclusive = false;
+    const applyValidationResult = (result) => {
+      isValid = result.valid;
+      error = result.error;
+      inconclusive = result.inconclusive === true;
+    };
 
     // Validate with each provider
     try {
@@ -128,11 +173,7 @@ export async function POST(request) {
         const res = await fetch(modelsUrl, {
           headers: { "Authorization": `Bearer ${apiKey}` },
         });
-        isValid = res.ok;
-        return NextResponse.json({
-          valid: isValid,
-          error: isValid ? null : "Invalid API key",
-        });
+        return NextResponse.json(authProbeResult(res.status));
       }
 
       // Custom Embedding nodes: probe /models (most embedding APIs are OpenAI-compatible)
@@ -146,11 +187,12 @@ export async function POST(request) {
           headers: { "Authorization": `Bearer ${apiKey}` },
         });
         if (modelsRes.ok) {
-          return NextResponse.json({ valid: true });
+          return NextResponse.json({ valid: true, error: null });
         }
-        // Auth errors are definitive
-        if (modelsRes.status === 401 || modelsRes.status === 403) {
-          return NextResponse.json({ valid: false, error: "Invalid API key" });
+        // Auth errors are definitive. Rate limits and server errors say nothing
+        // about the key and must not trigger a second, billable probe.
+        if (modelsRes.status === 401 || modelsRes.status === 403 || modelsRes.status === 429 || modelsRes.status >= 500) {
+          return NextResponse.json(authProbeResult(modelsRes.status));
         }
         // Fallback: probe /embeddings with a common test model — many providers lack /models
         const embedRes = await fetch(`${baseUrl}/embeddings`, {
@@ -158,12 +200,9 @@ export async function POST(request) {
           headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({ model: "test", input: "ping" }),
         });
-        // 401/403 = bad key; anything else (including 400 "model not found") means key works
-        isValid = embedRes.status !== 401 && embedRes.status !== 403;
-        return NextResponse.json({
-          valid: isValid,
-          error: isValid ? null : "Invalid API key",
-        });
+        // A provider-documented 400 ("model not found") proves the request passed
+        // auth; 429/5xx and unknown statuses remain inconclusive.
+        return NextResponse.json(authProbeResult(embedRes.status, { acceptedStatuses: [400] }));
       }
 
       if (isAnthropicCompatibleProvider(provider)) {
@@ -195,12 +234,9 @@ export async function POST(request) {
           }),
         });
 
-        // 400/529 still confirms key accepted; only 401/403 = bad key
-        isValid = res.status !== 401 && res.status !== 403;
-        return NextResponse.json({
-          valid: isValid,
-          error: isValid ? null : "Invalid API key",
-        });
+        // A 400 can be a model/request rejection after authentication. A 529 is
+        // upstream overload, not proof that the key works.
+        return NextResponse.json(authProbeResult(res.status, { acceptedStatuses: [400] }));
       }
 
       if (provider === "cloudflare-ai") {
@@ -219,11 +255,13 @@ export async function POST(request) {
             max_tokens: 1,
           }),
         });
-        isValid = cfRes.status !== 401 && cfRes.status !== 403 && cfRes.status !== 404;
-        return NextResponse.json({
-          valid: isValid,
-          error: isValid ? null : "Invalid API token or Account ID",
-        });
+        if (cfRes.status === 404) {
+          return NextResponse.json({ valid: false, error: "Invalid API token or Account ID" });
+        }
+        return NextResponse.json(authProbeResult(cfRes.status, {
+          acceptedStatuses: [400],
+          credential: "API token or Account ID",
+        }));
       }
 
       if (provider === "azure") {
@@ -248,35 +286,32 @@ export async function POST(request) {
             max_tokens: 1,
           }),
         });
-        isValid = azureRes.status !== 401 && azureRes.status !== 403;
-        return NextResponse.json({
-          valid: isValid,
-          error: isValid ? null : "Invalid API key or Azure configuration",
-        });
+        return NextResponse.json(authProbeResult(azureRes.status, {
+          acceptedStatuses: [400],
+          credential: "API key or Azure configuration",
+        }));
       }
 
       // AWS-signed providers (Bedrock) have no bearer key for the generic probes below, which
       // would reject bedrock outright and send bedrock-xai to a literal "{region}" host.
       if (AI_PROVIDERS[provider]?.credentialForm === "aws") {
-        return NextResponse.json(await probeBedrockCredentials({ apiKey, providerSpecificData }, fetch));
+        const result = await probeBedrockCredentials({ apiKey, providerSpecificData }, fetch);
+        if (!result.valid && /HTTP (?:429|5\d\d)|timed out/i.test(result.error || "")) {
+          return NextResponse.json({ ...result, inconclusive: true });
+        }
+        return NextResponse.json(result);
       }
 
       // Generic probe for webSearch/webFetch providers (config-driven)
       const webResult = await probeWebProvider(provider, apiKey);
       if (webResult !== null) {
-        return NextResponse.json({
-          valid: webResult,
-          error: webResult ? null : "Invalid API key",
-        });
+        return NextResponse.json(webResult);
       }
 
       // Generic probe for tts/embedding providers (config-driven)
       const mediaResult = await probeMediaProvider(provider, apiKey);
       if (mediaResult !== null) {
-        return NextResponse.json({
-          valid: mediaResult,
-          error: mediaResult ? null : "Invalid API key",
-        });
+        return NextResponse.json(mediaResult);
       }
 
       switch (provider) {
@@ -286,12 +321,9 @@ export async function POST(request) {
             headers: { Authorization: `Key ${apiKey}` },
             signal: AbortSignal.timeout(8000),
           });
-          isValid = res.ok;
-          if (!isValid) {
-            error = res.status === 401 || res.status === 403
-              ? "Invalid API key"
-              : `Unable to verify API key (Fal returned ${res.status})`;
-          }
+          const result = authProbeResult(res.status);
+          if (result.inconclusive) result.error = `Unable to verify API key (Fal returned ${res.status})`;
+          applyValidationResult(result);
           break;
         }
 
@@ -299,14 +331,14 @@ export async function POST(request) {
           const openaiRes = await fetch("https://api.openai.com/v1/models", {
             headers: { "Authorization": `Bearer ${apiKey}` },
           });
-          isValid = openaiRes.ok;
+          applyValidationResult(authProbeResult(openaiRes.status));
           break;
 
         case "vercel-ai-gateway":
           const vercelAiGatewayRes = await fetch("https://ai-gateway.vercel.sh/v1/models", {
             headers: { "Authorization": `Bearer ${apiKey}` },
           });
-          isValid = vercelAiGatewayRes.ok;
+          applyValidationResult(authProbeResult(vercelAiGatewayRes.status));
           break;
 
         case "anthropic":
@@ -323,19 +355,19 @@ export async function POST(request) {
               messages: [{ role: "user", content: "test" }],
             }),
           });
-          isValid = anthropicRes.status !== 401;
+          applyValidationResult(authProbeResult(anthropicRes.status, { acceptedStatuses: [400] }));
           break;
 
         case "gemini":
           const geminiRes = await fetch(`https://generativelanguage.googleapis.com/v1/models?key=${apiKey}`);
-          isValid = geminiRes.ok;
+          applyValidationResult(authProbeResult(geminiRes.status));
           break;
 
         case "openrouter":
           const openrouterRes = await fetch("https://openrouter.ai/api/v1/models", {
             headers: { "Authorization": `Bearer ${apiKey}` },
           });
-          isValid = openrouterRes.ok;
+          applyValidationResult(authProbeResult(openrouterRes.status));
           break;
 
 
@@ -348,7 +380,10 @@ export async function POST(request) {
             signal: AbortSignal.timeout(8000),
           });
           isValid = isNousApiKeyAccepted(res.status);
-          if (!isValid) error = getNousApiKeyValidationError(res.status);
+          if (!isValid) {
+            error = getNousApiKeyValidationError(res.status);
+            inconclusive = res.status !== 401 && res.status !== 403;
+          }
           break;
         }
         case "glm":
@@ -371,7 +406,7 @@ export async function POST(request) {
               headers: { "Authorization": `Bearer ${apiKey}`, "content-type": "application/json" },
               body: JSON.stringify({ model: testModel, max_tokens: 1, messages: [{ role: "user", content: "test" }] }),
             });
-            isValid = res.status !== 401 && res.status !== 403;
+            applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
           } else {
             const testModel = getDefaultModel(provider) || "claude-sonnet-4-20250514";
             const res = await fetch(cfg.baseUrl, {
@@ -385,7 +420,7 @@ export async function POST(request) {
               body: JSON.stringify({ model: testModel, max_tokens: 1, messages: [{ role: "user", content: "test" }] }),
             });
             // 400 = model resolution error but auth passed (e.g. agentrouter "no available channel")
-            isValid = res.status !== 401 && res.status !== 403;
+            applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
           }
           break;
         }
@@ -405,7 +440,7 @@ export async function POST(request) {
             }),
             signal: AbortSignal.timeout(8000),
           });
-          isValid = res.status !== 401 && res.status !== 403;
+          applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
           break;
         }
         case "volcengine-ark":
@@ -422,7 +457,7 @@ export async function POST(request) {
               messages: [{ role: "user", content: "test" }],
             }),
           });
-          isValid = res.status !== 401 && res.status !== 403;
+          applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
           break;
         }
 
@@ -461,12 +496,29 @@ export async function POST(request) {
           const res = await fetch(endpoints[provider], { headers, signal: AbortSignal.timeout(8000) });
           // xai returns 400 for bad key, 403 for valid-but-no-credit. Other providers use 401.
           if (provider === "xai") {
-            isValid = res.status === 200 || res.status === 403;
+            // xAI uses 400 for a bad key and 403 for a valid key without credit.
+            if (res.status === 400) {
+              isValid = false;
+              error = "Invalid API key";
+              inconclusive = false;
+            } else if (res.status === 403) {
+              isValid = true;
+              error = null;
+              inconclusive = false;
+            } else {
+              applyValidationResult(authProbeResult(res.status));
+            }
           } else if (provider === "xiaomi-tokenplan") {
-            // /models returns 403 for valid keys lacking list permission; only 401 means invalid
-            isValid = res.status !== 401;
+            // /models returns 403 for valid keys lacking list permission.
+            if (res.status === 403) {
+              isValid = true;
+              error = null;
+              inconclusive = false;
+            } else {
+              applyValidationResult(authProbeResult(res.status));
+            }
           } else {
-            isValid = res.ok;
+            applyValidationResult(authProbeResult(res.status));
           }
           break;
         }
@@ -484,7 +536,7 @@ export async function POST(request) {
               stream: false,
             }),
           });
-          isValid = res.status !== 401 && res.status !== 403;
+          applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
           break;
         }
 
@@ -501,7 +553,7 @@ export async function POST(request) {
             headers: buildCommandCodeHeaders({ apiKey, sessionId: payload.threadId }),
             body: JSON.stringify(payload),
           });
-          isValid = res.status !== 401 && res.status !== 403;
+          applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
           break;
         }
 
@@ -509,7 +561,7 @@ export async function POST(request) {
           const res = await fetch("https://api.deepgram.com/v1/projects", {
             headers: { "Authorization": `Token ${apiKey}` },
           });
-          isValid = res.ok;
+          applyValidationResult(authProbeResult(res.status));
           break;
         }
 
@@ -527,7 +579,7 @@ export async function POST(request) {
             }),
           });
           // Returns 401 for invalid key, 200 for valid, 400 for malformed
-          isValid = res.status === 200 || res.status === 400;
+          applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
           break;
         }
 
@@ -544,7 +596,7 @@ export async function POST(request) {
               `https://aiplatform.googleapis.com/v1/publishers/google/models/__probe__:generateContent?key=${apiKey}`,
               { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
             );
-            isValid = probeRes.status !== 401 && probeRes.status !== 403;
+            applyValidationResult(await vertexProbeResult(probeRes));
           }
           break;
         }
@@ -558,7 +610,7 @@ export async function POST(request) {
               `https://aiplatform.googleapis.com/v1/publishers/google/models/__probe__:generateContent?key=${apiKey}`,
               { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
             );
-            isValid = probeRes.status !== 401 && probeRes.status !== 403;
+            applyValidationResult(await vertexProbeResult(probeRes));
           }
           break;
         }
@@ -607,12 +659,14 @@ export async function POST(request) {
               forceSideBySide: false, isAsyncChat: false, disableSelfHarmShortCircuit: false,
             }),
           });
-          // Cookie valid = any non-401/403 response (200, 400, 429 all mean cookie accepted)
           if (res.status === 401 || res.status === 403) {
             isValid = false;
+            inconclusive = false;
             error = "Invalid SSO cookie — re-paste from grok.com DevTools → Cookies → sso";
           } else {
-            isValid = true;
+            // 400 proves the cookie passed auth but the probe request was bad;
+            // rate limits and server errors do not prove anything.
+            applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400], credential: "SSO cookie" }));
           }
           break;
         }
@@ -648,9 +702,10 @@ export async function POST(request) {
           });
           if (res.status === 401 || res.status === 403) {
             isValid = false;
+            inconclusive = false;
             error = "Invalid session cookie — re-paste __Secure-next-auth.session-token from perplexity.ai";
           } else {
-            isValid = true;
+            applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400], credential: "session cookie" }));
           }
           break;
         }
@@ -666,6 +721,7 @@ export async function POST(request) {
             isValid = !!result?.models?.length;
           } catch (err) {
             isValid = false;
+            inconclusive = true;
             error = err.message;
           }
           break;
@@ -686,8 +742,10 @@ export async function POST(request) {
               isValid = false;
               error = identity.error || "Session is no longer valid";
             } else {
-              // Inconclusive (network hiccup) must not mark a healthy session broken.
-              isValid = true;
+              // No identity proof means no successful authentication. Keep this
+              // distinct from an explicitly rejected/expired session.
+              isValid = false;
+              inconclusive = true;
               error = `Could not verify the session: ${identity.error}`;
             }
             break;
@@ -726,21 +784,20 @@ export async function POST(request) {
             body: JSON.stringify({ model: defaultModel, messages: [{ role: "user", content: "ping" }], max_tokens: 1 }),
             signal: AbortSignal.timeout(10000),
           });
-          isValid = chatRes.status !== 401 && chatRes.status !== 403;
+          applyValidationResult(authProbeResult(chatRes.status));
           break;
         }
       }
     } catch (err) {
       error = err.message;
       isValid = false;
+      inconclusive = true;
     }
 
     return NextResponse.json({
       valid: isValid,
-      // Keep a message that explains a soft-valid result ("could not verify the
-      // session — network hiccup"): dropping it makes an inconclusive probe
-      // indistinguishable from a session that was actually proven live.
       error: error || (isValid ? null : "Invalid API key"),
+      ...(inconclusive ? { inconclusive: true } : {}),
     });
   } catch (error) {
     console.log("Error validating API key:", error);

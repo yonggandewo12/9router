@@ -28,12 +28,22 @@ const REAL_CLI_TOKEN = "machine-derived-token";
 
 describe("Kiro catalog host is pinned to a validated region", () => {
   beforeEach(() => { vi.resetModules(); vi.clearAllMocks(); });
-  afterEach(() => { vi.unstubAllGlobals(); vi.doUnmock("undici"); });
+  afterEach(() => { vi.unstubAllGlobals(); vi.doUnmock("undici"); vi.doUnmock("dns/promises"); });
 
   async function catalogUrlFor(profileArn) {
     const { resolveKiroModels, clearKiroModelCache } = await import("../../open-sse/services/kiroModels.js");
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ models: [] }), text: async () => "" });
-    vi.stubGlobal("fetch", fetchMock);
+    vi.doMock("dns/promises", () => ({
+      Resolver: class {
+        setServers() {}
+        async resolve4() { throw new Error("DNS disabled in unit test"); }
+        cancel() {}
+      },
+    }));
+    vi.doMock("undici", async () => {
+      const actual = await vi.importActual("undici");
+      return { ...actual, fetch: fetchMock };
+    });
     clearKiroModelCache();
     await resolveKiroModels(
       { accessToken: "tok", providerSpecificData: { profileArn } },

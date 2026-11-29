@@ -108,7 +108,7 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
 
     const res = await proxyAwareFetch("https://integrate.api.nvidia.com/v1/chat/completions", {
       method: "POST",
-      headers: { Authorization: "Bearer nvapi-test" },
+      headers: { Authorization: "Bearer nvapi-test", "Idempotency-Key": "retry-safe-1" },
       body: "{}",
     });
 
@@ -120,7 +120,27 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
 
     expect(fetchMock.mock.calls[0][1].dispatcher).toBe(directDispatcher);
     expect(fetchMock.mock.calls[1][1].dispatcher).toBe(freshDispatcher);
-    expect(fetchMock.mock.calls[1][1].headers).toEqual({ Authorization: "Bearer nvapi-test" });
+    expect(fetchMock.mock.calls[1][1].headers).toEqual({
+      Authorization: "Bearer nvapi-test",
+      "Idempotency-Key": "retry-safe-1",
+    });
+  });
+
+  it("does not replay a non-idempotent POST without an Idempotency-Key", async () => {
+    const fetchMock = vi.fn().mockRejectedValue(Object.assign(new Error("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } }));
+    vi.doMock("undici", async () => {
+      const actual = await vi.importActual("undici");
+      return { ...actual, fetch: fetchMock };
+    });
+    const { proxyAwareFetch, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
+    resetDirectDispatchersForTests();
+
+    await expect(proxyAwareFetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer nvapi-test" },
+      body: "{}",
+    })).rejects.toThrow(/fetch failed/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not replay on the fresh socket when the caller aborted or the body is a locked stream", async () => {

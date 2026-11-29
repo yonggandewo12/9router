@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   connections: [],
@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   },
   codebuddy: vi.fn(),
   qoder: vi.fn(),
+  cursor: vi.fn(),
   commandcode: vi.fn(),
   proxyFetch: vi.fn(),
   refreshCn: vi.fn(),
@@ -21,6 +22,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: async () => mocks.connections,
   getCombos: async () => [],
+  createCombo: vi.fn(),
   getCustomModels: async () => [],
   getModelAliases: async () => ({}),
 }));
@@ -46,12 +48,16 @@ vi.mock("open-sse/services/qoderModels.js", () => ({
 vi.mock("open-sse/services/commandcodeModels.js", () => ({
   resolveCommandCodeModels: mocks.commandcode,
 }));
+vi.mock("open-sse/services/cursorModels.js", () => ({
+  resolveCursorModels: mocks.cursor,
+}));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: mocks.proxyFetch,
 }));
 
 import { buildModelsList } from "@/app/api/v1/models/route.js";
 import { GET } from "@/app/api/providers/[id]/models/route.js";
+import { GET as getComboPresets } from "@/app/api/combos/presets/route.js";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -59,7 +65,11 @@ beforeEach(() => {
   mocks.connection = null;
   mocks.proxyFetch.mockResolvedValue(Response.json({ ok: true }));
   mocks.commandcode.mockResolvedValue({ models: [] });
+  mocks.cursor.mockResolvedValue({ models: [] });
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ models: [] })));
 });
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("live catalog connection-proxy wiring", () => {
   it("threads the Qoder proxy through /v1/models", async () => {
@@ -76,6 +86,22 @@ describe("live catalog connection-proxy wiring", () => {
 
     expect(mocks.qoder).toHaveBeenCalledTimes(1);
     expect(mocks.qoder.mock.calls[0][0].proxyOptions).toEqual(mocks.proxy);
+  });
+
+  it("threads the Cursor proxy through /v1/models", async () => {
+    mocks.connections = [{
+      id: "cursor-proxy-v1",
+      provider: "cursor",
+      isActive: true,
+      accessToken: "cursor-test",
+      providerSpecificData: { machineId: "machine" },
+    }];
+    mocks.cursor.mockResolvedValue({ models: [{ id: "sonnet", name: "Sonnet" }] });
+
+    await buildModelsList(["llm"]);
+
+    expect(mocks.cursor).toHaveBeenCalledTimes(1);
+    expect(mocks.cursor.mock.calls[0][1]).toMatchObject({ proxyOptions: mocks.proxy });
   });
 
   it("threads the CodeBuddy proxy through catalog fetch and probes in /v1/models", async () => {
@@ -145,5 +171,39 @@ describe("dashboard catalog refresh and proxy wiring", () => {
     });
     expect(refresh.status).toBe(200);
     expect(mocks.qoder.mock.calls[1][1]).toMatchObject({ forceRefresh: true, proxyOptions: mocks.proxy });
+  });
+
+  it("threads the Cursor proxy through the dashboard catalog", async () => {
+    mocks.connection = {
+      id: "cursor-dashboard",
+      provider: "cursor",
+      accessToken: "cursor-test",
+      providerSpecificData: { machineId: "machine" },
+    };
+    mocks.cursor.mockResolvedValue({ models: [{ id: "sonnet", name: "Sonnet" }] });
+
+    const response = await GET(new Request("http://localhost/api/providers/cursor-dashboard/models"), {
+      params: Promise.resolve({ id: "cursor-dashboard" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(mocks.cursor.mock.calls[0][1]).toMatchObject({ forceRefresh: true, proxyOptions: mocks.proxy });
+  });
+
+  it("threads the Cursor proxy through combo presets", async () => {
+    mocks.connections = [{
+      id: "cursor-presets",
+      provider: "cursor",
+      isActive: true,
+      accessToken: "cursor-test",
+      providerSpecificData: { machineId: "machine" },
+    }];
+    mocks.cursor.mockResolvedValue({ models: [{ id: "sonnet", name: "Sonnet" }] });
+
+    const response = await getComboPresets(new Request("http://localhost/api/combos/presets?source=cursor"));
+
+    expect(response.status).toBe(200);
+    expect(mocks.cursor).toHaveBeenCalledTimes(1);
+    expect(mocks.cursor.mock.calls[0][1]).toMatchObject({ proxyOptions: mocks.proxy });
   });
 });

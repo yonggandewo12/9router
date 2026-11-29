@@ -123,7 +123,10 @@ describe("passthrough SSE stream", () => {
     const writer = stream.writable.getWriter();
     const readPromise = readAll(stream.readable);
     await writer.write(new TextEncoder().encode(sse));
-    await writer.close();
+    // [DONE] now terminates the transform instead of waiting for writer.close().
+    await writer.close().catch((error) => {
+      if (!String(error?.message).includes("WritableStream is closed")) throw error;
+    });
     const out = await readPromise;
 
     const toolCallLines = out

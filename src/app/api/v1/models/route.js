@@ -62,7 +62,12 @@ async function resolveCodeBuddyLiveModels(providerId, conn) {
   const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
   const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
   const fetchFn = (url, options) => proxyAwareFetch(url, options, proxyOptions);
-  const run = (token) => resolveCodeBuddyModels({ providerId, accessToken: token, fetchFn });
+  const run = (token) => resolveCodeBuddyModels({
+    providerId,
+    accessToken: token,
+    accountId: conn.id,
+    fetchFn,
+  });
   let result = await run(conn.accessToken || conn.apiKey);
   if (!result.models.length && /HTTP 40[13]/.test(result.warning || "")) {
     const refresh = providerId === "codebuddy-cn" ? refreshCodebuddyToken : refreshCodebuddyIntlToken;
@@ -221,10 +226,11 @@ const LIVE_MODEL_RESOLVERS = {
     return result?.models?.length ? { models: result.models } : null;
   },
   cursor: async (conn) => {
+    const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
     const result = await resolveCursorModels({
       accessToken: conn.accessToken,
       providerSpecificData: conn.providerSpecificData || {},
-    }, { log: console });
+    }, { log: console, proxyOptions });
     return result?.models?.length ? { models: result.models } : null;
   },
   zed: async (conn) => {
@@ -595,7 +601,7 @@ export async function buildModelsList(kindFilter, options = {}) {
       // whatever rawModelIds already holds.
       const liveResolver = LIVE_MODEL_RESOLVERS[providerId];
       const backoffKey = `${providerId}:${conn.id}`;
-      if (liveResolver && !hasExplicitEnabledModels && !catalogFetchInBackoff(backoffKey)) {
+      if (liveResolver && !skipDynamicFetch && !hasExplicitEnabledModels && !catalogFetchInBackoff(backoffKey)) {
         try {
           const live = await liveResolver(conn);
           clearCatalogFetchBackoff(backoffKey);

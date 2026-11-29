@@ -134,6 +134,46 @@ describe("commandcode-to-openai — finish", () => {
       cache_creation_tokens: 10,
     });
   });
+
+  it("normalizes finish-step usage immediately and reuses it when finish omits totalUsage", () => {
+    const rawUsage = {
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+      inputTokenDetails: { cacheReadTokens: 80, cacheWriteTokens: 10 },
+    };
+    const state = {};
+    commandCodeToOpenAIResponse(JSON.stringify({ type: "finish-step", finishReason: "stop", usage: rawUsage }), state);
+
+    expect(state.usage).toEqual({
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      total_tokens: 120,
+      prompt_tokens_details: { cached_tokens: 80, cache_creation_tokens: 10 },
+    });
+    expect(state.usage).not.toBe(rawUsage);
+
+    const chunks = commandCodeToOpenAIResponse(JSON.stringify({ type: "finish" }), state);
+    expect(chunks[0].usage).toEqual(state.usage);
+    expect(state.usage.prompt_tokens).toBe(100);
+    expect(state.usage.total_tokens).toBe(120);
+  });
+
+  it("prefers normalized finish totalUsage over the earlier finish-step usage", () => {
+    const state = {};
+    commandCodeToOpenAIResponse(JSON.stringify({
+      type: "finish-step",
+      finishReason: "stop",
+      usage: { inputTokens: 10, outputTokens: 5 },
+    }), state);
+    const chunks = commandCodeToOpenAIResponse(JSON.stringify({
+      type: "finish",
+      totalUsage: { inputTokens: 30, outputTokens: 12, totalTokens: 42 },
+    }), state);
+
+    expect(chunks[0].usage).toEqual({ prompt_tokens: 30, completion_tokens: 12, total_tokens: 42 });
+    expect(state.usage).toEqual(chunks[0].usage);
+  });
 });
 
 describe("commandcode-to-openai — error event", () => {

@@ -19,6 +19,7 @@ const eslintConfig = defineConfig([
   // real regression still surfaces, without failing the lint gate on code this
   // release did not change. Tracked for a dedicated pass.
   {
+    files: ["**/*.{js,jsx,ts,tsx}"],
     rules: {
       "react-hooks/set-state-in-effect": "warn",
       "react-hooks/immutability": "warn",

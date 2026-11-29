@@ -58,7 +58,10 @@ async function passthrough(lines) {
   const { drain, text } = attachReader(stream);
   const writer = stream.writable.getWriter();
   for (const line of lines) await writer.write(encoder.encode(`${line}\n\n`));
-  await writer.close();
+  // A Responses terminal frame terminates the transform's writable side too.
+  await writer.close().catch((error) => {
+    if (!String(error?.message).includes("WritableStream is closed")) throw error;
+  });
   await drain;
   await tick();
   return { completed: completed[0], clientSaw: text() };
@@ -95,7 +98,9 @@ describe("SSE comment frames (the CLI batch heartbeat)", () => {
     await writer.write(encoder.encode(": opencode is generating\n\n"));
     await writer.write(encoder.encode(`${content("hello")}\n\n`));
     await writer.write(encoder.encode("data: [DONE]\n\n"));
-    await writer.close();
+    await writer.close().catch((error) => {
+      if (!String(error?.message).includes("WritableStream is closed")) throw error;
+    });
     await drain;
     const out = text();
     expect(out).not.toContain("opencode is generating");

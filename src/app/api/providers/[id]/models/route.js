@@ -201,7 +201,7 @@ const buildCodeBuddyResolver = (providerId, refreshFn) => async (connection) => 
   };
   const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
   const fetchFn = (url, opts) => proxyAwareFetch(url, opts, proxyOptions);
-  const run = (token) => resolveCodeBuddyModels({ providerId, accessToken: token, wait: true, log: console, fetchFn });
+  const run = (token) => resolveCodeBuddyModels({ providerId, accessToken: token, accountId: connection.id, wait: true, log: console, fetchFn });
 
   let result = await run(connection.accessToken);
   if (!result.models.length && /HTTP 40[13]/.test(result.warning || "")) {
@@ -483,10 +483,11 @@ export const PROVIDER_MODELS_CONFIG = {
   },
   cursor: {
     customResolver: async (connection) => {
+      const proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
       const result = await resolveCursorModels({
         accessToken: connection.accessToken,
         providerSpecificData: connection.providerSpecificData || {},
-      }, { forceRefresh: true, log: console });
+      }, { forceRefresh: true, log: console, proxyOptions });
       if (result?.models?.length) return { models: result.models };
       return {
         models: getStaticProviderModels("cursor"),

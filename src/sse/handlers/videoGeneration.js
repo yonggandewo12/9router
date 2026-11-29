@@ -12,6 +12,7 @@ import { handleVideoProxyCore, getVideoConfig, sanitizeSecrets } from "open-sse/
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 
 const NO_AUTH_VIDEO_PROVIDERS = new Set(["veoaifree-web"]);
 import * as log from "../utils/logger.js";
@@ -173,6 +174,9 @@ export async function handleVideoCreate(request, action) {
     }
 
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+    const proxyOptions = await resolveConnectionProxyConfig(
+      refreshedCredentials._connection?.providerSpecificData || refreshedCredentials.providerSpecificData || {}
+    );
 
     const result = await handleVideoProxyCore({
       provider,
@@ -182,6 +186,7 @@ export async function handleVideoCreate(request, action) {
       idempotencyKey,
       credentials: refreshedCredentials,
       signal: request.signal,
+      proxyOptions,
       log,
       onCredentialsRefreshed: async (newCreds) => {
         await updateProviderCredentials(credentials.connectionId, {
@@ -242,12 +247,16 @@ export async function handleVideoGet(request, requestId) {
   }
 
   const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+  const proxyOptions = await resolveConnectionProxyConfig(
+    refreshedCredentials._connection?.providerSpecificData || refreshedCredentials.providerSpecificData || {}
+  );
 
   const result = await handleVideoProxyCore({
     provider,
     requestId,
     credentials: refreshedCredentials,
     signal: request.signal,
+    proxyOptions,
     log,
     onCredentialsRefreshed: async (newCreds) => {
       await updateProviderCredentials(credentials.connectionId, {

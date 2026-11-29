@@ -32,8 +32,10 @@ export default async function proxy(request) {
   if (!hasSessionCookie && /^\/(fe\/|pass)/.test(pathname) && !pathname.startsWith("/_next")) {
     // Anomaly: a login-flow XHR arrived without the session — the classic
     // cause of silent SPA "Something went wrong" 404s. Narrow to login paths
-    // so unrelated unknown routes don't spam this.
-    console.log(`${new Date().toISOString().slice(11,23)} [mimo-login] no-session ${pathname} (cookie header: ${cookies ? cookies.slice(0, 80) : "<none>"})`);
+    // so unrelated unknown routes don't spam this. Cookie names are client-controlled
+    // too, so diagnostics record presence only.
+    const cookieDescription = cookies ? "present" : "<none>";
+    console.log(`${new Date().toISOString().slice(11,23)} [mimo-login] no-session ${pathname} (cookie header: ${cookieDescription})`);
   }
   if (hasSessionCookie) {
     const sess = sessionFromRequest(request);

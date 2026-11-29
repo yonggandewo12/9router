@@ -6,37 +6,101 @@ import { SSE_DONE } from "./sseConstants.js";
 
 const sharedEncoder = new TextEncoder();
 
-// Parse SSE data line
-export function parseSSELine(line, format = null) {
-  if (!line) return null;
+// SSE-to-JSON necessarily retains the assembled answer, but not an unbounded
+// upstream body. The cap applies to bytes read, including incomplete framing.
+export const MAX_SSE_JSON_BYTES = 8 * 1024 * 1024;
+export const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
-  // NDJSON format (Ollama): raw JSON lines without "data:" prefix
+// The stream transform and its disconnect controller share the attempt signal.
+// Marker lets both teardown paths coordinate one request-scoped pending release.
+const PENDING_RELEASED = Symbol.for("9router.pendingReleased");
+export function isPendingReleased(signal) {
+  return Boolean(signal?.[PENDING_RELEASED]);
+}
+export function markPendingReleased(signal) {
+  if (signal) signal[PENDING_RELEASED] = true;
+}
+
+export function createPendingReleaser(signal, release) {
+  let released = false;
+  return (failed = false) => {
+    if (released || isPendingReleased(signal)) return;
+    released = true;
+    markPendingReleased(signal);
+    release(failed);
+  };
+}
+
+/** Create an attempt-local controller linked to its parent request signal. */
+export function createLinkedAbortController(parentSignal) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(parentSignal.reason);
+  if (parentSignal?.aborted) controller.abort(parentSignal.reason);
+  else parentSignal?.addEventListener("abort", onAbort, { once: true });
+  controller.cleanup = () => parentSignal?.removeEventListener?.("abort", onAbort);
+  return controller;
+}
+
+/**
+ * Parse one complete SSE event. Per the SSE specification, consecutive data
+ * lines belong to the same event and are joined with a newline before the
+ * payload is decoded. Comments/heartbeats have no data and return null.
+ *
+ * @returns {{data: object|{done: true}, event: string|null, raw: string}|{error: Error}|null}
+ */
+export function parseSSEEvent(rawEvent, format = null) {
+  if (!rawEvent) return null;
+  const raw = String(rawEvent).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
   if (format === FORMATS.OLLAMA) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("{")) {
-      try {
-        return JSON.parse(trimmed);
-      } catch (error) {
-        return null;
-      }
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith(":")) return null;
+    try {
+      return { data: JSON.parse(trimmed), event: null, raw };
+    } catch {
+      return { error: new Error("Invalid Ollama NDJSON data") };
     }
-    return null;
   }
 
-  // Standard SSE format: "data: {...}"
-  if (line.charCodeAt(0) !== 100) return null; // 'd' = 100
+  const dataLines = [];
+  let eventName = null;
+  for (const line of raw.split("\n")) {
+    if (!line || line.startsWith(":")) continue;
+    const colon = line.indexOf(":");
+    const field = colon < 0 ? line : line.slice(0, colon);
+    let value = colon < 0 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "data") dataLines.push(value);
+    else if (field === "event") eventName = value;
+  }
 
-  const data = line.slice(5).trim();
-  if (data === "[DONE]") return { done: true };
-
+  if (dataLines.length === 0) return null;
+  const payload = dataLines.join("\n").trim();
+  if (payload === "[DONE]") return { data: { done: true }, event: eventName, raw };
   try {
-    return JSON.parse(data);
-  } catch (error) {
-    if (data.length > 0 && data.length < 1000) {
-      console.log(`[WARN] Failed to parse SSE line (${data.length} chars): ${data.substring(0, 100)}...`);
-    }
-    return null;
+    return { data: JSON.parse(payload), event: eventName, raw };
+  } catch {
+    return { error: new Error("Invalid SSE data: malformed JSON event") };
   }
+}
+
+/** Split an incrementally decoded SSE buffer without losing a partial event. */
+export function splitSSEEventBuffer(buffer) {
+  const normalized = String(buffer).replace(/\r?\n(?=data: \[DONE\])/g, "\n\n");
+  const parts = normalized.split(/\r?\n\r?\n/);
+  return { events: parts.slice(0, -1), buffer: parts.at(-1) || "" };
+}
+
+/** Split NDJSON (Ollama) on single newlines while preserving the partial tail. */
+export function splitLineBuffer(buffer) {
+  const parts = String(buffer).split("\n");
+  return { events: parts.slice(0, -1), buffer: parts.at(-1) || "" };
+}
+
+// Parse a single SSE data line (legacy helper used by NDJSON callers).
+export function parseSSELine(line, format = null) {
+  const parsed = parseSSEEvent(line, format);
+  return parsed && !parsed.error ? parsed.data : null;
 }
 
 // Check if chunk has valuable content (not empty)

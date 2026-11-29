@@ -21,6 +21,11 @@ import {
   decryptZedAccessToken,
 } from "open-sse/shared/zedAuth.js";
 
+vi.mock("open-sse/shared/zedAuth.js", async (importOriginal) => ({
+  ...await importOriginal(),
+  fetchZedAuthenticatedUser: vi.fn(async () => null),
+}));
+
 // Imports must be dynamic so DATA_DIR is set before the DB layer loads.
 const originalDataDir = process.env.DATA_DIR;
 let startZedProxy, stopZedProxy, registerZedSession, getZedSessionStatus, clearZedSession;

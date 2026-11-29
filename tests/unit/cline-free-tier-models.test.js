@@ -32,7 +32,9 @@ function jsonResponse(obj) {
   return { ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  const { clearClineModelCache } = await import("../../open-sse/services/clinepassModels.js");
+  clearClineModelCache();
   fetchMock = vi.fn(async (url) => {
     if (String(url) === MODELS_URL) return jsonResponse(MODELS_RESPONSE);
     if (String(url) === FEED_URL) return jsonResponse(FEED_RESPONSE);

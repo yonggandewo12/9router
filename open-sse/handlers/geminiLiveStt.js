@@ -77,6 +77,20 @@ function firstStringField(formData, key) {
   return typeof v === "string" && v.trim() ? v.trim() : "";
 }
 
+function abortableFileRead(file, signal) {
+  const pending = file.arrayBuffer();
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new GeminiLiveError("Gemini Live transcription cancelled", 499));
+    signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); }
+    );
+    if (signal.aborted) onAbort();
+  });
+}
+
 // Lifecycle knobs the live registry entry advertises in params[]
 // (setup/turn timeouts). They ride the same formData pass-through sttCore
 // gives every transport — no sttCore change needed to reach this leaf.
@@ -91,11 +105,12 @@ function firstNumberField(formData, key, fallback) {
  *   incremental inputTranscription deltas (sttCore shapes verbose_json from them).
  * @throws {GeminiLiveError} with .status for the sttCore error envelope.
  */
-export async function transcribeGeminiLive({ cfg, file, model, token, formData, mimeType }) {
+export async function transcribeGeminiLive({ cfg, file, model, token, formData, mimeType, signal = null }) {
+  if (signal?.aborted) throw new GeminiLiveError("Gemini Live transcription cancelled", 499);
   const WS = globalThis.WebSocket;
   if (!WS) throw new GeminiLiveError("Gemini Live transport needs global WebSocket (Node >= 22)", 502);
 
-  const buf = Buffer.from(await file.arrayBuffer());
+  const buf = Buffer.from(await abortableFileRead(file, signal));
   if (!buf.length) throw new GeminiLiveError("Empty audio file", 400);
 
   const instruction = firstStringField(formData, "prompt") || "Transcribe the spoken audio verbatim.";
@@ -119,12 +134,15 @@ export async function transcribeGeminiLive({ cfg, file, model, token, formData, 
     let generation = 0;       // socket identity: superseded closes never settle
     let sentBytes = 0;        // audio prefix already handed to the live socket
     let goAwayReconnects = GOAWAY_RECONNECTS;
+    let abortHandler = null;
 
     const arm = (ms, message) => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => fail(new GeminiLiveError(message, 504)), ms);
     };
     const shutdown = () => {
+      if (abortHandler) signal?.removeEventListener("abort", abortHandler);
+      abortHandler = null;
       if (timer) { clearTimeout(timer); timer = null; }
       if (goAwayTimer) { clearTimeout(goAwayTimer); goAwayTimer = null; }
       // ws is null until the first open() dials (and stays null when the
@@ -260,6 +278,15 @@ export async function transcribeGeminiLive({ cfg, file, model, token, formData, 
         },
       });
     };
+
+    if (signal) {
+      abortHandler = () => fail(new GeminiLiveError("Gemini Live transcription cancelled", 499));
+      signal.addEventListener("abort", abortHandler, { once: true });
+      if (signal.aborted) {
+        abortHandler();
+        return;
+      }
+    }
 
     open();
   });

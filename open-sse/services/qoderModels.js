@@ -78,6 +78,19 @@ const catalogCache = new Map();
  */
 const inflight = new Map();
 
+// Internal credential/catalog tasks are shared by account. Cancellation belongs
+// to the caller: passing one caller's signal into the shared transport lets that
+// one disconnect reject the task for every other waiter.
+function withCallerSignal(task, signal) {
+  if (!signal) return task;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    task.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 /**
  * Exchange a Qoder PAT (pt-...) for a short-lived job token (jt-...).
  * This endpoint is plain JSON POST — NOT COSY-signed.
@@ -146,7 +159,7 @@ async function fetchUserIdForJobToken(jobToken, proxyOptions = null, signal = nu
 /**
  * Resolve a PAT to a job-token credential, cached per-PAT-per-region.
  */
-async function resolvePatCredential(pat, proxyOptions = null, signal = null, region = "intl") {
+async function resolvePatCredential(pat, proxyOptions = null, region = "intl") {
   const cacheKey = `${region}:${createHash("sha256").update(pat).digest("hex")}`;
   const cached = patJobCache.get(cacheKey);
   if (cached && cached.expiresAt - Date.now() > PAT_REFRESH_BUFFER_MS) return cached;
@@ -154,8 +167,8 @@ async function resolvePatCredential(pat, proxyOptions = null, signal = null, reg
   if (running) return running;
 
   const task = (async () => {
-    const { jobToken, expiresAt } = await exchangeJobToken(pat, proxyOptions, signal, region);
-    const userId = await fetchUserIdForJobToken(jobToken, proxyOptions, signal, region);
+    const { jobToken, expiresAt } = await exchangeJobToken(pat, proxyOptions, null, region);
+    const userId = await fetchUserIdForJobToken(jobToken, proxyOptions, null, region);
     const resolved = { accessToken: jobToken, userId, expiresAt };
     const now = Date.now();
     for (const [key, entry] of patJobCache) {
@@ -181,7 +194,7 @@ export async function resolveQoderCredentials(credentials, proxyOptions = null, 
   const raw = credentials?.apiKey || credentials?.accessToken;
   if (isQoderPat(raw)) {
     const effRegion = region || qoderRegionOf(credentials?.provider);
-    const resolved = await resolvePatCredential(raw, proxyOptions, signal, effRegion);
+    const resolved = await withCallerSignal(resolvePatCredential(raw, proxyOptions, effRegion), signal);
     return {
       ...credentials,
       accessToken: resolved.accessToken,
@@ -350,7 +363,7 @@ export async function resolveQoderModels(credentials, options = {}) {
   const region = options.region || qoderRegionOf(credentials?.provider);
   let resolved;
   try {
-    resolved = await resolveQoderCredentials(credentials, options.proxyOptions, options.signal, region);
+    resolved = await withCallerSignal(resolveQoderCredentials(credentials, options.proxyOptions, null, region), options.signal);
   } catch (error) {
     options.log?.warn?.("QODER", `PAT exchange failed: ${error.message}`);
     return null;
@@ -374,10 +387,13 @@ export async function resolveQoderModels(credentials, options = {}) {
   // Coalesce concurrent misses and explicit refreshes: a second caller asking
   // for fresh data can share the fresh request already in flight.
   const existing = inflight.get(key);
-  if (existing) return existing;
+  if (existing) {
+    try { return await withCallerSignal(existing, options.signal); }
+    catch (error) { if (error?.name === "QoderAuthError") throw error; return null; }
+  }
 
   const fetchPromise = (async () => {
-    const fetched = await fetchQoderCatalogRaw(resolved, options.signal, options.proxyOptions, region);
+    const fetched = await fetchQoderCatalogRaw(resolved, null, options.proxyOptions, region);
     if (!fetched) return null;
     const entry = {
       expiresAt: Date.now() + CACHE_TTL_MS,
@@ -395,7 +411,10 @@ export async function resolveQoderModels(credentials, options = {}) {
 
   inflight.set(key, fetchPromise);
   try {
-    return await fetchPromise;
+    return await withCallerSignal(fetchPromise, options.signal);
+  } catch (error) {
+    if (error?.name === "QoderAuthError") throw error;
+    return null;
   } finally {
     // Clear only if this is still the in-flight entry — a forceRefresh
     // call that started later may have replaced it.

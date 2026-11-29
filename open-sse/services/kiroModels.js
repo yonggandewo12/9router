@@ -24,13 +24,19 @@ import { createHash } from "crypto";
 import { refreshKiroToken } from "./tokenRefresh.js";
 import { buildKiroIdentityHeaders } from "../shared/kiroIdentity.js";
 import { AWS_REGION_PATTERN } from "../config/awsConstants.js";
+import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { readResponseTextLimited } from "../utils/fetchTimeout.js";
 
 const DEFAULT_REGION = "us-east-1";
 const FETCH_TIMEOUT_MS = 30_000;
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes per credential
-
+const CACHE_MAX_ENTRIES = 64;
+const NEGATIVE_TTL_MS = 30_000;
+const NEGATIVE_MAX_ENTRIES = 64;
 /** @type {Map<string, { expiresAt: number, models: any[] }>} */
 const catalogCache = new Map();
+const catalogInflight = new Map();
+const catalogNegative = new Map();
 
 /**
  * Strip the `-agentic` and/or `-thinking` suffixes from a synthetic id, if
@@ -139,7 +145,7 @@ function formatDisplayName(modelName, modelId, rateMultiplier) {
  * Fetch the raw model catalog from Kiro. Returns the array under `.models`
  * from the API response, or throws on network/HTTP error.
  */
-async function fetchKiroCatalogRaw(credentials, signal) {
+async function fetchKiroCatalogRaw(credentials, signal, proxyOptions = null) {
   const profileArn = credentials?.providerSpecificData?.profileArn || "";
   const region = regionFromProfileArn(profileArn);
   const params = new URLSearchParams();
@@ -153,34 +159,37 @@ async function fetchKiroCatalogRaw(credentials, signal) {
   };
 
   const controller = new AbortController();
+  if (signal?.aborted) controller.abort(signal.reason);
   const timer = setTimeout(() => controller.abort("timeout"), FETCH_TIMEOUT_MS);
-  // Forward outer cancellation if any.
-  if (signal && typeof signal.addEventListener === "function") {
-    signal.addEventListener("abort", () => controller.abort(signal.reason));
+  const onAbort = () => controller.abort(signal.reason);
+  if (signal && !signal.aborted && typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", onAbort, { once: true });
   }
 
-  let response;
   try {
-    response = await fetch(url, {
+    const response = await proxyAwareFetch(url, {
       method: "GET",
       headers,
       signal: controller.signal
-    });
+    }, proxyOptions);
+
+    if (!response.ok) {
+      const text = await readResponseTextLimited(response);
+      const err = new Error(`Kiro ListAvailableModels ${response.status}: ${text || response.statusText}`);
+      err.status = response.status;
+      err.body = text;
+      throw err;
+    }
+
+    const data = await response.json();
+    const models = Array.isArray(data?.models) ? data.models : [];
+    return models;
   } finally {
     clearTimeout(timer);
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
-
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    const err = new Error(`Kiro ListAvailableModels ${response.status}: ${text || response.statusText}`);
-    err.status = response.status;
-    err.body = text;
-    throw err;
-  }
-
-  const data = await response.json();
-  const models = Array.isArray(data?.models) ? data.models : [];
-  return models;
 }
 
 /**
@@ -216,31 +225,23 @@ function cacheKey(credentials) {
  *   expiresIn }` whenever a 401 triggers a token refresh.
  * @returns {Promise<{ models: object[], rawModels: object[] } | null>}
  */
-export async function resolveKiroModels(credentials, options = {}) {
+async function fetchAndExpandKiroModels(credentials, options = {}) {
   if (!credentials || !credentials.accessToken) {
     options.log?.debug?.("KIRO_MODELS", "No accessToken; skipping live fetch");
     return null;
   }
 
-  const key = cacheKey(credentials);
-  const now = Date.now();
-  if (!options.forceRefresh) {
-    const cached = catalogCache.get(key);
-    if (cached && cached.expiresAt > now) {
-      return { models: cached.models, rawModels: cached.rawModels };
-    }
-  }
-
   let raw;
   try {
-    raw = await fetchKiroCatalogRaw(credentials, options.signal);
+    raw = await fetchKiroCatalogRaw(credentials, options.signal, options.proxyOptions);
   } catch (err) {
     if (err && err.status === 401 && credentials.refreshToken) {
       options.log?.info?.("KIRO_MODELS", "Got 401 from Kiro; refreshing token");
       const refreshed = await refreshKiroToken(
         credentials.refreshToken,
         credentials.providerSpecificData,
-        options.log
+        options.log,
+        options.proxyOptions
       );
       if (refreshed?.accessToken) {
         const next = { ...credentials, ...refreshed };
@@ -250,7 +251,7 @@ export async function resolveKiroModels(credentials, options = {}) {
           }
         }
         try {
-          raw = await fetchKiroCatalogRaw(next, options.signal);
+          raw = await fetchKiroCatalogRaw(next, options.signal, options.proxyOptions);
           // Update the in-memory credential reference too so retry logic uses
           // the fresh token consistently.
           credentials.accessToken = next.accessToken;
@@ -289,13 +290,76 @@ export async function resolveKiroModels(credentials, options = {}) {
     }
   }
 
-  catalogCache.set(key, {
+  const now = Date.now();
+  for (const [key, cached] of catalogCache) {
+    if (cached.expiresAt <= now) catalogCache.delete(key);
+  }
+  catalogCache.set(cacheKey(credentials), {
     expiresAt: now + CACHE_TTL_MS,
     models: expanded,
     rawModels: raw
   });
+  while (catalogCache.size > CACHE_MAX_ENTRIES) {
+    catalogCache.delete(catalogCache.keys().next().value);
+  }
 
   return { models: expanded, rawModels: raw };
+}
+
+function raceCaller(task, signal) {
+  if (!signal) return task;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    task.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+function pruneNegativeCache(now = Date.now()) {
+  for (const [key, expiresAt] of catalogNegative) {
+    if (expiresAt <= now) catalogNegative.delete(key);
+  }
+  while (catalogNegative.size > NEGATIVE_MAX_ENTRIES) {
+    catalogNegative.delete(catalogNegative.keys().next().value);
+  }
+}
+
+function cacheNegative(key) {
+  pruneNegativeCache();
+  catalogNegative.delete(key);
+  catalogNegative.set(key, Date.now() + NEGATIVE_TTL_MS);
+  pruneNegativeCache();
+}
+
+export async function resolveKiroModels(credentials, options = {}) {
+  if (!credentials?.accessToken) return null;
+  const key = cacheKey(credentials);
+  const now = Date.now();
+  if (!options.forceRefresh) {
+    pruneNegativeCache(now);
+    const cached = catalogCache.get(key);
+    if (cached?.expiresAt > now) return { models: cached.models, rawModels: cached.rawModels };
+    if ((catalogNegative.get(key) || 0) > now) return null;
+  }
+  let task = catalogInflight.get(key);
+  if (!task) {
+    task = fetchAndExpandKiroModels(credentials, { ...options, signal: null }).then((result) => {
+      if (!result) cacheNegative(key);
+      else catalogNegative.delete(key);
+      return result;
+    }).finally(() => {
+      if (catalogInflight.get(key) === task) catalogInflight.delete(key);
+    });
+    catalogInflight.set(key, task);
+  }
+  try {
+    return await raceCaller(task, options.signal);
+  } catch (error) {
+    if (options.signal?.aborted) return null;
+    options.log?.warn?.("KIRO_MODELS", `ListAvailableModels failed: ${error?.message || error}`);
+    return null;
+  }
 }
 
 /**
@@ -304,7 +368,9 @@ export async function resolveKiroModels(credentials, options = {}) {
  */
 export function invalidateKiroModelCache(credentials) {
   if (!credentials) return;
-  catalogCache.delete(cacheKey(credentials));
+  const key = cacheKey(credentials);
+  catalogCache.delete(key);
+  catalogNegative.delete(key);
 }
 
 /**
@@ -312,4 +378,6 @@ export function invalidateKiroModelCache(credentials) {
  */
 export function clearKiroModelCache() {
   catalogCache.clear();
+  catalogNegative.clear();
+  catalogInflight.clear();
 }

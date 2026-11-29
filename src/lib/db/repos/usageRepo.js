@@ -1,4 +1,5 @@
 import { EventEmitter } from "events";
+import { createHash } from "node:crypto";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
@@ -6,9 +7,55 @@ import { getMeta, setMeta } from "../helpers/metaStore.js";
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
   const trimmed = key.trim();
+  if (!trimmed) return null;
   if (trimmed.length <= 12) return trimmed.charAt(0) + "***";
   // Keep the tail: keys sharing a machine-id prefix (team keys) must not collide.
   return trimmed.slice(0, 8) + "***" + trimmed.slice(-4);
+}
+
+function hashApiKey(key) {
+  return createHash("sha256").update(key).digest("hex");
+}
+
+// Internal aggregation identity only. The raw key must never become an object
+// key in usageDaily or in the JSON response. Hashes also keep keys distinct when
+// their display masks are identical.
+function apiKeyBucketKey(apiKey, model, provider) {
+  const normalized = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (!normalized) return "local-no-key";
+  return `${hashApiKey(normalized)}|${model || ""}|${provider || "unknown"}`;
+}
+
+function dailyApiKeyIdentity(storedKey, entry) {
+  const raw = typeof entry.apiKey === "string" ? entry.apiKey.trim() : "";
+  if (raw) return { raw, hash: hashApiKey(raw) };
+
+  const hash = storedKey.split("|", 1)[0];
+  if (/^[a-f0-9]{64}$/.test(hash)) return { raw: null, hash };
+
+  // Legacy rollups used `${rawKey}|${model}|${provider}`. Metadata lets us
+  // remove the exact suffix even if a model id itself contains a pipe.
+  const suffix = `|${entry.rawModel || ""}|${entry.provider || "unknown"}`;
+  if (storedKey.endsWith(suffix)) {
+    const legacyRaw = storedKey.slice(0, -suffix.length);
+    if (legacyRaw && legacyRaw !== "local-no-key") {
+      return { raw: legacyRaw, hash: hashApiKey(legacyRaw) };
+    }
+  }
+  // Older/malformed rows may lack metadata. Recover the raw key only when the
+  // final two pipe-separated components unambiguously look like model/provider;
+  // otherwise hash the opaque stored key so it still cannot reach the response.
+  const parts = storedKey.split("|");
+  if (parts.length >= 3) {
+    const legacyRaw = parts.slice(0, -2).join("|");
+    if (legacyRaw && legacyRaw !== "local-no-key") {
+      return { raw: legacyRaw, hash: hashApiKey(legacyRaw) };
+    }
+  }
+  if (storedKey === "local-no-key" || storedKey.startsWith("local-no-key|")) {
+    return { raw: null, hash: null };
+  }
+  return { raw: null, hash: hashApiKey(storedKey), opaque: true };
 }
 
 // Safety net for a pending count that no teardown path ever released (abort,
@@ -95,9 +142,12 @@ function aggregateEntryToDay(day, entry) {
     addToCounter(day.byAccount, entry.connectionId, { ...vals, meta: { rawModel: entry.model, provider: entry.provider } });
   }
 
-  const apiKeyVal = entry.apiKey && typeof entry.apiKey === "string" ? entry.apiKey : "local-no-key";
-  const akModelKey = `${apiKeyVal}|${entry.model}|${entry.provider || "unknown"}`;
-  addToCounter(day.byApiKey, akModelKey, { ...vals, meta: { rawModel: entry.model, provider: entry.provider, apiKey: entry.apiKey || null } });
+  const apiKeyVal = typeof entry.apiKey === "string" ? entry.apiKey.trim() : "";
+  const akModelKey = apiKeyBucketKey(apiKeyVal, entry.model, entry.provider);
+  addToCounter(day.byApiKey, akModelKey, {
+    ...vals,
+    meta: { rawModel: entry.model, provider: entry.provider, apiKeyMasked: maskApiKey(apiKeyVal) },
+  });
 
   const endpoint = entry.endpoint || "Unknown";
   const epKey = `${endpoint}|${entry.model}|${entry.provider || "unknown"}`;
@@ -389,8 +439,13 @@ export async function getUsageStats(period = "all") {
   let allApiKeys = [];
   try { allApiKeys = await getApiKeys(); } catch {}
   const apiKeyMap = {};
+  const apiKeyHashMap = {};
   for (const k of allApiKeys) {
-    if (k.key) apiKeyMap[k.key.trim()] = { name: k.name, id: k.id, createdAt: k.createdAt };
+    if (!k.key) continue;
+    const normalized = k.key.trim();
+    const info = { name: k.name, id: k.id, createdAt: k.createdAt, masked: maskApiKey(normalized) };
+    apiKeyMap[normalized] = info;
+    apiKeyHashMap[hashApiKey(normalized)] = info;
   }
 
   // recentRequests from live history (last 100 entries enough for 20 deduped)
@@ -527,15 +582,22 @@ export async function getUsageStats(period = "all") {
         if (dateKey > (stats.byAccount[accountKey].lastUsed || "")) stats.byAccount[accountKey].lastUsed = dateKey;
       }
 
-      for (const [akKey, ak] of Object.entries(day.byApiKey || {})) {
+      for (const [storedKey, ak] of Object.entries(day.byApiKey || {})) {
         const rawModel = ak.rawModel || "";
         const provider = ak.provider || "";
         const providerDisplayName = providerNodeNameMap[provider] || provider;
-        const apiKeyVal = ak.apiKey ? ak.apiKey.trim() : null;
-        const keyInfo = apiKeyVal ? apiKeyMap[apiKeyVal] : null;
-        const apiKeyMasked = maskApiKey(apiKeyVal);
-        const keyName = keyInfo?.name || (apiKeyVal ? (apiKeyMasked || apiKeyVal.slice(0, 8) + "...") : "Local (No API Key)");
+        const identity = dailyApiKeyIdentity(storedKey, ak);
+        const keyInfo = identity.raw ? apiKeyMap[identity.raw] : apiKeyHashMap[identity.hash];
+        const apiKeyMasked = ak.apiKeyMasked || keyInfo?.masked || maskApiKey(identity.raw);
+        const keyName = keyInfo?.name || apiKeyMasked || (identity.opaque ? "Unknown API Key" : "Local (No API Key)");
         const apiKeyKey = apiKeyMasked || "local-no-key";
+        // New rollups already use the hashed key. Legacy raw-key rollups are
+        // canonicalized on read so no migration or response-key leak is needed.
+        const akKey = identity.raw
+          ? apiKeyBucketKey(identity.raw, rawModel, provider)
+          : identity.hash
+            ? `${identity.hash}|${rawModel}|${provider || "unknown"}`
+            : "local-no-key";
         if (!stats.byApiKey[akKey]) {
           stats.byApiKey[akKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, rawModel, provider: providerDisplayName, apiKeyMasked, keyName, apiKeyKey, lastUsed: dateKey };
         }
@@ -588,9 +650,7 @@ export async function getUsageStats(period = "all") {
         if (stats.byAccount[accountKey] && new Date(ts) > new Date(stats.byAccount[accountKey].lastUsed)) stats.byAccount[accountKey].lastUsed = ts;
       }
 
-      const apiKeyKey = (e.apiKey && typeof e.apiKey === "string")
-        ? `${e.apiKey}|${e.model}|${e.provider || "unknown"}`
-        : "local-no-key";
+      const apiKeyKey = apiKeyBucketKey(e.apiKey, e.model, e.provider);
       if (stats.byApiKey[apiKeyKey] && new Date(ts) > new Date(stats.byApiKey[apiKeyKey].lastUsed)) stats.byApiKey[apiKeyKey].lastUsed = ts;
 
       const endpoint = e.endpoint || "Unknown";
@@ -662,9 +722,9 @@ export async function getUsageStats(period = "all") {
         const keyInfo = apiKeyMap[apiKeyVal];
         const apiKeyMasked = maskApiKey(apiKeyVal);
         const keyName = keyInfo?.name || apiKeyMasked || r.apiKey.slice(0, 8) + "...";
-        // Key by the FULL api key (same as the daily rollup + lastUsed overlay)
-        // — masking here collided all keys sharing a prefix into one bucket.
-        const akKey = `${r.apiKey}|${r.model}|${r.provider || "unknown"}`;
+        // Keep the aggregation identity internal and irreversible. The mask is
+        // display-only and may be shared by multiple distinct keys.
+        const akKey = apiKeyBucketKey(apiKeyVal, r.model, r.provider);
         if (!stats.byApiKey[akKey]) {
           stats.byApiKey[akKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, rawModel: r.model, provider: providerDisplayName, apiKeyMasked, keyName, apiKeyKey: apiKeyMasked, lastUsed: r.timestamp };
         }

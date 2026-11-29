@@ -14,6 +14,7 @@ import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo.js";
 import { getKeyAccessContext, enforceKeyAccessProvider } from "../services/keyAccess.js";
+import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 
 /**
  * Handle web search request for the SSE/Next.js server.
@@ -143,7 +144,8 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
       provider: resolvedProvider,
       providerConfig,
       credentials: null,
-      log
+      log,
+      signal: request.signal,
     });
     if (result.success) return result.response;
     return result.response;
@@ -200,6 +202,9 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
     log.info("AUTH", `\x1b[32mUsing ${providerId} account: ${credentials.connectionName}\x1b[0m`);
 
     const refreshedCredentials = await checkAndRefreshToken(providerId, credentials);
+    const proxyOptions = await resolveConnectionProxyConfig(
+      refreshedCredentials._connection?.providerSpecificData || refreshedCredentials.providerSpecificData || {}
+    );
 
     const result = await handleSearchCore({
       body: coreBody,
@@ -207,6 +212,8 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
       providerConfig,
       credentials: refreshedCredentials,
       log,
+      proxyOptions,
+      signal: request.signal,
       onCredentialsRefreshed: async (newCreds) => {
         await updateProviderCredentials(credentials.connectionId, {
           accessToken: newCreds.accessToken,

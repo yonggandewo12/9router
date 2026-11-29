@@ -60,7 +60,9 @@ describe("assertPublicUrl: literal hostname/IP bypasses from #3714", () => {
 });
 
 describe("assertPublicUrlResolved: DNS-resolving hostname bypass from #3714", () => {
-  beforeEach(() => lookupMock.mockReset());
+  beforeEach(() => {
+    lookupMock.mockReset();
+  });
 
   it("blocks a hostname that resolves to a loopback address (nip.io-style wildcard DNS)", async () => {
     lookupMock.mockResolvedValue([{ address: "127.0.0.1", family: 4 }]);
@@ -82,14 +84,10 @@ describe("assertPublicUrlResolved: DNS-resolving hostname bypass from #3714", ()
     await expect(assertPublicUrlResolved("https://example.com/")).resolves.not.toThrow();
   });
 
-  // Note: "fails open when the DNS lookup itself rejects" is deliberately not
-  // covered here as a vitest case — a mocked node:dns rejection in this file
-  // trips what looks like a vitest 4 / rolldown-transform source-map bug
-  // (the same rejection pattern passes in an isolated single-function probe
-  // module; only reproduces once mocked against this larger file). Verified
-  // instead with a standalone Node script exercising the real try/catch
-  // directly: dns.promises.lookup rejecting resolves assertPublicUrlResolved
-  // with undefined rather than propagating, exactly as the source shows.
+  it("fails closed when DNS resolution rejects", async () => {
+    lookupMock.mockRejectedValue(new Error("dns unavailable"));
+    await expect(assertPublicUrlResolved("https://public.example.test/")).rejects.toThrow(/resolution failed/i);
+  });
 
   it("skips DNS lookup entirely for literal IP hosts (already covered by the sync check)", async () => {
     await expect(assertPublicUrlResolved("http://127.0.0.1/")).rejects.toThrow();
@@ -107,6 +105,13 @@ describe("fetchPublic: redirect-target re-validation from #3714", () => {
     // doesn't get blocked (or throw on an unmocked undefined return) before
     // reaching the redirect logic under test.
     lookupMock.mockResolvedValue([{ address: "203.0.113.10", family: 4 }]);
+  });
+
+  it("pins the validated DNS answer into the direct dispatcher", async () => {
+    global.fetch = vi.fn(async () => new Response("ok", { status: 200 }));
+    const res = await fetchPublic("https://public.example.test/");
+    expect(await res.text()).toBe("ok");
+    expect(global.fetch.mock.calls[0][1].dispatcher).toBeDefined();
   });
 
   it("blocks a redirect from a validated public URL to an internal target", async () => {
@@ -130,6 +135,22 @@ describe("fetchPublic: redirect-target re-validation from #3714", () => {
     expect(global.fetch.mock.calls[1][0]).toBe("https://hop2.example.test/");
   });
 
+  it("cancels each redirect response body before following or rejecting", async () => {
+    const cancelled = [];
+    const redirect = (location) => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode("redirect body")); },
+      cancel() { cancelled.push(location); },
+    }), { status: 302, headers: { Location: location } });
+
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(redirect("https://hop2.example.test/"))
+      .mockResolvedValueOnce(redirect("http://127.0.0.1:9999/admin"));
+
+    await expect(fetchPublic("https://hop1.example.test/")).rejects.toThrow();
+    expect(cancelled).toEqual(["https://hop2.example.test/", "http://127.0.0.1:9999/admin"]);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("bounds the redirect chain instead of looping forever", async () => {
     global.fetch = vi.fn(async (url) => new Response(null, {
       status: 302,
@@ -143,5 +164,125 @@ describe("fetchPublic: redirect-target re-validation from #3714", () => {
     global.fetch = vi.fn();
     await expect(fetchPublic("http://127.0.0.1/steal")).rejects.toThrow();
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("fetchPublic: redirect request reconstruction", () => {
+  const originalFetch = global.fetch;
+  const authHeaders = {
+    Authorization: "Bearer test-credential",
+    Cookie: "session=test-session",
+    "Proxy-Authorization": "Basic test-proxy-credential",
+    "X-Keep": "keep-me",
+  };
+
+  function redirectedInit(status, location) {
+    return new Response(null, { status, headers: { Location: location } });
+  }
+
+  function headersOf(init) {
+    return new Headers(init.headers);
+  }
+
+  beforeEach(() => {
+    lookupMock.mockReset();
+    lookupMock.mockResolvedValue([{ address: "203.0.113.10", family: 4 }]);
+  });
+
+  afterEach(() => { global.fetch = originalFetch; });
+
+  it.each([301, 302, 303])("rewrites HTTP %s redirects to GET without body headers", async (status) => {
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(redirectedInit(status, "/next"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    const init = {
+      method: "POST",
+      body: JSON.stringify({ ping: true }),
+      headers: { ...authHeaders, "Content-Type": "application/json", "Content-Length": "15" },
+    };
+
+    await fetchPublic("https://public.example.test/start", init);
+
+    const [, nextInit] = global.fetch.mock.calls[1];
+    expect(nextInit.method).toBe("GET");
+    expect(nextInit.body).toBeUndefined();
+    expect(headersOf(nextInit).get("content-type")).toBeNull();
+    expect(headersOf(nextInit).get("content-length")).toBeNull();
+    expect(headersOf(nextInit).get("authorization")).toBe("Bearer test-credential");
+    expect(init.method).toBe("POST");
+    expect(init.body).toContain("ping");
+  });
+
+  it.each([307, 308])("preserves a replayable body and method across same-origin HTTP %s", async (status) => {
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(redirectedInit(status, "/next"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    const body = JSON.stringify({ ping: true });
+
+    await fetchPublic("https://public.example.test/start", {
+      method: "POST",
+      body,
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+    });
+
+    const [, nextInit] = global.fetch.mock.calls[1];
+    expect(nextInit.method).toBe("POST");
+    expect(nextInit.body).toBe(body);
+    expect(headersOf(nextInit).get("content-type")).toBe("application/json");
+    expect(headersOf(nextInit).get("authorization")).toBe("Bearer test-credential");
+  });
+
+  it("strips authorization, cookie and proxy authorization on cross-origin redirects", async () => {
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(redirectedInit(302, "https://other.example.test/next"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    const headers = new Headers(authHeaders);
+
+    await fetchPublic("https://public.example.test/start", { method: "POST", body: "ping", headers });
+
+    const [, nextInit] = global.fetch.mock.calls[1];
+    const nextHeaders = headersOf(nextInit);
+    expect(nextHeaders.get("authorization")).toBeNull();
+    expect(nextHeaders.get("cookie")).toBeNull();
+    expect(nextHeaders.get("proxy-authorization")).toBeNull();
+    expect(nextHeaders.get("x-keep")).toBe("keep-me");
+    expect(headers.get("authorization")).toBe("Bearer test-credential");
+  });
+
+  it("keeps a replayable 307 body but strips credentials when the origin changes", async () => {
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(redirectedInit(307, "https://other.example.test/next"))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+
+    await fetchPublic("https://public.example.test/start", {
+      method: "POST",
+      body: "replay-me",
+      headers: authHeaders,
+    });
+
+    const [, nextInit] = global.fetch.mock.calls[1];
+    expect(nextInit.method).toBe("POST");
+    expect(nextInit.body).toBe("replay-me");
+    expect(headersOf(nextInit).get("authorization")).toBeNull();
+    expect(headersOf(nextInit).get("cookie")).toBeNull();
+    expect(headersOf(nextInit).get("proxy-authorization")).toBeNull();
+    expect(headersOf(nextInit).get("x-keep")).toBe("keep-me");
+  });
+
+  it.each([307, 308])("cancels and rejects a non-replayable body on HTTP %s", async (status) => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    global.fetch = vi.fn().mockResolvedValue({
+      status,
+      headers: new Headers({ Location: "https://other.example.test/next" }),
+      body: { cancel },
+    });
+    const body = new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode("stream")); },
+    });
+
+    await expect(fetchPublic("https://public.example.test/start", { method: "POST", body }))
+      .rejects.toThrow(/replay|stream/i);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(global.fetch).toHaveBeenCalledOnce();
   });
 });

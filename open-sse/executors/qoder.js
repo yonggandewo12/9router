@@ -27,7 +27,7 @@ import { createHash } from "crypto";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
-import { connectTimeoutGuard } from "../utils/fetchTimeout.js";
+import { connectTimeoutGuard, readResponseTextLimited } from "../utils/fetchTimeout.js";
 import { buildErrorBody } from "../utils/error.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
 import { FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS, SSE_PEEK_BUFFER_LIMIT } from "../config/runtimeConfig.js";
@@ -430,6 +430,65 @@ function isQueueThrottle(text) {
   return QUEUE_THROTTLE_CODE_RE.test(flattenQoderPayload(text));
 }
 
+function isExplicitQoderAuthFailure(inner) {
+  const flat = flattenQoderPayload(inner).toLowerCase();
+  const authNoun = /\b(?:unauthorized|unauthenticated|authentication|authorization|auth|credentials?|token|session|login)\b/;
+  const authState = /\b(?:invalid|expired|revoked|missing|required|failed|unauthorized|unauthenticated)\b/;
+  return (authNoun.test(flat) && authState.test(flat))
+    || /\bnot authorized\b|\bplease (?:log|sign) in\b|\blogged out\b/.test(flat);
+}
+
+function shouldSkipAuthRefresh(status, inner) {
+  // A 403 is not inherently an authentication failure (code 103 duplicate
+  // requests, billing, model access, WAF rules). Only explicit auth/token
+  // semantics may spend a rotating refresh token and replay the request.
+  return status === HTTP_STATUS.FORBIDDEN && !isExplicitQoderAuthFailure(inner);
+}
+
+async function readForbiddenBodyForAuthClassification(response) {
+  let clone;
+  try {
+    clone = response.clone();
+  } catch {
+    return "";
+  }
+  let timer;
+  let timedOut = false;
+  try {
+    return await Promise.race([
+      readResponseTextLimited(clone),
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve("");
+        }, 1000);
+        timer.unref?.();
+      }),
+    ]);
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+    if (timedOut) clone.body?.cancel?.().catch(() => {});
+  }
+}
+
+async function markNonAuthForbiddenResponse(response) {
+  if (response?.status !== HTTP_STATUS.FORBIDDEN) return response;
+  // Inspect a bounded clone so chatCore still receives the original error body.
+  // If the body cannot be inspected, fail closed and do not rotate a possibly
+  // healthy refresh token merely because the upstream chose status 403.
+  const text = await readForbiddenBodyForAuthClassification(response);
+  if (!shouldSkipAuthRefresh(response.status, text)) return response;
+  const headers = new Headers(response.headers);
+  headers.set("X-Auth-Refresh-Skip", "1");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 /**
  * Qoder's queue throttle (code 10605) carries an exact `retryAfterSeconds`.
  * Callers use it as the cooldown instead of the generic 403 rule.
@@ -443,13 +502,52 @@ function parseQueueRetryAfterMs(text) {
   return s > 0 ? s * 1000 : null; // no duration → let the status rules decide
 }
 
+const QODER_FIRST_FRAME_TIMEOUT_MS = 15_000;
+const QODER_STALL_TIMEOUT_MS = 60_000;
+const QODER_QUEUE_STATUS_TIMEOUT_MS = 10_000;
+
+function timeoutError(message) {
+  const error = new Error(message);
+  error.name = "TimeoutError";
+  return error;
+}
+
+function withDeadline(task, timeoutMs, message) {
+  if (timeoutMs === Infinity) return Promise.resolve(task);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(timeoutError(message)), Math.max(0, timeoutMs));
+    timer.unref?.();
+    Promise.resolve(task).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
+async function readStreamChunk(reader, { deadline = Infinity, signal } = {}) {
+  if (signal?.aborted) throw signal.reason;
+  const remaining = deadline === Infinity ? Infinity : deadline - Date.now();
+  if (remaining <= 0) throw timeoutError("Qoder stream deadline exceeded");
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+  try {
+    return await withDeadline(Promise.race([reader.read(), aborted]), remaining, "Qoder stream stalled");
+  } finally {
+    if (onAbort) signal?.removeEventListener?.("abort", onAbort);
+  }
+}
+
 /**
  * Peek the first SSE data line to detect upstream errors before piping.
  * Returns { isError, isBilling, statusVal, message, consumed } — `consumed` is every
  * byte read so far (including the peeked line) so the caller can re-process
  * it and nothing is dropped from the stream.
  */
-async function peekFirstQoderFrame(reader, decoder) {
+async function peekFirstQoderFrame(reader, decoder, { signal, timeoutMs = QODER_FIRST_FRAME_TIMEOUT_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
   let consumed = "";
   let offset = 0;
   let upstreamDone = false;
@@ -459,7 +557,7 @@ async function peekFirstQoderFrame(reader, decoder) {
       // Heartbeats only, and too many of them: give up on detection rather than
       // buffering forever. The caller replays `consumed`, so nothing is lost.
       if (consumed.length > SSE_PEEK_BUFFER_LIMIT) return { isError: false, isBilling: false, consumed };
-      const { done, value } = await reader.read();
+      const { done, value } = await readStreamChunk(reader, { deadline, signal });
       upstreamDone = done;
       consumed += done ? decoder.decode() : decoder.decode(value, { stream: true });
       continue;
@@ -516,14 +614,14 @@ async function peekFirstQoderFrame(reader, decoder) {
  * error text as a successful completion. Billing blocks retain the existing
  * 403 mapping for quota/account fallback.
  */
-async function wrapQoderSSE(response, model, log = null) {
+async function wrapQoderSSE(response, model, log = null, { signal } = {}) {
   if (!response.ok || !response.body) return response;
 
   const decoder = new TextDecoder();
   const reader = response.body.getReader();
 
   // Detect errors before returning a successful streaming response.
-  const peek = await peekFirstQoderFrame(reader, decoder);
+  const peek = await peekFirstQoderFrame(reader, decoder, { signal });
   if (peek.isError) {
     await reader.cancel().catch(() => {});
     const status = peek.isBilling
@@ -536,8 +634,8 @@ async function wrapQoderSSE(response, model, log = null) {
         status,
         headers: {
           "Content-Type": "application/json",
-          // Billing block ≠ auth failure: skip the token-rotation refresh (see execute).
-          ...(peek.isBilling ? { "X-Auth-Refresh-Skip": "1" } : {}),
+          // Billing/duplicate/request-policy 403s ≠ auth failure.
+          ...(shouldSkipAuthRefresh(status, peek.message) ? { "X-Auth-Refresh-Skip": "1" } : {}),
         },
       }
     );
@@ -545,7 +643,7 @@ async function wrapQoderSSE(response, model, log = null) {
 
   // Normal flow: re-process every byte the peek consumed, then continue.
   let buffer = peek.consumed || "";
-  const upstreamDrained = peek.upstreamDone === true;
+  let upstreamDrained = peek.upstreamDone === true;
   const encoder = new TextEncoder();
   let doneEmitted = false;
   let closed = false;
@@ -661,7 +759,10 @@ async function wrapQoderSSE(response, model, log = null) {
             break;
           }
 
-          const { done, value } = await reader.read();
+          const { done, value } = await readStreamChunk(reader, {
+            deadline: Date.now() + QODER_STALL_TIMEOUT_MS,
+            signal,
+          });
           if (done) {
             upstreamDrained = true;
             buffer += decoder.decode();
@@ -849,8 +950,10 @@ export class QoderExecutor extends BaseExecutor {
         modelKey,
         queueType,
       });
+      const statusDeadline = Date.now() + Math.min(QODER_QUEUE_STATUS_TIMEOUT_MS, Math.max(0, queueDeadline - Date.now()));
+      const statusSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, statusDeadline - Date.now()))].filter(Boolean));
       try {
-        const statusResponse = await proxyAwareFetch(
+        const statusResponse = await withDeadline(proxyAwareFetch(
           statusUrl,
           {
             method: "GET",
@@ -868,15 +971,19 @@ export class QoderExecutor extends BaseExecutor {
                 machineId: psd.machineId || deriveMachineId(psd.userId),
               }),
             },
-            signal,
+            signal: statusSignal,
           },
           proxyOptions,
-        );
+        ), Math.max(0, statusDeadline - Date.now()), "Qoder queue status timeout");
         if (!statusResponse.ok) return { endpointOk: false, info: null };
-        const info = parseQoderQueueStatus(await statusResponse.text().catch(() => ""));
+        const info = parseQoderQueueStatus(await withDeadline(
+          statusResponse.text().catch(() => ""),
+          Math.max(0, statusDeadline - Date.now()),
+          "Qoder queue status timeout",
+        ));
         return info ? { endpointOk: true, info } : { endpointOk: false, info: null };
       } catch (err) {
-        if (signal?.aborted) throw err;
+        if (signal?.aborted || Date.now() >= queueDeadline) throw err;
         return { endpointOk: false, info: null };
       }
     };
@@ -888,6 +995,7 @@ export class QoderExecutor extends BaseExecutor {
     // isQueued:false, honouring the server's retryAfterSeconds. The poll is a
     // cheap GET that does not consume a queue slot.
     const maxQueueWaitMs = qoderQueueMaxWaitMs();
+    const queueDeadline = Date.now() + maxQueueWaitMs;
     const waitStartedAt = Date.now();
     let lastQueueInfo = null;
     let statusPollsEnabled = true;
@@ -899,12 +1007,17 @@ export class QoderExecutor extends BaseExecutor {
     // at a queue entry nobody is waiting on, so it reports queued forever.
     let attemptPayload = payload;
 
-    for (;;) {
-      const sent = await sendOnce(attemptPayload);
+    let activeReader = null;
+    try {
+      for (;;) {
+        if (Date.now() >= queueDeadline) throw timeoutError("Qoder model queue total deadline exceeded");
+        const sent = await sendOnce(attemptPayload);
       if (sent.error) return { response: sent.error, url: sent.url, headers: sent.headers, transformedBody: sent.transformedBody };
       if (!sent.response.ok) {
-        // Pass error response through unchanged so chatCore can capture it.
-        return { response: sent.response, url: sent.url, headers: sent.headers, transformedBody: sent.transformedBody };
+        // Pass error response through unchanged so chatCore can capture it,
+        // except that a non-auth 403 must not spend a rotating refresh token.
+        const response = await markNonAuthForbiddenResponse(sent.response);
+        return { response, url: sent.url, headers: sent.headers, transformedBody: sent.transformedBody };
       }
 
       // Peek the first frame without consuming the stream: a queued model
@@ -912,8 +1025,12 @@ export class QoderExecutor extends BaseExecutor {
       // completion — which loses the ability to hand the same response back
       // when it turns out to be a normal completion.
       const reader = sent.response.body.getReader();
+      activeReader = reader;
       const decoder = new TextDecoder();
-      const peek = await peekFirstQoderFrame(reader, decoder);
+      const peek = await peekFirstQoderFrame(reader, decoder, {
+        signal,
+        timeoutMs: Math.min(QODER_FIRST_FRAME_TIMEOUT_MS, Math.max(0, queueDeadline - Date.now())),
+      });
 
       const queueInfo = peek.isError
         ? parseQoderQueueInfo(peek.message || "")
@@ -935,10 +1052,9 @@ export class QoderExecutor extends BaseExecutor {
                 status,
                 headers: {
                   "Content-Type": "application/json",
-                  // A billing block is a healthy token out of quota, not an auth
-                  // failure: tell chatCore not to burn a device-token rotation +
-                  // retry round-trip on it. The 403 still locks the model below.
-                  ...(peek.isBilling ? { "X-Auth-Refresh-Skip": "1" } : {}),
+                  // Only explicit auth/token failures may rotate credentials.
+                  // Billing, duplicate-request and other 403s must not replay.
+                  ...(shouldSkipAuthRefresh(status, peek.message) ? { "X-Auth-Refresh-Skip": "1" } : {}),
                 },
               },
             ),
@@ -975,13 +1091,17 @@ export class QoderExecutor extends BaseExecutor {
             },
             async pull(controller) {
               try {
-                const { done, value } = await reader.read();
+                const { done, value } = await readStreamChunk(reader, {
+                  deadline: Date.now() + QODER_STALL_TIMEOUT_MS,
+                  signal,
+                });
                 if (done) {
                   try { controller.close(); } catch { /* already closed */ }
                   return;
                 }
                 controller.enqueue(value);
               } catch {
+                await reader.cancel().catch(() => {});
                 try { controller.close(); } catch { /* already closed */ }
               }
             },
@@ -991,7 +1111,7 @@ export class QoderExecutor extends BaseExecutor {
           }),
           { status: sent.response.status, statusText: sent.response.statusText, headers: sent.response.headers },
         );
-        const wrapped = await wrapQoderSSE(reconstructed, label, log);
+        const wrapped = await wrapQoderSSE(reconstructed, label, log, { signal });
         return { response: wrapped, url: sent.url, headers: sent.headers, transformedBody: sent.transformedBody };
       }
 
@@ -1064,7 +1184,25 @@ export class QoderExecutor extends BaseExecutor {
         }
       }
 
-      if (delayMs > 0) await sleep(delayMs, signal);
+      if (delayMs > 0) await sleep(Math.min(delayMs, Math.max(0, queueDeadline - Date.now())), signal);
+      }
+    } catch (error) {
+      await activeReader?.cancel?.().catch(() => {});
+      if (signal?.aborted) throw signal.reason ?? error;
+      const timedOut = error?.name === "TimeoutError";
+      log?.warn?.("QODER", `${timedOut ? "deadline exceeded" : "stream failed"}: ${error?.message || error}`);
+      return {
+        response: new Response(JSON.stringify({
+          error: {
+            message: `qoder ${timedOut ? "upstream deadline exceeded" : "stream failed"}: ${error?.message || error}`,
+            code: timedOut ? "qoder_deadline_exceeded" : "qoder_stream_error",
+            type: timedOut ? "timeout_error" : "server_error",
+          },
+        }), { status: timedOut ? 504 : 502, headers: { "Content-Type": "application/json" } }),
+        url,
+        headers: {},
+        transformedBody: attemptPayload,
+      };
     }
   }
 

@@ -15,8 +15,12 @@ function getTimeString() {
  * @param {string} options.provider - Provider name
  * @param {string} options.model - Model name
  */
-export function createStreamController({ onDisconnect, onError, log, provider, model, reqTag = "" } = {}) {
+export function createStreamController({ onDisconnect, onError, log, provider, model, reqTag = "", signal = null } = {}) {
   const abortController = new AbortController();
+  const onParentAbort = () => abortController.abort(signal.reason);
+  if (signal?.aborted) abortController.abort(signal.reason);
+  else signal?.addEventListener("abort", onParentAbort, { once: true });
+  const cleanupParent = () => signal?.removeEventListener?.("abort", onParentAbort);
   const startTime = Date.now();
   let disconnected = false;
   let abortTimeout = null;
@@ -49,6 +53,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
       abortTimeout = setTimeout(() => {
         abortController.abort();
       }, 500);
+      cleanupParent();
 
       onDisconnect?.({ reason, duration: Date.now() - startTime });
     },
@@ -57,6 +62,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
     handleComplete: () => {
       if (disconnected) return;
       disconnected = true;
+      cleanupParent();
 
       if (abortTimeout) {
         clearTimeout(abortTimeout);
@@ -68,6 +74,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
     handleError: (error) => {
       if (disconnected) return;
       disconnected = true;
+      cleanupParent();
 
       if (abortTimeout) {
         clearTimeout(abortTimeout);
@@ -222,8 +229,22 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
     startTime: streamController.startTime,
     isConnected: () => streamController.isConnected(),
     handleComplete: () => { dbg(tag, `complete | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleComplete(); },
-    handleError: (e) => { dbg(tag, `error: ${e?.message} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleError(e); },
-    handleDisconnect: (r) => { dbg(tag, `disconnect: ${r} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleDisconnect(r); },
+    handleError: (e) => {
+      dbg(tag, `error: ${e?.message} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`);
+      clearStall();
+      streamController.handleError(e);
+    },
+    handleDisconnect: (r) => {
+      dbg(tag, `disconnect: ${r} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`);
+      clearStall();
+      // flush() already released this request; cancellation after terminal output
+      // must not decrement the pending counter a second time.
+      if (transformStream.isFinalized) {
+        streamController.abort?.();
+        return;
+      }
+      streamController.handleDisconnect(r);
+    },
     abort: () => { clearStall(); streamController.abort(); }
   };
 

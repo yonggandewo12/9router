@@ -23,7 +23,8 @@ export default {
     // Chat gateway is OpenAI-compatible SSE (same /v2/chat/completions path as CN).
     baseUrl: "https://www.codebuddy.ai/v2/chat/completions",
     forceStream: true,
-    // CodeBuddy intl speaks the same unified OpenAI reasoning_effort shape as CN.
+    // Same unified OpenAI reasoning_effort wire as CN (GLM-5.1 included): never
+    // translate these ids to their vendor-native z.ai thinking object.
     thinkingFormat: "openai",
     headers: {
       "User-Agent": "IDE/2.108.1 CodeBuddy/2.108.1",

@@ -1,7 +1,8 @@
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
-import { fetchWithConnectTimeout } from "../utils/fetchTimeout.js";
+import { fetchWithConnectTimeout, readResponseTextLimited } from "../utils/fetchTimeout.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
+import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 import { getExecutor } from "../executors/index.js";
 import { getImageAdapter } from "./imageProviders/index.js";
 import { urlToBase64 } from "./imageProviders/_base.js";
@@ -27,6 +28,8 @@ function serializeRequestBody(requestBody) {
  * @param {function} [options.onCredentialsRefreshed]
  * @param {function} [options.onRequestSuccess]
  * @param {function} [options.onUsage] - Receives exact provider-reported usage when available
+ * @param {object} [options.proxyOptions] - Resolved connection proxy configuration.
+ * @param {AbortSignal} [options.signal] - Client cancellation signal.
  * @returns {Promise<{ success: boolean, response: Response, status?: number, error?: string }>}
  */
 export async function handleImageGenerationCore({
@@ -40,6 +43,7 @@ export async function handleImageGenerationCore({
   onRequestSuccess,
   onUsage,
   proxyOptions = null,
+  signal = null,
 }) {
   const { provider, model } = modelInfo;
 
@@ -59,7 +63,7 @@ export async function handleImageGenerationCore({
   if (adapter.useExecutor && adapter.executeViaExecutor) {
     try {
       log?.debug?.("IMAGE", `${provider.toUpperCase()} | ${model} | prompt="${body.prompt.slice(0, 50)}..." (executor)`);
-      const responseBody = await adapter.executeViaExecutor(model, body, credentials, log, proxyOptions);
+      const responseBody = await adapter.executeViaExecutor(model, body, credentials, log, proxyOptions, signal);
       if (onRequestSuccess) await onRequestSuccess();
       const normalized = adapter.normalize(responseBody, body.prompt);
       const finalBody = (normalized.created && Array.isArray(normalized.data)) ? normalized : responseBody;
@@ -68,7 +72,7 @@ export async function handleImageGenerationCore({
         const first = finalBody.data?.[0];
         let b64 = first?.b64_json;
         if (!b64 && first?.url) {
-          try { b64 = await urlToBase64(first.url); } catch {}
+          try { b64 = await urlToBase64(first.url, proxyOptions, signal); } catch {}
         }
         if (b64) {
           const buf = Buffer.from(b64, "base64");
@@ -106,7 +110,7 @@ export async function handleImageGenerationCore({
 
   try {
     url = adapter.buildUrl(wireModel, credentials, body);
-    requestBody = await adapter.buildBody(wireModel, body);
+    requestBody = await adapter.buildBody(wireModel, body, { proxyOptions, signal });
     headers = adapter.buildHeaders(credentials, requestBody, wireModel, body);
   } catch (error) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message || `Invalid ${provider} image request`);
@@ -120,7 +124,8 @@ export async function handleImageGenerationCore({
       method: "POST",
       headers,
       body: serializeRequestBody(requestBody),
-    });
+      signal,
+    }, undefined, proxyOptions);
   } catch (error) {
     const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
     log?.debug?.("IMAGE", `Fetch error: ${errMsg}`);
@@ -135,11 +140,14 @@ export async function handleImageGenerationCore({
     (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
       providerResponse.status === HTTP_STATUS.FORBIDDEN)
   ) {
-    const newCredentials = await refreshWithRetry(
-      () => executor.refreshCredentials(credentials, log),
+    // Release the rejected response before waiting on a refresh lock or network.
+    // Its unread body otherwise parks a pooled socket for the entire refresh.
+    try { await providerResponse.body?.cancel?.(); } catch { /* noop */ }
+    const newCredentials = await withCredentialRefreshLock(provider, credentials, () => refreshWithRetry(
+      () => executor.refreshCredentials(credentials, log, proxyOptions),
       3,
       log
-    );
+    ));
 
     if (newCredentials?.accessToken || newCredentials?.apiKey) {
       log?.info?.("TOKEN", `${provider.toUpperCase()} | refreshed for image generation`);
@@ -147,16 +155,15 @@ export async function handleImageGenerationCore({
       if (onCredentialsRefreshed) await onCredentialsRefreshed(newCredentials);
 
       try {
-        const retryBody = await adapter.buildBody(wireModel, body);
+        const retryBody = await adapter.buildBody(wireModel, body, { proxyOptions, signal });
         const retryHeaders = adapter.buildHeaders(credentials, retryBody, wireModel, body);
         const retryUrl = adapter.buildUrl(wireModel, credentials, body);
         const retryResponse = await fetchWithConnectTimeout(retryUrl, {
           method: "POST",
           headers: retryHeaders,
           body: serializeRequestBody(retryBody),
-        });
-        // The 401/403 being replaced has an unread body holding its socket.
-        try { await providerResponse.body?.cancel?.(); } catch { /* noop */ }
+          signal,
+        }, undefined, proxyOptions);
         providerResponse = retryResponse;
       } catch {
         log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);
@@ -168,17 +175,20 @@ export async function handleImageGenerationCore({
 
   // Adapter may rewrite a rejected request once, before the failure locks the account
   if (!providerResponse.ok && adapter.buildFallbackBody) {
-    const errorText = await providerResponse.clone().text().catch(() => "");
+    const errorText = await readResponseTextLimited(providerResponse.clone());
     const fallbackBody = adapter.buildFallbackBody(requestBody, providerResponse.status, errorText);
     if (fallbackBody) {
       log?.warn?.("IMAGE", `${provider.toUpperCase()} | ${model} | retrying with fallback request`);
       try {
-        const fallbackHeaders = adapter.buildHeaders(credentials, fallbackBody, model, body);
-        providerResponse = await fetch(url, {
+        const fallbackHeaders = adapter.buildHeaders(credentials, fallbackBody, wireModel, body);
+        const fallbackResponse = await fetchWithConnectTimeout(url, {
           method: "POST",
           headers: fallbackHeaders,
           body: serializeRequestBody(fallbackBody),
-        });
+          signal,
+        }, undefined, proxyOptions);
+        try { await providerResponse.body?.cancel?.(); } catch { /* noop */ }
+        providerResponse = fallbackResponse;
         requestBody = fallbackBody;
         headers = fallbackHeaders;
       } catch {
@@ -208,6 +218,9 @@ export async function handleImageGenerationCore({
         requestBody,
         model,
         body,
+        proxyOptions,
+        signal,
+        credentials,
       });
       // Codex streaming case: returns an SSE Response directly
       if (parsed?.sseResponse) {
@@ -233,7 +246,7 @@ export async function handleImageGenerationCore({
     const first = finalBody.data?.[0];
     let b64 = first?.b64_json;
     if (!b64 && first?.url) {
-      try { b64 = await urlToBase64(first.url); } catch {}
+      try { b64 = await urlToBase64(first.url, proxyOptions, signal); } catch {}
     }
     if (b64) {
       const buf = Buffer.from(b64, "base64");

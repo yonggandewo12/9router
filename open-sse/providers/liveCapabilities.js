@@ -13,7 +13,10 @@
 //
 // Deliberately tiny and dependency-free: capabilities.js imports it, and capabilities.js
 // is imported nearly everywhere, so anything imported here would risk a cycle.
-const overlay = new Map(); // providerId → Map(modelId → partial capabilities)
+const overlay = new Map(); // providerId -> Map(modelId -> partial capabilities)
+const accountOverlays = new Map(); // providerId -> Map(accountId -> model table)
+const MAX_ACCOUNTS_PER_PROVIDER = 64;
+const MAX_MODELS_PER_PROVIDER = 1024;
 
 function definedOnly(source) {
   const out = {};
@@ -25,12 +28,39 @@ function definedOnly(source) {
   return out;
 }
 
+const CONSERVATIVE_LIMIT_FIELDS = new Set(["contextWindow", "maxOutput"]);
+
+function mergeAccountReports(reports) {
+  const merged = {};
+  for (const key of Object.keys(reports[0] || {})) {
+    const values = reports.map((report) => report[key]);
+    // A partial report cannot establish an account-independent value.
+    if (values.some((value) => value === undefined)) continue;
+
+    if (CONSERVATIVE_LIMIT_FIELDS.has(key) && values.every((value) => typeof value === "number" && Number.isFinite(value))) {
+      merged[key] = Math.min(...values);
+      continue;
+    }
+    if (values.every((value) => typeof value === "boolean")) {
+      // False is the safe intersection for capability flags: otherwise the
+      // omitted conflict would revive a permissive static capability.
+      merged[key] = values.every(Boolean);
+      continue;
+    }
+    if (values.every((value) => value === values[0])) merged[key] = values[0];
+  }
+  return merged;
+}
+
 /**
- * Publish live capabilities for a provider's models. Replaces the provider's previous
- * overlay wholesale, so a model that has left the live catalog stops being advertised
- * from it (the static tables still answer for ids the provider curated by hand).
+ * Publish live capabilities. Without options this retains the legacy
+ * provider-wide replacement contract. Account-scoped publishers pass
+ * `{ accountId }`: the provider-level view contains only models every observed
+ * account reports, and only fields on which those accounts agree. A privileged
+ * account therefore cannot overwrite another account's limits or advertise a
+ * model that is unavailable on it.
  */
-export function setLiveCapabilities(providerId, entries) {
+export function setLiveCapabilities(providerId, entries, options = {}) {
   if (!providerId || !Array.isArray(entries)) return;
   const table = new Map();
   for (const entry of entries) {
@@ -39,7 +69,40 @@ export function setLiveCapabilities(providerId, entries) {
     const caps = definedOnly(entry.capabilities ?? entry);
     if (Object.keys(caps).length) table.set(id, caps);
   }
-  overlay.set(providerId, table);
+
+  if (!options.accountId) {
+    accountOverlays.delete(providerId);
+    overlay.set(providerId, table);
+    return;
+  }
+
+  let accounts = accountOverlays.get(providerId);
+  if (!accounts) {
+    accounts = new Map();
+    accountOverlays.set(providerId, accounts);
+  }
+  accounts.delete(options.accountId);
+  accounts.set(options.accountId, table);
+  while (accounts.size > MAX_ACCOUNTS_PER_PROVIDER) {
+    accounts.delete(accounts.keys().next().value);
+  }
+
+  const accountTables = [...accounts.values()];
+  const first = accountTables[0];
+  // The capability lookup has no account context. Advertise only models every
+  // observed account publishes; otherwise an account-specific row leaks into
+  // requests routed through a different account.
+  const ids = first
+    ? [...first.keys()].filter((id) => accountTables.every((account) => account.has(id)))
+    : [];
+  const merged = new Map();
+  for (const id of ids) {
+    const reports = [...accounts.values()].filter((account) => account.has(id)).map((account) => account.get(id));
+    const caps = mergeAccountReports(reports);
+    if (Object.keys(caps).length) merged.set(id, caps);
+  }
+  while (merged.size > MAX_MODELS_PER_PROVIDER) merged.delete(merged.keys().next().value);
+  overlay.set(providerId, merged);
 }
 
 export function getLiveCapabilities(providerId, modelId) {
@@ -47,6 +110,11 @@ export function getLiveCapabilities(providerId, modelId) {
 }
 
 export function clearLiveCapabilities(providerId) {
-  if (providerId) overlay.delete(providerId);
-  else overlay.clear();
+  if (providerId) {
+    overlay.delete(providerId);
+    accountOverlays.delete(providerId);
+  } else {
+    overlay.clear();
+    accountOverlays.clear();
+  }
 }

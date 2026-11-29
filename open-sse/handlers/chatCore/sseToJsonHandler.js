@@ -8,6 +8,8 @@ import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, saveUsageStats, saveFailureUsage, formatDoneLine } from "./requestDetail.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
+import { MAX_SSE_JSON_BYTES, parseSSEEvent, splitSSEEventBuffer } from "../../utils/streamHelpers.js";
+import { extractUsage } from "../../utils/usageTracking.js";
 
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
 const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
@@ -20,6 +22,27 @@ function textFromResponsesMessageItem(item) {
   const anyText = item.content.find((c) => typeof c.text === "string");
   if (typeof anyText?.text === "string") return anyText.text;
   return "";
+}
+
+function responsesUsageToCanonical(usage = {}) {
+  const inputTokens = usage.input_tokens || usage.prompt_tokens || 0;
+  const outputTokens = usage.output_tokens || usage.completion_tokens || 0;
+  const cachedTokens = usage.input_tokens_details?.cached_tokens
+    ?? usage.prompt_tokens_details?.cached_tokens
+    ?? usage.cached_tokens;
+  const cacheCreationTokens = usage.input_tokens_details?.cache_creation_tokens
+    ?? usage.prompt_tokens_details?.cache_creation_tokens
+    ?? usage.cache_creation_input_tokens;
+  return {
+    prompt_tokens: inputTokens,
+    completion_tokens: outputTokens,
+    total_tokens: usage.total_tokens || inputTokens + outputTokens,
+    ...(typeof cachedTokens === "number" ? { cached_tokens: cachedTokens } : {}),
+    ...(typeof cacheCreationTokens === "number" ? { cache_creation_input_tokens: cacheCreationTokens } : {}),
+    ...(typeof usage.output_tokens_details?.reasoning_tokens === "number"
+      ? { reasoning_tokens: usage.output_tokens_details.reasoning_tokens }
+      : {}),
+  };
 }
 
 /**
@@ -120,90 +143,140 @@ function chatCompletionToResponses(responseBody, customToolNames = null) {
  * `content: ""` and no reasoning: a silent empty answer, with usage and
  * finish_reason intact, so nothing downstream noticed.
  */
-export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
-  const chunks = [];
-  let streamError = null;
-
-  for (const line of String(rawSSE || "").split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("data:")) continue;
-    const payload = trimmed.slice(5).trim();
-    if (!payload || payload === "[DONE]") continue;
-    try {
-      const chunk = JSON.parse(payload);
-      if (chunk?.error) streamError = chunk.error;
-      else chunks.push(chunk);
-    } catch { /* ignore malformed lines */ }
+class OpenAIResponseAccumulator {
+  constructor(fallbackModel) {
+    this.fallbackModel = fallbackModel;
+    this.chunks = [];
+    this.contentParts = [];
+    this.reasoningParts = [];
+    this.toolCallMap = new Map();
+    this.finalMessage = null;
+    this.finishReason = "stop";
+    this.usage = null;
+    this.streamError = null;
   }
 
-  if (streamError) return { error: streamError };
-  if (chunks.length === 0) return null;
-
-  const first = chunks[0];
-  const contentParts = [];
-  const reasoningParts = [];
-  const toolCallMap = new Map(); // index -> { id, type, function: { name, arguments } }
-  // A frame may carry the finished message instead of a delta (see the note on
-  // this function); kept aside so delta accumulation still wins when it happened.
-  let finalMessage = null;
-  let finishReason = "stop";
-  let usage = null;
-
-  for (const chunk of chunks) {
-    const choice = chunk?.choices?.[0];
-    const delta = choice?.delta || {};
-    if (typeof delta.content === "string" && delta.content.length > 0) contentParts.push(delta.content);
-    // Vendor aliases (`reasoning`, `reasoning_details[]`) count as reasoning too:
-    // without this an alias lane's thinking is silently dropped before the
-    // empty-content rescue below could keep it.
-    const reasoningText = extractReasoningText(delta);
-    if (reasoningText.length > 0) reasoningParts.push(reasoningText);
-    if (choice?.finish_reason) finishReason = choice.finish_reason;
-    if (chunk?.usage && typeof chunk.usage === "object") usage = chunk.usage;
-
-    // Accumulate tool_calls from streaming deltas
-    if (Array.isArray(delta.tool_calls)) {
-      for (const tc of delta.tool_calls) {
-        const idx = tc.index ?? 0;
-        if (!toolCallMap.has(idx)) {
-          toolCallMap.set(idx, { id: tc.id || "", type: "function", function: { name: "", arguments: "" } });
-        }
-        const existing = toolCallMap.get(idx);
-        if (tc.id) existing.id = tc.id;
-        if (tc.function?.name) existing.function.name += tc.function.name;
-        if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
-      }
+  push(chunk) {
+    if (!chunk || typeof chunk !== "object" || chunk.done) return;
+    if (chunk.usage && typeof chunk.usage === "object") this.usage = chunk.usage;
+    if (chunk.error) {
+      this.streamError = chunk.error;
+      return;
     }
+    this.chunks.push(chunk);
+    const choice = chunk.choices?.[0];
+    const delta = choice?.delta || {};
+    if (typeof delta.content === "string" && delta.content.length > 0) this.contentParts.push(delta.content);
+    const reasoningText = extractReasoningText(delta);
+    if (reasoningText.length > 0) this.reasoningParts.push(reasoningText);
+    if (choice?.finish_reason) this.finishReason = choice.finish_reason;
 
-    if (choice?.message && typeof choice.message === "object") finalMessage = choice.message;
+    for (const tc of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+      const idx = tc.index ?? 0;
+      if (!this.toolCallMap.has(idx)) {
+        this.toolCallMap.set(idx, { id: tc.id || "", type: "function", function: { name: "", arguments: "" } });
+      }
+      const existing = this.toolCallMap.get(idx);
+      if (tc.id) existing.id = tc.id;
+      if (tc.function?.name) existing.function.name += tc.function.name;
+      if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
+    }
+    if (choice?.message && typeof choice.message === "object") this.finalMessage = choice.message;
   }
 
-  const contentText = contentParts.join("") || (typeof finalMessage?.content === "string" ? finalMessage.content : "");
-  const reasoningOut = reasoningParts.join("") || extractReasoningText(finalMessage || {});
-  const toolCallsOut = toolCallMap.size > 0
-    ? [...toolCallMap.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => tc)
-    : (Array.isArray(finalMessage?.tool_calls) ? finalMessage.tool_calls : []);
+  finish() {
+    if (this.streamError) return { error: this.streamError, ...(this.usage ? { usage: this.usage } : {}) };
+    if (this.chunks.length === 0) return null;
+    const first = this.chunks[0];
+    const contentText = this.contentParts.join("")
+      || (typeof this.finalMessage?.content === "string" ? this.finalMessage.content : "");
+    const reasoningOut = this.reasoningParts.join("") || extractReasoningText(this.finalMessage || {});
+    const toolCallsOut = this.toolCallMap.size > 0
+      ? [...this.toolCallMap.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => tc)
+      : (Array.isArray(this.finalMessage?.tool_calls) ? this.finalMessage.tool_calls : []);
 
-  const message = { role: finalMessage?.role || "assistant", content: contentText || (toolCallsOut.length > 0 ? null : "") };
-  if (reasoningOut.length > 0) message.reasoning_content = reasoningOut;
-  if (toolCallsOut.length > 0) message.tool_calls = toolCallsOut;
+    const message = { role: this.finalMessage?.role || "assistant", content: contentText || (toolCallsOut.length > 0 ? null : "") };
+    if (reasoningOut.length > 0) message.reasoning_content = reasoningOut;
+    if (toolCallsOut.length > 0) message.tool_calls = toolCallsOut;
 
-  const result = {
-    id: first.id || `chatcmpl-${Date.now()}`,
-    object: "chat.completion",
-    created: first.created || Math.floor(Date.now() / 1000),
-    model: first.model || fallbackModel || "unknown",
-    choices: [{ index: 0, message, finish_reason: finishReason }]
-  };
-  if (usage) result.usage = usage;
-  return result;
+    const result = {
+      id: first.id || `chatcmpl-${Date.now()}`,
+      object: "chat.completion",
+      created: first.created || Math.floor(Date.now() / 1000),
+      model: first.model || this.fallbackModel || "unknown",
+      choices: [{ index: 0, message, finish_reason: this.finishReason }],
+    };
+    if (this.usage) result.usage = this.usage;
+    return result;
+  }
+}
+
+function accumulateSSEEvent(accumulator, rawEvent) {
+  const parsedEvent = parseSSEEvent(rawEvent);
+  if (parsedEvent?.error) {
+    accumulator.streamError ||= parsedEvent.error;
+    return false;
+  }
+  if (parsedEvent?.data && !parsedEvent.data.done) accumulator.push(parsedEvent.data);
+  return parsedEvent?.data?.done === true;
+}
+
+export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
+  const accumulator = new OpenAIResponseAccumulator(fallbackModel);
+  const { events, buffer } = splitSSEEventBuffer(String(rawSSE || ""));
+  for (const event of events) accumulateSSEEvent(accumulator, event);
+  if (buffer.trim()) accumulateSSEEvent(accumulator, buffer);
+  return accumulator.finish();
+}
+
+/** Incrementally aggregate Chat Completions SSE without buffering the raw body. */
+export async function readSSEToOpenAIResponse(stream, fallbackModel, { maxBytes = MAX_SSE_JSON_BYTES } = {}) {
+  if (!stream || typeof stream.getReader !== "function") return null;
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  const accumulator = new OpenAIResponseAccumulator(fallbackModel);
+  let buffer = "";
+  let totalBytes = 0;
+  let readError = null;
+  let doneSeen = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value?.byteLength || 0;
+      if (totalBytes > maxBytes) {
+        readError = new Error("SSE-to-JSON byte limit exceeded");
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const { events, buffer: remaining } = splitSSEEventBuffer(buffer);
+      buffer = remaining;
+      for (const event of events) {
+        if (accumulateSSEEvent(accumulator, event)) { doneSeen = true; break; }
+      }
+      if (doneSeen || accumulator.streamError) break;
+    }
+    buffer += decoder.decode();
+    if (!readError && !doneSeen && buffer.trim()) accumulateSSEEvent(accumulator, buffer);
+  } catch (error) {
+    readError = error;
+  } finally {
+    if (readError || doneSeen || accumulator.streamError) {
+      try { await reader.cancel(readError || accumulator.streamError); } catch { /* best effort */ }
+    }
+    reader.releaseLock();
+  }
+
+  if (readError) return { error: { message: readError.message || "Failed to read SSE stream" }, ...(accumulator.usage ? { usage: accumulator.usage } : {}) };
+  return accumulator.finish();
 }
 
 /**
  * Handle case: provider forced streaming but client wants JSON.
  * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
  */
-export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, perf, reqTag, log }) {
+export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, perf, reqTag, log, maxSSEBytes = MAX_SSE_JSON_BYTES }) {
   const contentType = providerResponse.headers.get("content-type") || "";
   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
   if (!isSSE) return null; // not handled here
@@ -215,6 +288,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     request: extractRequestConfig(body, stream),
     providerRequest: finalBody || translatedBody || null
   };
+  let conversionUsage = null;
 
   // Codex/Responses API SSE path
   // Branch on the UPSTREAM format (targetFormat = format we spoke to the provider in),
@@ -223,18 +297,36 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   const isCodexResponsesApi = isResponsesProvider(provider) || targetFormat === FORMATS.OPENAI_RESPONSES;
   if (isCodexResponsesApi) {
     try {
-      const jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
+      const jsonResponse = await convertResponsesStreamToJson(providerResponse.body, { maxBytes: maxSSEBytes });
+      const usage = jsonResponse.usage || {};
+      const canonicalUsage = responsesUsageToCanonical(usage);
+      conversionUsage = canonicalUsage;
+      const responseFailure = jsonResponse.status === "failed" || jsonResponse.status === "incomplete" || jsonResponse.error;
+      if (responseFailure) {
+        const upstreamStatus = Number(jsonResponse.error?.status);
+        const status = Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus <= 599
+          ? upstreamStatus
+          : HTTP_STATUS.BAD_GATEWAY;
+        const message = jsonResponse.error?.message
+          || jsonResponse.incomplete_details?.reason
+          || "Upstream Responses stream failed";
+        saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status, tokens: conversionUsage });
+        saveRequestDetail(buildRequestDetail({
+          ...ctx,
+          latency: { ttft: Date.now() - requestStartTime, total: Date.now() - requestStartTime, ...(perf || {}) },
+          tokens: canonicalUsage,
+          response: { content: null, thinking: null, error: message, status },
+          status: "error",
+        }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
+        return createErrorResult(status, message);
+      }
       if (onRequestSuccess) await onRequestSuccess();
 
-      const usage = jsonResponse.usage || {};
-      saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
-      if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime, ...(perf || {}) } }));
+      saveUsageStats({ provider, model, tokens: canonicalUsage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+      if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage: canonicalUsage, latency: { total: Date.now() - requestStartTime, ...(perf || {}) } }));
 
-      // Same cache-inclusive total for the recorded detail, so the DB and the
-      // client-facing usage can never disagree.
-      const inTokensForLog = (usage.input_tokens || 0)
-        + (usage.cache_read_input_tokens || usage.cached_tokens || 0)
-        + (usage.cache_creation_input_tokens || 0);
+      // Responses input_tokens is already cache-inclusive.
+      const inTokensForLog = canonicalUsage.prompt_tokens;
       const { msgItem, textContent } = pickAssistantMessageForChatCompletion(jsonResponse.output);
       const totalLatency = Date.now() - requestStartTime;
 
@@ -251,15 +343,11 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
         return { success: true, response: new Response(JSON.stringify(restoreToolNames(jsonResponse, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
       }
 
-      // Build client-format response.
-      // input_tokens EXCLUDES cached tokens on cache-capable upstreams, so summing
-      // only input+output under-reports prompt_tokens — measured: 2012 reported
-      // where the real prompt was ~5344 with 5332 served from cache. Fold the cache
-      // counters in, and keep them visible in prompt_tokens_details so a client can
-      // tell a cache hit from a small prompt.
-      const cacheRead = usage.cache_read_input_tokens || usage.cached_tokens || 0;
-      const cacheCreate = usage.cache_creation_input_tokens || 0;
-      const inTokens = (usage.input_tokens || 0) + cacheRead + cacheCreate;
+      // Responses input_tokens already includes cached tokens. Cache counters are
+      // exposed as details only; adding them to input again doubles the prompt.
+      const cacheRead = canonicalUsage.cached_tokens || 0;
+      const cacheCreate = canonicalUsage.cache_creation_input_tokens || 0;
+      const inTokens = canonicalUsage.prompt_tokens;
       const outTokens = usage.output_tokens || 0;
       const cacheDetails = (cacheRead > 0 || cacheCreate > 0)
         ? { prompt_tokens_details: {
@@ -313,17 +401,16 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalResp, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
     } catch (err) {
       console.error("[ChatCore] Responses API SSE→JSON failed:", err);
-      saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status: HTTP_STATUS.BAD_GATEWAY });
+      saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status: HTTP_STATUS.BAD_GATEWAY, tokens: conversionUsage });
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Failed to convert streaming response to JSON");
     }
   }
 
   // Standard Chat Completions SSE path
   try {
-    const sseText = await providerResponse.text();
-    const parsed = parseSSEToOpenAIResponse(sseText, model);
+    const parsed = await readSSEToOpenAIResponse(providerResponse.body, model, { maxBytes: maxSSEBytes });
     if (!parsed) {
-      saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status: HTTP_STATUS.BAD_GATEWAY });
+      saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status: HTTP_STATUS.BAD_GATEWAY, tokens: conversionUsage });
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
     }
     if (parsed.error) {
@@ -335,16 +422,26 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       const status = Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus <= 599
         ? upstreamStatus
         : HTTP_STATUS.BAD_GATEWAY;
-      saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status });
+      // This result is not returned to the client, so normalize its raw provider
+      // usage in place before handing parsed.usage to the failure ledger. Kiro's
+      // cache_read_input_tokens is already included in prompt_tokens.
+      parsed.usage = extractUsage(parsed) || parsed.usage;
+      saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status, tokens: parsed.usage });
       return createErrorResult(
         status,
         parsed.error.message || "Upstream SSE stream failed"
       );
     }
 
+    // Normalize once for accounting. In particular, Kiro's OpenAI-shaped usage
+    // carries cache_read_input_tokens as a subset of an already-inclusive prompt;
+    // extractUsage records it as cached_tokens so canonicalization cannot fold it
+    // into the prompt a second time on this failure path.
+    const usage = extractUsage(parsed) || parsed.usage || {};
+    conversionUsage = usage;
+
     if (onRequestSuccess) await onRequestSuccess();
 
-    const usage = parsed.usage || {};
     saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime, ...(perf || {}) } }));
 
@@ -398,6 +495,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalBody, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
   } catch (err) {
     console.error("[ChatCore] Chat Completions SSE→JSON failed:", err);
+    saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status: HTTP_STATUS.BAD_GATEWAY, tokens: conversionUsage });
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Failed to convert streaming response to JSON");
   }
 }

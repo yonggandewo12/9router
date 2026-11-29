@@ -433,7 +433,9 @@ export async function handleChatSearch({
   maxResults,
   model,
   credentials,
-  log
+  log,
+  fetchImpl = fetch,
+  signal = null
 }) {
   const startTime = Date.now();
   const cfg = CHAT_SEARCH_CONFIG[provider];
@@ -473,21 +475,20 @@ export async function handleChatSearch({
   const body = cfg.buildBody(query, useModel, credentials);
   const headers = cfg.buildHeaders(token);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
   let upstreamStart = Date.now();
   let resp;
   try {
-    resp = await fetch(url, {
+    resp = await fetchImpl(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      signal: controller.signal
+      signal: requestSignal
     });
   } catch (err) {
-    clearTimeout(timer);
-    if (err?.name === "AbortError") {
+    if (err?.name === "AbortError" || err?.name === "TimeoutError") {
       log?.warn?.(`[chatSearch] timeout provider=${provider}`);
       return { success: false, status: 504, error: "Upstream timeout" };
     }
@@ -498,7 +499,6 @@ export async function handleChatSearch({
       error: `Network error: ${err?.message || "unknown"}`
     };
   }
-  clearTimeout(timer);
   const upstreamLatency = Date.now() - upstreamStart;
 
   let data;

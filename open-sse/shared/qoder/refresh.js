@@ -13,7 +13,7 @@
  * it is not the device-token flow.)
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { fetchTokenRefresh } from "../../services/tokenRefresh/request.js";
 import { dedupRefresh } from "../../services/tokenRefresh/dedup.js";
 import { qoderDeviceTokenRefreshUrl, qoderRegionOf, QODER_REGION_INTL } from "./constants.js";
 
@@ -62,24 +62,34 @@ export async function refreshQoderDeviceToken(credentials, { log, proxyOptions =
   const effRegion = region || qoderRegionOf(credentials?.provider) || QODER_REGION_INTL;
   const machineId = normalizeMachineId(credentials?.providerSpecificData?.machineId);
 
-  return dedupRefresh(`qoder-${effRegion}`, refreshToken, async () => {
-    const response = await proxyAwareFetch(
-      qoderDeviceTokenRefreshUrl(effRegion),
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "User-Agent": "qodercli/1.0.0",
+  return dedupRefresh(`qoder-${effRegion}`, refreshToken, async ({ signal: dedupSignal } = {}) => {
+    const refreshSignal = signal && dedupSignal
+      ? AbortSignal.any([signal, dedupSignal])
+      : signal || dedupSignal;
+    let response;
+    try {
+      response = await fetchTokenRefresh(
+        qoderDeviceTokenRefreshUrl(effRegion),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "User-Agent": "qodercli/1.0.0",
+          },
+          body: JSON.stringify({
+            refresh_token: refreshToken,
+            ...(machineId ? { machine_id: machineId } : {}),
+          }),
+          signal: refreshSignal,
         },
-        body: JSON.stringify({
-          refresh_token: refreshToken,
-          ...(machineId ? { machine_id: machineId } : {}),
-        }),
-        signal,
-      },
-      proxyOptions,
-    );
+        proxyOptions,
+      );
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason ?? error;
+      log?.warn?.("TOKEN_REFRESH", `qoder device refresh failed: ${error?.message || error}`);
+      return null;
+    }
 
     if (!response.ok) {
       const text = await response.text().catch(() => "");
@@ -111,5 +121,5 @@ export async function refreshQoderDeviceToken(credentials, { log, proxyOptions =
         ...(refreshExpiresMs ? { refreshTokenExpiresAt: new Date(refreshExpiresMs).toISOString() } : {}),
       },
     };
-  }, log);
+  }, log, proxyOptions);
 }

@@ -128,10 +128,10 @@ function serverScript(instance, texts) {
   instance.emit({ serverContent: { turnComplete: true } });
 }
 
-async function liveSession({ model = LIVE_ID, formData = mkFormData(), transport = "gemini-live" } = {}) {
+async function liveSession({ model = LIVE_ID, formData = mkFormData(), transport = "gemini-live", signal = null, proxyOptions = null } = {}) {
   stubWs();
   const fetchCalls = stubFetch();
-  const pending = handleSttCore({ provider: "gemini", model, formData, credentials: CRED, sttConfig: STTCFG, transport });
+  const pending = handleSttCore({ provider: "gemini", model, formData, credentials: CRED, sttConfig: STTCFG, transport, signal, proxyOptions });
   await vi.waitFor(() => expect(FakeWS.instances.length).toBe(1));
   const ws = FakeWS.instances[0];
   await vi.waitFor(() => expect(ws.sent.length).toBeGreaterThanOrEqual(1)); // setup frame sent
@@ -253,6 +253,71 @@ describe("Live transport dispatch via caller marker", () => {
 });
 
 // ── S7: client knobs (instruction overrides ride the setup frame) ─────────
+
+describe("Live transport cancellation and proxy policy", () => {
+  it("closes an open socket and returns 499 when the caller aborts", async () => {
+    const controller = new AbortController();
+    const { pending, ws } = await liveSession({ signal: controller.signal });
+    controller.abort(new Error("client disconnected"));
+
+    const result = await pending;
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(499);
+    expect(ws.closeCalls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("does not open a socket for an already-aborted request", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    stubWs();
+
+    const result = await handleSttCore({
+      provider: "gemini", model: LIVE_ID, formData: mkFormData(), credentials: CRED,
+      sttConfig: STTCFG, transport: "gemini-live", signal: controller.signal,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(499);
+    expect(FakeWS.instances).toHaveLength(0);
+  });
+
+  it("returns 499 without opening a socket when cancellation interrupts the file read", async () => {
+    stubWs();
+    const controller = new AbortController();
+    const file = mkFile();
+    let releaseRead;
+    const read = vi.spyOn(file, "arrayBuffer").mockReturnValue(new Promise((resolve) => { releaseRead = resolve; }));
+    const formData = new FormData();
+    formData.set("file", file);
+
+    const pending = handleSttCore({
+      provider: "gemini", model: LIVE_ID, formData, credentials: CRED,
+      sttConfig: STTCFG, transport: "gemini-live", signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    controller.abort();
+
+    const result = await pending;
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(499);
+    expect(FakeWS.instances).toHaveLength(0);
+    releaseRead(new ArrayBuffer(4));
+  });
+
+  it.each([false, true])("fails closed when any proxy is configured (strictProxy=%s)", async (strictProxy) => {
+    stubWs();
+    const result = await handleSttCore({
+      provider: "gemini", model: LIVE_ID, formData: mkFormData(), credentials: CRED,
+      sttConfig: STTCFG, transport: "gemini-live",
+      proxyOptions: { connectionProxyEnabled: true, connectionProxyUrl: "http://127.0.0.1:8080", strictProxy },
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(400);
+    expect(result.error).toMatch(/proxy/i);
+    expect(FakeWS.instances).toHaveLength(0);
+  });
+});
 
 describe("Setup frame knobs", () => {
   it("T6: client prompt overrides the setup instruction", async () => {

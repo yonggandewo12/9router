@@ -24,6 +24,10 @@ describe("combo credit fallback", () => {
     // Credit exhaustion cools the account; a plain 400 is request-scoped. Neither
     // says the next member cannot serve this body, so the combo advances to it.
     expect(response).toBe(success);
-    expect(handleSingleModel.mock.calls).toEqual(models.map((model) => [body, model]));
+    expect(handleSingleModel.mock.calls.map((call) => call.slice(0, 2))).toEqual(models.map((model) => [body, model]));
+    for (const [attemptBody] of handleSingleModel.mock.calls) {
+      expect(attemptBody).toEqual(body);
+      expect(attemptBody).not.toBe(body);
+    }
   });
 });

@@ -46,15 +46,10 @@ describe("AUDIT-002: API key masking", () => {
     expect(livePath.length).toBeGreaterThanOrEqual(1);
   });
 
-  // NOTE: byApiKey is intentionally keyed by the FULL api key. That key is the join
-  // key shared by the daily rollup (aggregateEntryToDay), the lastUsed overlay and
-  // the live 24h path — masking it collapsed every key minted from the same machine
-  // id (team keys share the prefix) into a single bucket, mis-attributing usage
-  // between holders (upstream 4a57df8b). The display-safe identity travels on the
-  // value as apiKeyMasked / keyName (asserted above), and the dashboard reads only
-  // those. Residual: the raw key still appears as the response object key of
-  // /api/usage/{stats,stream,history} — accepted risk, do not re-add the masked-key
-  // template assertion.
+  // byApiKey uses an internal SHA-256 identity shared by the daily rollup,
+  // lastUsed overlay and live 24h path. Masking alone would collide distinct keys
+  // with the same prefix/suffix, while raw keys must never become response keys.
+  // Display-safe identity remains on the value as apiKeyMasked / keyName.
 });
 
 // ============================================================

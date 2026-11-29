@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import Modal from "@/shared/components/Modal";
 import Input from "@/shared/components/Input";
@@ -8,6 +8,27 @@ import Button from "@/shared/components/Button";
 import Badge from "@/shared/components/Badge";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import Select from "@/shared/components/Select";
+
+export function validationResultFromResponse(data, responseOk = true) {
+  if (data?.valid === true) return { status: "success", error: null };
+  if (data?.inconclusive === true || !responseOk) {
+    return {
+      status: "inconclusive",
+      error: data?.error || "Unable to verify API key",
+    };
+  }
+  return { status: "invalid", error: data?.error || "Invalid API key" };
+}
+
+export function getCurrentValidationResult(result, validatedApiKey, apiKey) {
+  return result && validatedApiKey === apiKey ? result : null;
+}
+
+export function getValidationBadge(result) {
+  if (result?.status === "success") return { variant: "success", label: "Valid" };
+  if (result?.status === "invalid") return { variant: "error", label: "Invalid" };
+  return { variant: "warning", label: "Inconclusive" };
+}
 
 export default function EditConnectionModal({ isOpen, connection, proxyPools, onSave, onClose }) {
   const [formData, setFormData] = useState({
@@ -29,6 +50,9 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const [testResult, setTestResult] = useState(null);
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
+  const [validatedApiKey, setValidatedApiKey] = useState(null);
+  const validationInputRef = useRef("");
+  const validationRequestRef = useRef(0);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -68,6 +92,10 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       }
       setTestResult(null);
       setValidationResult(null);
+      setValidatedApiKey(null);
+      validationInputRef.current = "";
+      validationRequestRef.current += 1;
+      setValidating(false);
     }
   }, [connection, isOpen]);
 
@@ -79,10 +107,12 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     ? (isOpenAICompatibleProvider(connection.provider) || isAnthropicCompatibleProvider(connection.provider))
     : false;
   const providerRegions = connection ? (AI_PROVIDERS?.[connection.provider]?.regions || null) : null;
+  const currentValidationResult = getCurrentValidationResult(validationResult, validatedApiKey, formData.apiKey);
+  const validationBadge = currentValidationResult ? getValidationBadge(currentValidationResult) : null;
 
   // Build providerSpecificData for region-aware providers
   const buildRegionSpecificData = () => {
-    if (providerRegions && region) return { ...((connection?.providerSpecificData) || {}), region };
+    if (providerRegions && region) return { region };
     return undefined;
   };
 
@@ -110,17 +140,19 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     }
   };
 
-  const handleValidate = async () => {
-    if (!connection?.provider || !formData.apiKey) return;
+  const requestValidation = async (apiKey) => {
+    const requestId = ++validationRequestRef.current;
     setValidating(true);
     setValidationResult(null);
+    setValidatedApiKey(null);
+    const isCurrent = () => requestId === validationRequestRef.current && validationInputRef.current === apiKey;
     try {
       const res = await fetch("/api/providers/validate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           provider: connection.provider,
-          apiKey: formData.apiKey,
+          apiKey,
           ...(isAzure ? { providerSpecificData: azureData } : {}),
           ...(isCloudflareAi ? { providerSpecificData: cloudflareData } : {}),
           ...(usesAwsCredentialForm ? { providerSpecificData: buildAwsSpecificData() } : {}),
@@ -128,12 +160,25 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         }),
       });
       const data = await res.json();
-      setValidationResult(data.valid ? "success" : "failed");
+      if (!isCurrent()) return null;
+      const result = validationResultFromResponse(data, res.ok);
+      setValidationResult(result);
+      setValidatedApiKey(apiKey);
+      return result;
     } catch {
-      setValidationResult("failed");
+      if (!isCurrent()) return null;
+      const result = validationResultFromResponse(null, false);
+      setValidationResult(result);
+      setValidatedApiKey(apiKey);
+      return result;
     } finally {
-      setValidating(false);
+      if (requestId === validationRequestRef.current) setValidating(false);
     }
+  };
+
+  const handleValidate = async () => {
+    if (!connection?.provider || !formData.apiKey) return;
+    await requestValidation(formData.apiKey);
   };
 
   const handleSubmit = async () => {
@@ -145,34 +190,12 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         priority: formData.priority,
       };
       if (!isOAuth && formData.apiKey) {
-        updates.apiKey = formData.apiKey;
-        let isValid = validationResult === "success";
-        if (!isValid) {
-          try {
-            setValidating(true);
-            setValidationResult(null);
-            const res = await fetch("/api/providers/validate", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                provider: connection.provider,
-                apiKey: formData.apiKey,
-                ...(isAzure ? { providerSpecificData: azureData } : {}),
-                ...(isCloudflareAi ? { providerSpecificData: cloudflareData } : {}),
-                ...(usesAwsCredentialForm ? { providerSpecificData: buildAwsSpecificData() } : {}),
-                ...(providerRegions ? { providerSpecificData: buildRegionSpecificData() } : {}),
-              }),
-            });
-            const data = await res.json();
-            isValid = !!data.valid;
-            setValidationResult(isValid ? "success" : "failed");
-          } catch {
-            setValidationResult("failed");
-          } finally {
-            setValidating(false);
-          }
-        }
-        if (isValid) {
+        const apiKey = formData.apiKey;
+        updates.apiKey = apiKey;
+        let result = getCurrentValidationResult(validationResult, validatedApiKey, apiKey);
+        if (result?.status !== "success") result = await requestValidation(apiKey);
+        if (validationInputRef.current !== apiKey) return;
+        if (result?.status === "success") {
           updates.testStatus = "active";
           updates.lastError = null;
           updates.lastErrorAt = null;
@@ -236,7 +259,13 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
                 label="API Key"
                 type="password"
                 value={formData.apiKey}
-                onChange={(e) => setFormData({ ...formData, apiKey: e.target.value })}
+                onChange={(e) => {
+                  const apiKey = e.target.value;
+                  validationInputRef.current = apiKey;
+                  setFormData({ ...formData, apiKey });
+                  setValidationResult(null);
+                  setValidatedApiKey(null);
+                }}
                 placeholder="Enter new API key"
                 hint="Leave blank to keep the current API key."
                 className="flex-1"
@@ -247,9 +276,9 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
                 </Button>
               </div>
             </div>
-            {validationResult && (
-              <Badge variant={validationResult === "success" ? "success" : "error"}>
-                {validationResult === "success" ? "Valid" : "Invalid"}
+            {validationBadge && (
+              <Badge variant={validationBadge.variant}>
+                {validationBadge.label}
               </Badge>
             )}
           </>

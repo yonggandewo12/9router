@@ -69,7 +69,7 @@ async function runPassthrough({ toolNameMap, toolName = "read_client" }) {
   const writer = stream.writable.getWriter();
   const readPromise = drain(stream.readable);
   await writer.write(new TextEncoder().encode(sse));
-  await writer.close();
+  await writer.close().catch(() => { /* terminal sentinel already closed the transform */ });
   return readPromise;
 }
 

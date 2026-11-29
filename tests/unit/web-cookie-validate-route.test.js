@@ -43,11 +43,12 @@ describe("web-cookie validation", () => {
     expect(json).toEqual({ valid: false, error: "Missing session cookie" });
   });
 
-  it("keeps an inconclusive probe valid but says why", async () => {
+  it("keeps an inconclusive probe distinct from a healthy session", async () => {
     mocks.fetchWebIdentity.mockResolvedValue({ status: "unknown", error: "fetch failed" });
     const json = await (await call("muse-web", "bogus=1")).json();
 
-    expect(json.valid).toBe(true);
+    expect(json.valid).toBe(false);
+    expect(json.inconclusive).toBe(true);
     expect(json.error).toBe("Could not verify the session: fetch failed");
   });
 

@@ -26,7 +26,9 @@ const oauthCooldown = new Map();
 // Dedup + short TTL cache per access token. Many tabs / many accounts / auto-refresh
 // all funnel through here; without this each call hits Anthropic and triggers 429.
 const USAGE_CACHE_TTL_MS = 300000;
-const usageCache = new Map(); // token -> { promise } | { result, expiresAt }
+const USAGE_NEGATIVE_TTL_MS = 5000;
+const usageCache = new Map(); // token -> { promise } | { result, expiresAt, negativeUntil? }
+const usageGenerations = new Map(); // token -> latest request generation
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
   const force = options?.force === true;
@@ -36,24 +38,49 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
     const hit = usageCache.get(accessToken);
     if (hit?.promise) return hit.promise;
     if (hit && hit.expiresAt > Date.now()) return hit.result;
+    if (hit?.negativeUntil > Date.now()) return hit.result;
   }
 
-  const stale = (!force && accessToken && usageCache.get(accessToken)?.result) || null;
+  const previous = (!force && accessToken && usageCache.get(accessToken)) || null;
+  const stale = previous?.result?.quotas ? previous.result : null;
+  const generation = accessToken ? (usageGenerations.get(accessToken) || 0) + 1 : 0;
+  if (accessToken) usageGenerations.set(accessToken, generation);
+  const isLatestGeneration = () => !accessToken || usageGenerations.get(accessToken) === generation;
 
   const promise = (async () => {
     const result = await fetchClaudeUsageRaw(accessToken, proxyOptions);
-    // Only cache real quota data, not soft-failure {message: ...} payloads
+    // Only cache real quota data, not soft-failure {message: ...} payloads.
     if (accessToken && result?.quotas) {
-      usageCache.set(accessToken, {
-        result,
-        expiresAt: Date.now() + USAGE_CACHE_TTL_MS,
-      });
+      if (isLatestGeneration()) {
+        usageCache.set(accessToken, {
+          result,
+          expiresAt: Date.now() + USAGE_CACHE_TTL_MS,
+        });
+      }
       return result;
     }
-    // Soft failure (429/error): prefer the last good read over a transient error
-    if (stale) return stale;
-    return result;
-  })();
+    if (accessToken && isLatestGeneration()) {
+      // Never retain a completed failure as an in-flight promise. Keep the last
+      // good read separately, with only a short negative-cache window for retry.
+      usageCache.set(accessToken, {
+        result: stale || result,
+        expiresAt: stale && previous?.expiresAt > Date.now() ? previous.expiresAt : 0,
+        negativeUntil: Date.now() + USAGE_NEGATIVE_TTL_MS,
+      });
+    }
+    // Soft failure (429/error): prefer the last good read over a transient error.
+    return stale || result;
+  })().catch((error) => {
+    const result = { message: `Claude connected. Unable to fetch usage: ${error.message}` };
+    if (accessToken && isLatestGeneration()) {
+      usageCache.set(accessToken, {
+        result: stale || result,
+        expiresAt: 0,
+        negativeUntil: Date.now() + USAGE_NEGATIVE_TTL_MS,
+      });
+    }
+    return stale || result;
+  });
 
   if (accessToken) usageCache.set(accessToken, { promise });
   return promise;
@@ -207,6 +234,7 @@ export async function consumeClaudeResetGrant(accessToken, grantId, proxyOptions
   const data = await res.json().catch(() => null);
 
   usageCache.delete(accessToken); // next read must show refilled limits
+  usageGenerations.set(accessToken, (usageGenerations.get(accessToken) || 0) + 1);
   return {
     ok: res.ok && data?.result === "reset",
     status: res.status,

@@ -1,3 +1,5 @@
+import { TOKEN_REFRESH_TOTAL_TIMEOUT_MS } from "./constants.js";
+
 const REFRESH_RESULT_TTL_MS = 10_000;
 const refreshDedupCache = new Map();
 
@@ -16,24 +18,40 @@ export async function dedupRefresh(provider, oldToken, fn, log) {
     }
     refreshDedupCache.delete(key);
   }
+  const entry = { promise: null };
+  const controller = new AbortController();
+  let timer;
   const promise = (async () => {
     try {
-      const result = await fn();
-      // This entry holds freshly minted credentials, and a spent single-use refresh
-      // token is never queried again — so the entry has to retire on a timer, not on
-      // the next lookup of the same (dead) key.
-      const entry = { result, expiresAt: Date.now() + REFRESH_RESULT_TTL_MS };
-      refreshDedupCache.set(key, entry);
-      const sweep = setTimeout(() => {
-        if (refreshDedupCache.get(key) === entry) refreshDedupCache.delete(key);
-      }, REFRESH_RESULT_TTL_MS);
-      sweep.unref?.();
+      const result = await Promise.race([
+        Promise.resolve().then(() => fn({ signal: controller.signal })),
+        new Promise((resolve) => {
+          // Abort first so a transport that honors signals cannot finish a
+          // rotation after this key has already been abandoned. A transport
+          // that ignores abort still cannot publish into the dedup cache.
+          timer = setTimeout(() => {
+            controller.abort(new Error("token refresh total timeout"));
+            resolve(null);
+          }, TOKEN_REFRESH_TOTAL_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      // null/false are soft failures, not reusable refresh results.
+      if (result) {
+        const cached = { result, expiresAt: Date.now() + REFRESH_RESULT_TTL_MS };
+        refreshDedupCache.set(key, cached);
+        const sweep = setTimeout(() => {
+          if (refreshDedupCache.get(key) === cached) refreshDedupCache.delete(key);
+        }, REFRESH_RESULT_TTL_MS);
+        sweep.unref?.();
+      }
       return result;
-    } catch (err) {
-      refreshDedupCache.delete(key);
-      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (refreshDedupCache.get(key) === entry) refreshDedupCache.delete(key);
     }
   })();
-  refreshDedupCache.set(key, { promise });
+  entry.promise = promise;
+  refreshDedupCache.set(key, entry);
   return promise;
 }

@@ -89,7 +89,10 @@ describe("stream teardown on abort", () => {
     const writer = stream.writable.getWriter();
     await writer.write(encoder.encode(chunk({ content: "hello" })));
     await writer.write(encoder.encode("data: [DONE]\n\n"));
-    await writer.close();
+    // Terminal output terminates both sides of the transform.
+    await writer.close().catch((error) => {
+      if (!String(error?.message).includes("WritableStream is closed")) throw error;
+    });
     await tick();
     ctrl.abort(new Error("client closed"));
     await tick();

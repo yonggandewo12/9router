@@ -12,6 +12,7 @@ import { PROVIDER_OAUTH } from "../providers/index.js";
 import { catalogFetchInBackoff, clearCatalogFetchBackoff, noteCatalogFetchFailure } from "./catalogBackoff.js";
 import { buildCursorHeaders } from "../utils/cursorChecksum.js";
 import { decodeMessage } from "../utils/cursorProtobuf.js";
+import { hasProxyEgress } from "../utils/proxyFetch.js";
 
 const FETCH_TIMEOUT_MS = 10_000;
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -145,6 +146,17 @@ function http2PostProto(url, headers, body, signal, timeoutMs) {
   });
 }
 
+function assertCursorCatalogProxy(proxyOptions) {
+  if (proxyOptions?.strictProxy !== true) return;
+  const url = getCursorModelsUrl();
+  // HTTP/2 here has no proxy dispatcher. Reuse the shared egress resolver so
+  // strict mode fails closed for connection/env proxies while an explicit
+  // connection NO_PROXY match remains a valid direct route.
+  if (url && hasProxyEgress(url, proxyOptions)) {
+    throw new Error("Cursor model catalog cannot honor a strict proxy over its direct HTTP/2 transport");
+  }
+}
+
 async function fetchCursorCatalog(credentials, signal) {
   const accessToken = credentials?.accessToken;
   const machineId = credentials?.providerSpecificData?.machineId;
@@ -238,6 +250,9 @@ export function resolveAutoModelSelection(models) {
  * Returns null on any failure so callers can fall back to static models.
  */
 export async function resolveCursorModels(credentials, options = {}) {
+  // This endpoint is h2-only and has no proxy dispatcher. Never silently open a
+  // direct socket when the connection requires proxy egress.
+  assertCursorCatalogProxy(options.proxyOptions);
   if (!credentials?.accessToken || !credentials?.providerSpecificData?.machineId) {
     options.log?.debug?.("CURSOR_MODELS", "No Cursor access token or machine ID; skipping live fetch");
     return null;

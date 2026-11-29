@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createDisconnectAwareStream, pipeWithDisconnect, createStreamController } from "../../open-sse/utils/streamHandler.js";
 import { buildAbortedResponsesTerminalBytes } from "../../open-sse/utils/responsesStreamHelpers.js";
@@ -138,5 +138,26 @@ describe("stall abort through pipeWithDisconnect", () => {
     expect(seen).toBe("stream stall timeout");
     expect(text).toContain('"stream stall timeout"');
     expect(text).toContain("data: [DONE]");
+  });
+
+  it("treats isFinalized as a getter on cancellation and still closes the upstream", async () => {
+    const upstreamCancel = vi.fn();
+    const upstream = new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode("data: hi\n\n")); },
+      cancel: upstreamCancel,
+    });
+    const transform = new TransformStream();
+    Object.defineProperty(transform, "isFinalized", { get: () => true });
+    const controller = {
+      ...makeController(),
+      abort: vi.fn(),
+      handleDisconnect: vi.fn(),
+    };
+    const out = pipeWithDisconnect({ body: upstream }, transform, controller, null, 1000);
+
+    await expect(out.cancel(new Error("client closed"))).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(upstreamCancel).toHaveBeenCalledTimes(1));
+    expect(controller.abort).toHaveBeenCalledTimes(1);
+    expect(controller.handleDisconnect).not.toHaveBeenCalled();
   });
 });

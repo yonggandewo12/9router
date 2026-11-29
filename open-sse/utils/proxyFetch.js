@@ -25,6 +25,8 @@ const directDispatchers = new Map();
 export function resetDirectDispatchersForTests() {
   directDispatchers.clear();
   proxyDispatchers.clear();
+  DNS_CACHE.clear();
+  DNS_INFLIGHT.clear();
 }
 
 export function isStaleSocketError(error) {
@@ -139,6 +141,7 @@ async function tryGotScrapingFetch(url, options) {
 
 // DNS cache — use Map to avoid prototype pollution via malformed hostnames
 const DNS_CACHE = new Map();
+const DNS_INFLIGHT = new Map();
 const TLS_CERT_ERRORS = new Set([
   "SELF_SIGNED_CERT_IN_CHAIN",
   "DEPTH_ZERO_SELF_SIGNED_CERT",
@@ -201,20 +204,50 @@ function safeTargetHost(url) {
  */
 async function resolveRealIP(hostname) {
   const cached = DNS_CACHE.get(hostname);
-  if (cached && Date.now() < cached.expiry) return cached.ip;
+  if (cached && Date.now() < cached.expiry) {
+    DNS_CACHE.delete(hostname);
+    DNS_CACHE.set(hostname, cached);
+    return cached.ip;
+  }
+  DNS_CACHE.delete(hostname);
 
+  const existing = DNS_INFLIGHT.get(hostname);
+  if (existing) return existing;
+
+  const pending = (async () => {
+    let resolver;
+    let timer;
+    try {
+      const { Resolver } = await import("dns/promises");
+      resolver = new Resolver();
+      resolver.setServers(GOOGLE_DNS_SERVERS);
+      const addresses = await Promise.race([
+        resolver.resolve4(hostname),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("DNS resolve timeout")), MEMORY_CONFIG.dnsResolveTimeoutMs);
+        }),
+      ]);
+      const ip = addresses[0];
+      if (!ip) return null;
+      if (DNS_CACHE.size >= MEMORY_CONFIG.dnsCacheMaxSize) {
+        DNS_CACHE.delete(DNS_CACHE.keys().next().value);
+      }
+      DNS_CACHE.set(hostname, { ip, expiry: Date.now() + MEMORY_CONFIG.dnsCacheTtlMs });
+      return ip;
+    } catch (error) {
+      console.warn(`[ProxyFetch] DNS resolve failed for ${hostname}:`, error.message);
+      return null;
+    } finally {
+      clearTimeout(timer);
+      try { resolver?.cancel?.(); } catch { /* noop */ }
+    }
+  })();
+
+  DNS_INFLIGHT.set(hostname, pending);
   try {
-    const dns = await import("dns");
-    const { promisify } = await import("util");
-    const resolver = new dns.Resolver();
-    resolver.setServers(GOOGLE_DNS_SERVERS);
-    const resolve4 = promisify(resolver.resolve4.bind(resolver));
-    const addresses = await resolve4(hostname);
-    DNS_CACHE.set(hostname, { ip: addresses[0], expiry: Date.now() + MEMORY_CONFIG.dnsCacheTtlMs });
-    return addresses[0];
-  } catch (error) {
-    console.warn(`[ProxyFetch] DNS resolve failed for ${hostname}:`, error.message);
-    return null;
+    return await pending;
+  } finally {
+    if (DNS_INFLIGHT.get(hostname) === pending) DNS_INFLIGHT.delete(hostname);
   }
 }
 
@@ -223,8 +256,8 @@ async function resolveRealIP(hostname) {
  */
 function shouldBypassMitmDns(url) {
   try {
-    const hostname = new URL(url).hostname;
-    return MITM_BYPASS_HOSTS.some(host => hostname.includes(host));
+    const hostname = new URL(url).hostname.toLowerCase();
+    return MITM_BYPASS_HOSTS.includes(hostname);
   } catch { return false; }
 }
 
@@ -279,17 +312,17 @@ export function normalizeProxyUrl(proxyUrl) {
   }
 }
 
-function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
+function resolveConnectionProxy(targetUrl, proxyOptions) {
   const enabled = proxyOptions?.enabled === true || proxyOptions?.connectionProxyEnabled === true;
-  if (!enabled) return null;
+  if (!enabled) return { url: null, bypassed: false };
 
   const proxyUrlRaw = normalizeString(proxyOptions?.url ?? proxyOptions?.connectionProxyUrl);
-  if (!proxyUrlRaw) return null;
+  if (!proxyUrlRaw) return { url: null, bypassed: false };
 
   const noProxy = normalizeString(proxyOptions?.noProxy ?? proxyOptions?.connectionNoProxy);
-  if (noProxy && shouldBypassByNoProxy(targetUrl, noProxy)) return null;
+  if (noProxy && shouldBypassByNoProxy(targetUrl, noProxy)) return { url: null, bypassed: true };
 
-  return normalizeProxyUrl(proxyUrlRaw);
+  return { url: normalizeProxyUrl(proxyUrlRaw), bypassed: false };
 }
 
 // ISP DPI (VN → api.anthropic.com) RSTs Node's default TLS ClientHello curve
@@ -395,6 +428,15 @@ function isBodyReplaySafe(body) {
   return !(body && typeof body.getReader === "function" && body.locked);
 }
 
+function isReplaySafeRequest(options) {
+  const method = String(options.method || "GET").toUpperCase();
+  if (["GET", "HEAD", "OPTIONS"].includes(method)) return true;
+  if (options.headers instanceof Headers) return options.headers.has("Idempotency-Key");
+  return Object.entries(options.headers || {}).some(([name, value]) =>
+    name.toLowerCase() === "idempotency-key" && Boolean(value)
+  );
+}
+
 async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = false) {
   try {
     // Protocol adapters may need Node's HTTP/1 transport on the direct path.
@@ -432,6 +474,7 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
       && !forceFreshSocket
       && !options.directFetch
       && !options.signal?.aborted
+      && isReplaySafeRequest(options)
       && isBodyReplaySafe(options.body)
       && isFreshSocketReplayEnabled()
       && isStaleSocketError(err)
@@ -517,8 +560,10 @@ async function createBypassRequest(parsedUrl, realIP, options) {
  * back to proxyAwareFetch, otherwise the request leaves over the direct IP.
  */
 export function hasProxyEgress(targetUrl, proxyOptions = null) {
+  const connectionProxy = resolveConnectionProxy(targetUrl, proxyOptions);
+  if (connectionProxy.bypassed) return false;
   if (normalizeString(proxyOptions?.vercelRelayUrl)) return true;
-  if (resolveConnectionProxyUrl(targetUrl, proxyOptions)) return true;
+  if (connectionProxy.url) return true;
   if (normalizeProxyUrl(getEnvProxyUrl(targetUrl))) return true;
   const proxyIntended = proxyOptions?.proxyPoolId
     || proxyOptions?.enabled === true
@@ -537,8 +582,14 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   }
   const targetUrl = typeof url === "string" ? url : url.toString();
 
+  // Connection-level NO_PROXY is an explicit direct route. Resolve it before
+  // relay/env handling so a bypass cannot accidentally leave through either.
+  const connectionProxy = resolveConnectionProxy(targetUrl, proxyOptions);
+  const connectionProxyUrl = connectionProxy.url;
+  const explicitDirect = connectionProxy.bypassed;
+
   // Vercel relay: forward request via relay headers
-  const vercelRelayUrl = normalizeString(proxyOptions?.vercelRelayUrl);
+  const vercelRelayUrl = explicitDirect ? null : normalizeString(proxyOptions?.vercelRelayUrl);
   if (vercelRelayUrl) {
     const parsed = new URL(targetUrl);
     const baseHeaders = options.headers instanceof Headers
@@ -552,8 +603,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     return await rawFetch(vercelRelayUrl, { ...options, headers: relayHeaders });
   }
 
-  const connectionProxyUrl = resolveConnectionProxyUrl(targetUrl, proxyOptions);
-  const envProxyUrl = connectionProxyUrl ? null : normalizeProxyUrl(getEnvProxyUrl(targetUrl));
+  const envProxyUrl = connectionProxyUrl || explicitDirect ? null : normalizeProxyUrl(getEnvProxyUrl(targetUrl));
   const proxyUrl = connectionProxyUrl || envProxyUrl;
   const forceFreshSocket = proxyOptions?.forceFreshSocket === true || options?.forceFreshSocket === true;
 
@@ -628,7 +678,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     || proxyOptions?.enabled === true
     || proxyOptions?.connectionProxyEnabled === true
     || !!normalizeString(proxyOptions?.url ?? proxyOptions?.connectionProxyUrl);
-  if (proxyOptions?.strictProxy === true && proxyIntended) {
+  if (!explicitDirect && proxyOptions?.strictProxy === true && proxyIntended) {
     throw new Error("[ProxyFetch] Proxy required but none resolved (strictProxy=true)");
   }
 

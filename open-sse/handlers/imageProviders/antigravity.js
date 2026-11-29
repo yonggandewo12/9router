@@ -46,7 +46,7 @@ export default {
   buildHeaders: () => ({}),
   buildBody: () => ({}),
 
-  async executeViaExecutor(model, body, credentials, log) {
+  async executeViaExecutor(model, body, credentials, log, proxyOptions = null, signal = null) {
     const executor = getExecutor("antigravity");
     if (!executor) throw new Error("Antigravity executor not found");
 
@@ -90,6 +90,7 @@ export default {
       body: chatBody,
       stream: false,
       credentials,
+      signal,
       log,
     });
 

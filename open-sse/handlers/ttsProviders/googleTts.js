@@ -5,10 +5,10 @@ const REFRESH_MS = 11 * 60 * 1000;
 const cache = { token: null, tokenTime: 0 };
 let _idx = 0;
 
-async function getToken() {
+async function getToken(fetchImpl) {
   const now = Date.now();
   if (cache.token && now - cache.tokenTime < REFRESH_MS) return cache.token;
-  const res = await fetch("https://translate.google.com/", { headers: { "User-Agent": UA } });
+  const res = await fetchImpl("https://translate.google.com/", { headers: { "User-Agent": UA } });
   if (!res.ok) throw new Error(`Google translate fetch failed: ${res.status}`);
   const html = await res.text();
   const fSid = html.match(/"FdrFJe":"(.*?)"/)?.[1];
@@ -21,9 +21,9 @@ async function getToken() {
 
 export default {
   noAuth: true,
-  async synthesize(text, model) {
+  async synthesize(text, model, _credentials, _responseFormat, { fetchImpl = fetch } = {}) {
     const lang = model || "en";
-    const token = await getToken();
+    const token = await getToken(fetchImpl);
     const cleanText = text.replace(/[@^*()\\/\-_+=><"'\u201c\u201d\u3010\u3011]/g, " ").replaceAll(", ", ". ");
     const rpcId = "jQ1olc";
     const reqId = (++_idx * 100000) + Math.floor(1000 + Math.random() * 9000);
@@ -39,7 +39,7 @@ export default {
     const payload = [cleanText, lang, null, "undefined", [0]];
     const body = new URLSearchParams();
     body.append("f.req", JSON.stringify([[[rpcId, JSON.stringify(payload), null, "generic"]]]));
-    const res = await fetch(`https://translate.google.com/_/TranslateWebserverUi/data/batchexecute?${query}`, {
+    const res = await fetchImpl(`https://translate.google.com/_/TranslateWebserverUi/data/batchexecute?${query}`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", "Referer": "https://translate.google.com/" },
       body: body.toString(),

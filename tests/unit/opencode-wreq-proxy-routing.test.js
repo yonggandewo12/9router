@@ -12,7 +12,7 @@
 // Regression class: "the pool is configured, a proxy was selected, and the
 // request still left through the server's direct interface" — configuration
 // without transport participation.
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const { createSessionMock, loadRuntimeDepMock, makeSession } = vi.hoisted(() => ({
   createSessionMock: vi.fn(),
@@ -24,11 +24,22 @@ vi.mock("../../open-sse/services/lazyRuntime.js", () => ({
   loadRuntimeDep: loadRuntimeDepMock,
 }));
 
+const ENV_KEYS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"];
+const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+
 beforeEach(async () => {
+  for (const key of ENV_KEYS) delete process.env[key];
   vi.resetModules();
   createSessionMock.mockReset();
   loadRuntimeDepMock.mockReset();
   loadRuntimeDepMock.mockResolvedValue({ createSession: createSessionMock });
+});
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
 });
 
 describe("opencodeTlsClient proxy-aware sessions", () => {

@@ -11,6 +11,7 @@ import { buildSearchRequest } from "./callers.js";
 import { normalizeSearchResponse } from "./normalizers.js";
 import { handleChatSearch } from "./chatSearch.js";
 import { fetchPublic } from "../../../src/shared/utils/ssrfGuard.js";
+import { hasConfiguredProxy, readResponseTextLimited } from "../../utils/fetchTimeout.js";
 
 const GLOBAL_TIMEOUT_MS = 15000;
 const NON_RETRIABLE = new Set([400, 401, 403, 404]);
@@ -62,7 +63,7 @@ function successResult(data) {
  * Run a single dedicated search provider attempt.
  * @returns {Promise<{success:boolean, status?:number, error?:string, data?:object}>}
  */
-async function tryDedicatedProvider({ provider, providerConfig, body, credentials, log, globalStartTime }) {
+async function tryDedicatedProvider({ provider, providerConfig, body, credentials, log, globalStartTime, fetchImpl }) {
   const startTime = Date.now();
   const token = credentials?.apiKey || credentials?.accessToken || undefined;
 
@@ -95,16 +96,14 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
   // Timeout = min(provider timeout, remaining global)
   const remaining = GLOBAL_TIMEOUT_MS - (Date.now() - globalStartTime);
   const timeout = Math.min(providerConfig.timeoutMs || 10000, Math.max(remaining, 1000));
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const timeoutSignal = AbortSignal.timeout(timeout);
 
   log?.info?.("SEARCH", `${provider.id} | "${params.query.slice(0, 80)}" | type=${params.searchType}`);
 
   try {
-    const resp = await fetchPublic(url, { ...init, headers: sanitizeHeaders(init.headers), signal: controller.signal });
-    clearTimeout(timer);
+    const resp = await fetchImpl(url, { ...init, headers: sanitizeHeaders(init.headers), signal: timeoutSignal });
     if (!resp.ok) {
-      const errText = await resp.text().catch(() => "");
+      const errText = await readResponseTextLimited(resp);
       log?.error?.("SEARCH", `${provider.id} ${resp.status}: ${errText.slice(0, 200)}`);
       return { success: false, status: resp.status, error: `${provider.id} returned ${resp.status}: ${errText.slice(0, 200)}` };
     }
@@ -137,8 +136,7 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
       }
     };
   } catch (err) {
-    clearTimeout(timer);
-    const isTimeout = err.name === "AbortError";
+    const isTimeout = err.name === "AbortError" || err.name === "TimeoutError";
     const status = isTimeout ? 504 : 502;
     log?.error?.("SEARCH", `${provider.id} ${isTimeout ? "timeout" : "error"}: ${err.message}`);
     return { success: false, status, error: `${provider.id} ${isTimeout ? "timeout" : "error"}: ${err.message}` };
@@ -156,8 +154,19 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
  * @param {object|null} options.credentials  Provider credentials
  * @param {object}   [options.log]           Logger
  */
-export async function handleSearchCore({ body, provider, providerConfig, credentials, log }) {
+export async function handleSearchCore({ body, provider, providerConfig, credentials, log, proxyOptions = null, signal = null }) {
   const globalStartTime = Date.now();
+  const fetchImpl = async (target, init = {}) => {
+    const requestSignal = signal && init.signal ? AbortSignal.any([signal, init.signal]) : signal || init.signal;
+    const requestInit = { ...init, signal: requestSignal };
+    if (hasConfiguredProxy(proxyOptions)) {
+      const { proxyAwareFetch } = await import("../../utils/proxyFetch.js");
+      return fetchPublic(target, requestInit, {
+        fetchImpl: (url, init) => proxyAwareFetch(url, init, proxyOptions),
+      });
+    }
+    return fetchPublic(target, requestInit);
+  };
 
   // 1. Sanitize query
   const { clean, error: sanitizeError } = sanitizeQuery(body.query || "");
@@ -173,7 +182,8 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
       body: normalizedBody,
       credentials,
       log,
-      globalStartTime
+      globalStartTime,
+      fetchImpl,
     });
   } else if (provider.searchViaChat) {
     result = await handleChatSearch({
@@ -182,7 +192,9 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
       maxResults: normalizedBody.max_results,
       model: provider.searchViaChat.defaultModel,
       credentials,
-      log
+      log,
+      fetchImpl,
+      signal,
     });
   } else {
     return errorResult(400, `Provider ${provider.id} does not support web search`);
@@ -204,7 +216,9 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
       maxResults: normalizedBody.max_results,
       model: provider.searchViaChat.defaultModel,
       credentials,
-      log
+      log,
+      fetchImpl,
+      signal,
     });
     if (fallback.success) return successResult(fallback.data);
   }

@@ -47,15 +47,24 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
     const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
     // transformAnthropicMessages is local CPU work and can't be aborted; race a
     // timer and discard the result if it loses (input body is never mutated).
-    const result = await Promise.race([
-      transform({
-        body: encoded,
-        model,
-        options: { minCompressChars: threshold },
-      }),
-      new Promise((resolve) => setTimeout(() => resolve(null), budget)),
-    ]);
-    if (!result) return skipped("timeout", { originalChars, durationMs: Date.now() - startedAt });
+    let timer;
+    let result;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), budget);
+    });
+    try {
+      result = await Promise.race([
+        Promise.resolve().then(() => transform({
+          body: encoded,
+          model,
+          options: { minCompressChars: threshold },
+        })),
+        timeout,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!result || Date.now() - startedAt > budget) return skipped("timeout", { originalChars, durationMs: Date.now() - startedAt });
     if (!result.applied) {
       return skipped(result.reason || "passthrough", {
         detail: result.detail,

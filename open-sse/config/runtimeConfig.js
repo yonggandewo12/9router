@@ -31,6 +31,8 @@ export const MEMORY_CONFIG = {
   sessionTtlMs: 2 * 60 * 60 * 1000,
   sessionCleanupIntervalMs: 30 * 60 * 1000,
   dnsCacheTtlMs: 5 * 60 * 1000,
+  dnsCacheMaxSize: 128,
+  dnsResolveTimeoutMs: 2000,
   proxyDispatchersMaxSize: 20,
 };
 
@@ -71,6 +73,13 @@ export const CUSTOM_PROMPT_MAX_CHARS = envMs("CUSTOM_PROMPT_MAX_CHARS", 20000);
 
 // Fetch connect timeout: abort if upstream doesn't return response headers within this duration
 export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1000);
+
+// Maximum bytes accepted when downloading provider-returned media URLs.
+export const MEDIA_DOWNLOAD_MAX_BYTES = envMs("MEDIA_DOWNLOAD_MAX_BYTES", 20 * 1024 * 1024);
+
+// AssemblyAI upload/submit/poll share one end-to-end deadline.
+export const ASSEMBLYAI_TIMEOUT_MS = envMs("ASSEMBLYAI_TIMEOUT_MS", 120_000);
+export const ASSEMBLYAI_POLL_INTERVAL_MS = envMs("ASSEMBLYAI_POLL_INTERVAL_MS", 2_000);
 
 // How long an idle pooled socket to an upstream may be kept for reuse.
 // undici honours an advertised `Keep-Alive: timeout=` from the upstream and only
@@ -149,6 +158,7 @@ export function isFreshSocketReplayEnabled() {
 
 // Dead keep-alive sockets surface as these codes/substrings; DNS, connect-refused and TLS
 // failures are excluded so a real unreachable host is never mistaken for a stale socket.
+export const UPSTREAM_ERROR_BODY_MAX_BYTES = 64 * 1024;
 export const STALE_SOCKET_ERROR_CODES = new Set([
   "UND_ERR_SOCKET",
   "ECONNRESET",

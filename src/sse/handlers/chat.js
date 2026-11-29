@@ -28,6 +28,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
+import { createLinkedAbortController } from "open-sse/utils/streamHelpers.js";
 
 /**
  * Handle chat completion request
@@ -121,16 +122,17 @@ export async function handleChat(request, clientRawRequest = null) {
       return handleFusionChat({
         body,
         models: comboModels,
-        handleSingleModel: (b, m, isPanel) => {
+        handleSingleModel: (b, m, isPanel, signal) => {
           let cleanRawReq = clientRawRequest;
           if (isPanel && clientRawRequest) {
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
             cleanRawReq = { ...clientRawRequest, body: cleanBody };
           }
-          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, signal);
         },
         log,
         comboName: modelStr,
+        signal: request.signal,
         judgeModel: comboStrategies[modelStr]?.judgeModel,
         tuning: comboStrategies[modelStr]?.fusionTuning,
       });
@@ -143,11 +145,12 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: augmentedModels,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m, _isPanel, signal) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, signal),
         adapterAdded
       ),
       log,
       comboName: modelStr,
+      signal: request.signal,
       comboStrategy,
       comboStickyLimit,
       sessionId,
@@ -178,11 +181,12 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m, _isPanel, signal) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, signal),
         adapterAdded
       ),
       log,
       comboName: modelStr,
+      signal: request.signal,
       comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings),
       emptyTurnNotice: true
     });
@@ -192,9 +196,54 @@ export async function handleChat(request, clientRawRequest = null) {
 }
 
 /**
+ * Keep the attempt linked while its response body is consumed, then detach it.
+ * The wrapper pulls only on downstream demand so it does not add read-ahead.
+ */
+function withAttemptSignalCleanup(response, cleanup) {
+  const reader = response.body.getReader();
+  let cleaned = false;
+  let cancelled = false;
+  const finish = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { cleanup(); } finally {
+      try { reader.releaseLock(); } catch { /* already released */ }
+    }
+  };
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (cancelled) return;
+        if (done) {
+          finish();
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        if (cancelled) return;
+        finish();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      cancelled = true;
+      try { await reader.cancel(reason); } finally { finish(); }
+    },
+  }, { highWaterMark: 0 });
+
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+/**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, signal = request?.signal) {
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -218,16 +267,17 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         return handleFusionChat({
           body,
           models: comboModels,
-          handleSingleModel: (b, m, isPanel) => {
+          handleSingleModel: (b, m, isPanel, signal) => {
             let cleanRawReq = clientRawRequest;
             if (isPanel && clientRawRequest) {
               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
               cleanRawReq = { ...clientRawRequest, body: cleanBody };
             }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, signal);
           },
           log,
           comboName: modelStr,
+          signal,
           judgeModel: comboStrategies[modelStr]?.judgeModel,
           tuning: comboStrategies[modelStr]?.fusionTuning,
         });
@@ -242,11 +292,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          (b, m, _isPanel, signal) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, signal),
           adapterAdded
         ),
         log,
         comboName: modelStr,
+        signal,
         comboStrategy,
         comboStickyLimit,
         sessionId: nestedSessionId,
@@ -290,6 +341,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastHeaders = null;
 
   while (true) {
+    if (signal?.aborted) return errorResponse(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+    const attemptController = createLinkedAbortController(signal);
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
 
     // All accounts unavailable
@@ -298,13 +351,16 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+        attemptController.cleanup();
         return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
       }
       if (excludeConnectionIds.size === 0) {
         log.warn("AUTH", `No active credentials for provider: ${provider}`);
+        attemptController.cleanup();
         return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
       }
       log.warn("CHAT", "No more accounts available", { provider });
+      attemptController.cleanup();
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
@@ -331,6 +387,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       log,
       clientRawRequest,
       connectionId: credentials.connectionId,
+      signal: attemptController.signal,
       userAgent,
       apiKey,
       ccFilterNaming: !!chatSettings.ccFilterNaming,
@@ -371,7 +428,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      const contentType = result.response.headers?.get?.("content-type") || "";
+      const streamingResponse = body.stream === true || contentType.includes("text/event-stream");
+      if (!streamingResponse || !result.response.body || typeof result.response.body.getReader !== "function") {
+        attemptController.cleanup();
+        return result.response;
+      }
+      return withAttemptSignalCleanup(result.response, () => attemptController.cleanup());
+    }
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
@@ -391,6 +456,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
 
     if (shouldFallback) {
+      attemptController.abort(new Error("account attempt failed"));
+      attemptController.cleanup();
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
       lastError = result.error;
@@ -399,6 +466,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       continue;
     }
 
+    attemptController.abort(new Error("account attempt failed"));
+    attemptController.cleanup();
     return result.response;
   }
 }

@@ -3,6 +3,7 @@ import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshTokenByProvider } from "../services/tokenRefresh.js";
 import { PROVIDER_MEDIA } from "../providers/index.js";
 import { getVideoAdapter } from "./videoProviders/index.js";
+import { hasConfiguredProxy, readResponseTextLimited } from "../utils/fetchTimeout.js";
 
 // Upstream fetch deadline for video job submission/polling (the job itself is
 // async upstream — this only bounds the HTTP round-trip, not video rendering).
@@ -160,6 +161,7 @@ export async function handleVideoProxyCore({
   timeoutMs = VIDEO_FETCH_TIMEOUT_MS,
   log,
   onCredentialsRefreshed,
+  proxyOptions = null,
 }) {
   // Executor-driven providers (browser-automation web providers, e.g.
   // muse-web): the registry marks them with videoConfig.executorDriven and the
@@ -209,14 +211,16 @@ export async function handleVideoProxyCore({
         })
       : defaultPlan();
     if (plan.error) return { planError: plan.error };
-    return {
-      response: await fetch(plan.url, {
-        method: plan.method,
-        headers: plan.headers,
-        body: plan.body,
-        signal: fetchSignal,
-      }),
+    const init = {
+      method: plan.method,
+      headers: plan.headers,
+      body: plan.body,
+      signal: fetchSignal,
     };
+    const response = hasConfiguredProxy(proxyOptions)
+      ? await (await import("../utils/proxyFetch.js")).proxyAwareFetch(plan.url, init, proxyOptions)
+      : await fetch(plan.url, init);
+    return { response };
   };
 
   const method = requestId ? "GET" : "POST";
@@ -263,7 +267,17 @@ export async function handleVideoProxyCore({
     }
   }
 
-  const bodyText = await upstream.text().catch(() => "");
+  const bodyText = await readResponseTextLimited(upstream);
+
+  // readResponseTextLimited preserves a readable prefix when a body read fails.
+  // Cancellation/timeout is not a successful (even empty) upstream payload.
+  if (fetchSignal.aborted) {
+    const cancelled = signal?.aborted === true;
+    return createErrorResult(
+      cancelled ? HTTP_STATUS.CLIENT_CLOSED_REQUEST : HTTP_STATUS.GATEWAY_TIMEOUT,
+      `[${provider}] video ${method} ${cancelled ? "cancelled" : "timed out"} while reading response body`
+    );
+  }
 
   if (!upstream.ok) {
     const message = sanitizeSecrets(bodyText || `HTTP ${upstream.status}`, credentials);

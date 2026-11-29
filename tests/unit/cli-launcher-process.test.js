@@ -33,7 +33,7 @@ describe("launcher PID record", () => {
   it("round-trips a record and creates the data dir", () => {
     const record = { cliPid: 111, serverPid: 222, port: 20128, exe: EXE };
     lp.writePidRecord(file, record);
-    expect(lp.readPidRecord(file)).toEqual(record);
+    expect(lp.readPidRecord(file)).toEqual({ ...record, cliStartToken: "", serverStartToken: "", cliPath: "", serverPath: "" });
   });
 
   it("returns null when the record is missing", () => {
@@ -55,7 +55,7 @@ describe("launcher PID record", () => {
   it("drops an invalid serverPid but keeps a valid cliPid", () => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ cliPid: 5, serverPid: "x", port: 1, exe: EXE }));
-    expect(lp.readPidRecord(file)).toEqual({ cliPid: 5, serverPid: null, port: 1, exe: EXE });
+    expect(lp.readPidRecord(file)).toEqual({ cliPid: 5, serverPid: null, port: 1, exe: EXE, cliStartToken: "", serverStartToken: "", cliPath: "", serverPath: "" });
   });
 
   it("removes the record only for its owner", () => {
@@ -98,6 +98,7 @@ describe("stopRecordedInstance", () => {
         selfPid: 1,
         isAlive: () => true,
         matchesExe: () => true,
+        matchesRecord: (pid, record, role, injected) => injected.isAlive(pid) && injected.matchesExe(pid, record.exe),
         killPid: (pid) => killed.push(pid),
         ...overrides,
       },
@@ -127,6 +128,37 @@ describe("stopRecordedInstance", () => {
     const { killed, opts } = deps({ matchesExe: (pid) => pid !== 10 });
     lp.stopRecordedInstance({ cliPid: 10, serverPid: 20, exe: EXE }, opts);
     expect(killed).toEqual([20]);
+  });
+
+  it("refuses legacy records without a process start token", () => {
+    const record = { cliPid: 10, serverPid: 20, exe: EXE };
+    expect(lp.processMatchesRecord(20, record, "server", {
+      isAlive: () => true, matchesExe: () => true, startToken: () => "token", commandLine: () => "",
+    })).toBe(false);
+  });
+
+  it("refuses a record whose process start token no longer matches", () => {
+    const record = { cliPid: 10, serverPid: 20, exe: EXE, serverStartToken: "old-server" };
+    expect(lp.processMatchesRecord(20, record, "server", {
+      isAlive: () => true, matchesExe: () => true, startToken: () => "new-process", commandLine: () => "",
+    })).toBe(false);
+  });
+
+  it("accepts a process whose start token still matches", () => {
+    const record = { cliPid: 10, serverPid: 20, exe: EXE, serverStartToken: "server-token" };
+    expect(lp.processMatchesRecord(20, record, "server", {
+      isAlive: () => true, matchesExe: () => true, startToken: () => "server-token", commandLine: () => "",
+    })).toBe(true);
+  });
+
+  it("does not accept a script path that only appears inside node -e source", () => {
+    const record = { cliPid: 10, serverPid: 20, exe: EXE, cliPath: "/opt/9router/cli/cli.js", cliStartToken: "cli-token" };
+    expect(lp.processMatchesRecord(10, record, "cli", {
+      isAlive: () => true,
+      matchesExe: () => true,
+      startToken: () => "cli-token",
+      commandLine: () => `node -e "require('/opt/9router/cli/cli.js')"`,
+    })).toBe(false);
   });
 
   it("does nothing for a null record", () => {

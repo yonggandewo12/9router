@@ -55,6 +55,15 @@ const KNOWN_DEAD_ROWS = {
 // `enterprise_id` claim of the stored access token. Until that is fetched for a
 // real intl account, this list is frozen: adding an intl model without a
 // measured row fails here rather than silently inheriting a guess.
+const INTL_MEASURED_MODELS = [
+  "glm-5.2",
+  "glm-5.1",
+  "glm-5.0-turbo",
+  "minimax-m3",
+  "deepseek-v4-pro",
+  "deepseek-v4.1-flash",
+];
+
 const INTL_UNMEASURED_MODELS = [
   "glm-5.2",
   "glm-5.1",
@@ -105,12 +114,10 @@ describe("provider caps tables", () => {
     expect(Object.keys(PROVIDER_CAPABILITIES["codebuddy-cn"]).sort()).toEqual([...ids].sort());
   });
 
-  it("keeps the codebuddy-intl measurement debt frozen", () => {
-    expect(PROVIDER_CAPABILITIES["codebuddy-intl"]).toBeUndefined();
+  it("keeps codebuddy-intl on measured CN-family rows and freezes the remaining debt", () => {
+    expect(Object.keys(PROVIDER_CAPABILITIES["codebuddy-intl"]).sort()).toEqual([...INTL_MEASURED_MODELS].sort());
     const published = BY_ID.get("codebuddy-intl").models.map((m) => m.id);
     expect(published).toEqual(expect.arrayContaining(INTL_UNMEASURED_MODELS));
-    // New intl ids must be added here (or given a measured caps row), so the
-    // gap can only shrink.
-    expect(published.filter((id) => !INTL_UNMEASURED_MODELS.includes(id))).toEqual([]);
+    expect(published.filter((id) => !INTL_MEASURED_MODELS.includes(id) && !INTL_UNMEASURED_MODELS.includes(id))).toEqual([]);
   });
 });

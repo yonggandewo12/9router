@@ -7,6 +7,8 @@ import { unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
+import { createLinkedAbortController } from "../utils/streamHelpers.js";
+import { readResponseTextLimited } from "../utils/fetchTimeout.js";
 import { peekStreamForContent, reconstructStream, scanSSEBuffer, isNoRetryFinish } from "./emptyFailover.js";
 import {
   getStickyComboModel,
@@ -29,6 +31,46 @@ async function peekComboResponse(result, log) {
     headers: result.headers,
   });
   return { outcome: peeked.outcome, finishReason: peeked.finishReason, timedOut: peeked.timedOut, response };
+}
+
+function withControllerCleanup(response, controller) {
+  const contentType = response.headers?.get?.("content-type") || "";
+  if (!response.body || typeof response.body.getReader !== "function" || !contentType.includes("text/event-stream")) {
+    controller.cleanup();
+    return response;
+  }
+  const reader = response.body.getReader();
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { reader.releaseLock(); } catch { /* already released */ }
+    controller.cleanup();
+  };
+  const body = new ReadableStream({
+    async pull(streamController) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          cleanup();
+          streamController.close();
+        } else {
+          streamController.enqueue(value);
+        }
+      } catch (error) {
+        cleanup();
+        streamController.error(error);
+      }
+    },
+    async cancel(reason) {
+      try { await reader.cancel(reason); } finally { cleanup(); }
+    },
+  });
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 // The last candidate is committed before the peek, so the loop itself can no longer notice
@@ -408,6 +450,7 @@ export async function handleComboChat({
   // produce their own SSE with non-chat event types — classifying those would warn on every
   // successful image.
   emptyTurnNotice = false,
+  signal = null,
 }) {
   let rotatedModels = models;
   let activeStickyModel = null;
@@ -531,9 +574,15 @@ export async function handleComboChat({
   for (let i = 0; i < rotatedModels.length; i++) {
     const modelStr = rotatedModels[i];
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
+    const controller = createLinkedAbortController(signal);
+    let committed = false;
+    const commit = (response) => {
+      committed = true;
+      return withControllerCleanup(response, controller);
+    };
 
     try {
-      const result = await handleSingleModel(body, modelStr);
+      const result = await handleSingleModel(structuredClone(body), modelStr, undefined, controller.signal);
       
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream nothing, which would
@@ -547,7 +596,8 @@ export async function handleComboChat({
       // byte-transparent tap instead, so nothing about the client's stream waits.
       if (result.ok && i === rotatedModels.length - 1) {
         log.info("COMBO", `Model ${modelStr} committed (last candidate, no failover target)`);
-        return emptyTurnNotice ? withEmptyTurnNotice(result, modelStr, log) : result;
+        committed = true;
+        return commit(emptyTurnNotice ? withEmptyTurnNotice(result, modelStr, log) : result);
       }
       if (result.ok) {
         let peeked = null;
@@ -590,12 +640,14 @@ export async function handleComboChat({
           }
 
           log.info("COMBO", `Model ${modelStr} succeeded`);
-          return result;
+          committed = true;
+          return commit(result);
         }
 
         if (peeked.outcome === "content") {
+          committed = true;
           log.info("COMBO", `Model ${modelStr} succeeded${peeked.timedOut ? " (peek deadline; committed)" : ""}`);
-          return peeked.response;
+          return commit(peeked.response);
         }
 
         // Empty generation. Every seat left in the loop has a successor (the last one is
@@ -603,8 +655,9 @@ export async function handleComboChat({
         // safety block — stops the retry instead of replaying the same prompt on all of them.
         const reasonLabel = peeked.finishReason || "no-content";
         if (isNoRetryFinish(peeked.finishReason)) {
+          committed = true;
           log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — no-retry class, returning as-is`);
-          return peeked.response;
+          return commit(peeked.response);
         }
 
         log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — falling through to next candidate`);
@@ -653,8 +706,9 @@ export async function handleComboChat({
       const { shouldFallback, cooldownMs, requestScoped } = checkFallbackError(result.status, errorText, 0, provider);
 
       if (!shouldFallback && !requestScoped) {
+        committed = true;
         log.warn("COMBO", `Model ${modelStr} failed (no fallback)`, { status: result.status });
-        return result;
+        return commit(result);
       }
 
       // A request-scoped 4xx (validation failure, unsupported parameter, context
@@ -668,7 +722,15 @@ export async function handleComboChat({
         log.warn("COMBO", `Model ${modelStr} rejected the request (${result.status}), trying next`, { status: result.status });
         lastError = errorText || String(result.status);
         lastStatus = result.status;
-        if (!requestScopedResult) requestScopedResult = result;
+        if (!requestScopedResult) {
+          const body = await readResponseTextLimited(result);
+          const headers = new Headers(result.headers);
+          // readResponseTextLimited returns decoded bytes. Replaying the upstream
+          // encoding/length would make clients decompress plain text (or truncate it).
+          headers.delete("content-encoding");
+          headers.delete("content-length");
+          requestScopedResult = new Response(body, { status: result.status, statusText: result.statusText, headers });
+        }
         continue;
       }
 
@@ -694,6 +756,11 @@ export async function handleComboChat({
       lastError = error.message || String(error);
       if (!lastStatus) lastStatus = 500;
       log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
+    } finally {
+      if (!committed) {
+        controller.abort(new Error("attempt discarded"));
+        controller.cleanup();
+      }
     }
   }
 
@@ -822,13 +889,28 @@ const FUSION_DEFAULTS = {
   panelHardTimeoutMs: 90000, // absolute cap so one hung model can't stall forever
 };
 
-// Resolve a Response (or {__error}) within ms; the loser keeps running but is ignored.
-function withTimeout(promise, ms) {
+// Resolve a Response (or {__error}) within ms and abort the underlying attempt on
+// timeout. Merely ignoring a late promise left the provider generating and billing.
+function withTimeout(promise, ms, controller) {
   return new Promise((resolve) => {
-    const t = setTimeout(() => resolve({ __timeout: true }), ms);
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      controller?.signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish({ __aborted: true });
+    const timer = setTimeout(() => {
+      finish({ __timeout: true });
+      controller?.abort(new Error("panel timeout"));
+    }, ms);
+    controller?.signal.addEventListener("abort", onAbort, { once: true });
+    if (controller?.signal.aborted) onAbort();
     Promise.resolve(promise)
-      .then((v) => { clearTimeout(t); resolve(v); })
-      .catch((e) => { clearTimeout(t); resolve({ __error: e }); });
+      .then((value) => finish(value))
+      .catch((error) => finish({ __error: error }));
   });
 }
 
@@ -851,11 +933,16 @@ function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs })
       finished = true;
       clearTimeout(hardTimer);
       if (graceTimer) clearTimeout(graceTimer);
+      // Anything without a usable response is a loser. Abort it now rather than
+      // letting it continue generation (and billing) after quorum/timeout.
+      calls.forEach((call, index) => {
+        if (!out[index]?.ok) call.controller?.abort(new Error("panel discarded"));
+      });
       resolve(out);
     };
     const hardTimer = setTimeout(finish, panelHardTimeoutMs);
-    calls.forEach((p, i) => {
-      Promise.resolve(p)
+    calls.forEach((call, i) => {
+      Promise.resolve(call.promise)
         .then((v) => { out[i] = v; })
         .catch((e) => { out[i] = { __error: e }; })
         .finally(() => {
@@ -891,7 +978,7 @@ function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs })
  * @param {Object} [options.tuning] - Override FUSION_DEFAULTS (minPanel, grace, timeout)
  * @returns {Promise<Response>}
  */
-export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning }) {
+export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning, signal }) {
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
   if (panel.length === 0) {
     return new Response(
@@ -902,7 +989,9 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   // A single-model fusion has nothing to fuse — just answer directly.
   if (panel.length === 1) {
-    return handleSingleModel(body, panel[0]);
+    const controller = createLinkedAbortController(signal);
+    const response = await handleSingleModel(structuredClone(body), panel[0], undefined, controller.signal);
+    return withControllerCleanup(response, controller);
   }
 
   const cfg = { ...FUSION_DEFAULTS, ...(tuning || {}) };
@@ -925,8 +1014,15 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   }
 
   const t0 = Date.now();
-  const calls = panel.map((m) => withTimeout(handleSingleModel(panelBody, m, true), cfg.panelHardTimeoutMs));
+  const calls = panel.map((m) => {
+    const controller = createLinkedAbortController(signal);
+    return {
+      controller,
+      promise: withTimeout(handleSingleModel(structuredClone(panelBody), m, true, controller.signal), cfg.panelHardTimeoutMs, controller),
+    };
+  });
   const settled = await collectPanel(calls, { ...cfg, minPanel });
+  for (const call of calls) call.controller.cleanup();
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
 
   // 2. Collect successful answers.
@@ -936,6 +1032,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
     const model = panel[i];
     if (!res) { log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`); continue; }
     if (res.__timeout) { log.warn("FUSION", `Panel ${model} timed out`); continue; }
+    if (res.__aborted) { log.warn("FUSION", `Panel ${model} cancelled`); continue; }
     if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); continue; }
     if (!res.ok) { log.warn("FUSION", `Panel ${model} failed`, { status: res.status }); continue; }
     try {
@@ -962,13 +1059,16 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   }
   if (answers.length === 1) {
     log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
-    return handleSingleModel(body, answers[0].model);
+    const controller = createLinkedAbortController(signal);
+    return handleSingleModel(structuredClone(body), answers[0].model, undefined, controller.signal);
   }
 
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
   const judgeBody = appendUserTurn(body, buildJudgePrompt(answers));
+  const judgeController = createLinkedAbortController(signal);
   log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
-  return handleSingleModel(judgeBody, judge);
+  const response = await handleSingleModel(structuredClone(judgeBody), judge, undefined, judgeController.signal);
+  return withControllerCleanup(response, judgeController);
 }
 
 export {

@@ -28,10 +28,64 @@ function toPid(value) {
  * @param {string} file
  * @param {{ cliPid: number, serverPid: number|null, port: number, exe: string }} record
  */
+function processStartToken(pid) {
+  try {
+    if (process.platform === "win32") {
+      return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CreationDate | ConvertTo-Json -Compress`], {
+        encoding: "utf8", windowsHide: true, timeout: EXE_LOOKUP_TIMEOUT_MS,
+      }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8", timeout: EXE_LOOKUP_TIMEOUT_MS,
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function processCommandLine(pid) {
+  try {
+    if (process.platform === "win32") {
+      return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], {
+        encoding: "utf8", windowsHide: true, timeout: EXE_LOOKUP_TIMEOUT_MS,
+      }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8", timeout: EXE_LOOKUP_TIMEOUT_MS,
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function commandRunsNode(command) {
+  const match = String(command || "").trim().match(/^(?:"([^"]+)"|(\S+))/);
+  const executable = match ? (match[1] || match[2]) : "";
+  return /^(node|nodejs)(\.exe)?$/i.test(executable.replace(/\\/g, "/").split("/").pop());
+}
+
+function commandHasExactPath(command, expectedPath) {
+  if (!command || !expectedPath) return false;
+  const tokens = String(command).match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
+  let script = "";
+  for (const token of tokens.slice(1)) {
+    const value = token.replace(/^["']|["']$/g, "");
+    if (value.startsWith("-")) continue;
+    script = value;
+    break;
+  }
+  const normalizedScript = script.replace(/\\/g, "/");
+  const normalizedPath = expectedPath.replace(/\\/g, "/");
+  const flags = /^[a-z]:\//i.test(normalizedPath) ? "i" : "";
+  return new RegExp(`^${normalizedPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, flags).test(normalizedScript);
+}
+
 function writePidRecord(file, record) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(record));
+  const cliStartToken = record.cliStartToken ?? processStartToken(record.cliPid);
+  const serverStartToken = record.serverPid ? (record.serverStartToken ?? processStartToken(record.serverPid)) : "";
+  fs.writeFileSync(tmp, JSON.stringify({ ...record, cliStartToken, serverStartToken }));
   fs.renameSync(tmp, file);
 }
 
@@ -51,6 +105,10 @@ function readPidRecord(file) {
     serverPid: toPid(parsed.serverPid),
     port: Number.isSafeInteger(parsed.port) ? parsed.port : null,
     exe: parsed.exe,
+    cliStartToken: typeof parsed.cliStartToken === "string" ? parsed.cliStartToken : "",
+    serverStartToken: typeof parsed.serverStartToken === "string" ? parsed.serverStartToken : "",
+    cliPath: typeof parsed.cliPath === "string" ? parsed.cliPath : "",
+    serverPath: typeof parsed.serverPath === "string" ? parsed.serverPath : "",
   };
 }
 
@@ -119,6 +177,25 @@ function defaultKillPid(pid) {
   }
 }
 
+function processMatchesRecord(pid, record, role, {
+  isAlive = isPidAlive,
+  matchesExe = processMatchesExe,
+  startToken = processStartToken,
+  commandLine = processCommandLine,
+} = {}) {
+  if (!isAlive(pid) || !matchesExe(pid, record.exe)) return false;
+  const expectedToken = role === "cli" ? record.cliStartToken : record.serverStartToken;
+  // Legacy records have no process identity beyond "node"; refusing them is safer
+  // than killing an unrelated process after PID reuse.
+  if (!expectedToken) return false;
+  const currentToken = startToken(pid);
+  if (!currentToken || currentToken !== expectedToken) return false;
+  const expectedPath = role === "cli" ? record.cliPath : record.serverPath;
+  const command = commandLine(pid);
+  if (command && commandRunsNode(command) && expectedPath && !commandHasExactPath(command, expectedPath)) return false;
+  return true;
+}
+
 /**
  * Stops the processes named in a launcher record. Returns the PIDs it killed.
  * Server first so the port is released even if the CLI kill fails.
@@ -127,13 +204,16 @@ function stopRecordedInstance(record, {
   selfPid = process.pid,
   isAlive = isPidAlive,
   matchesExe = processMatchesExe,
+  matchesRecord = processMatchesRecord,
+  startToken = processStartToken,
+  commandLine = processCommandLine,
   killPid = defaultKillPid,
 } = {}) {
   if (!record) return [];
-  const candidates = [record.serverPid, record.cliPid].filter((pid) => toPid(pid) && pid !== selfPid);
+  const candidates = [[record.serverPid, "server"], [record.cliPid, "cli"]].filter(([pid]) => toPid(pid) && pid !== selfPid);
   const killed = [];
-  for (const pid of candidates) {
-    if (!isAlive(pid) || !matchesExe(pid, record.exe)) continue;
+  for (const [pid, role] of candidates) {
+    if (!matchesRecord(pid, record, role, { isAlive, matchesExe, startToken, commandLine })) continue;
     try {
       killPid(pid);
       killed.push(pid);
@@ -179,6 +259,7 @@ module.exports = {
   removePidRecordIfOwner,
   isPidAlive,
   processMatchesExe,
+  processMatchesRecord,
   stopRecordedInstance,
   isPortInUse,
   waitForPortFree,

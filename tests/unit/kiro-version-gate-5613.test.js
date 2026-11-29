@@ -84,10 +84,9 @@ describe("Kiro client identity (#5613)", () => {
   });
 
   it("sends the identity on the live model catalog", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(okJson({ models: [{ modelId: "auto", modelName: "Auto" }] }));
-    vi.stubGlobal("fetch", fetchMock);
+    proxyFetchMock.mockResolvedValue(okJson({ models: [{ modelId: "auto", modelName: "Auto" }] }));
     await resolveKiroModels(credentials, { forceRefresh: true });
-    const { ua } = expectCurrentIdentity(fetchMock.mock.calls[0][1].headers);
+    const { ua } = expectCurrentIdentity(proxyFetchMock.mock.calls[0][1].headers);
     expect(ua).toContain("api/codewhispererruntime#1.0.0 m/N,E ");
   });
 

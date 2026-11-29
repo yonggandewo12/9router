@@ -80,10 +80,11 @@ export async function getKiroUsage(accessToken, providerSpecificData, proxyOptio
   const attempts = [
     {
       name: "codewhisperer-get",
-      run: async () => proxyAwareFetch(
+      run: async (signal) => proxyAwareFetch(
         `${U("kiro").cwHost}${U("kiro").limitsPath}?${getUsageParams.toString()}`,
         {
           method: "GET",
+          signal,
           headers: {
             "Authorization": `Bearer ${accessToken}`,
             "Accept": "application/json",
@@ -97,8 +98,9 @@ export async function getKiroUsage(accessToken, providerSpecificData, proxyOptio
     },
     {
       name: "codewhisperer-post",
-      run: async () => proxyAwareFetch(U("kiro").cwHost, {
+      run: async (signal) => proxyAwareFetch(U("kiro").cwHost, {
         method: "POST",
+        signal,
         headers: {
           "Authorization": `Bearer ${accessToken}`,
           "Content-Type": "application/x-amz-json-1.0",
@@ -117,7 +119,7 @@ export async function getKiroUsage(accessToken, providerSpecificData, proxyOptio
     },
     {
       name: "q-get",
-      run: async () => {
+      run: async (signal) => {
         const params = new URLSearchParams({
           origin: "AI_EDITOR",
           ...(profileArn ? { profileArn } : {}),
@@ -125,6 +127,7 @@ export async function getKiroUsage(accessToken, providerSpecificData, proxyOptio
         });
         return proxyAwareFetch(`${U("kiro").qHost}${U("kiro").limitsPath}?${params}`, {
           method: "GET",
+          signal,
           headers: {
             "Authorization": `Bearer ${accessToken}`,
             "Accept": "application/json",
@@ -137,26 +140,51 @@ export async function getKiroUsage(accessToken, providerSpecificData, proxyOptio
     },
   ];
 
+  // Three endpoints are compatibility fallbacks, not an unbounded serial retry.
+  // Each attempt is short and the entire sequence shares one total deadline.
+  const total = new AbortController();
+  let timer;
+  const totalTimeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error("Kiro usage total timeout");
+      total.abort(error);
+      reject(error);
+    }, 30_000);
+    timer.unref?.();
+  });
   let sawAuthError = false;
   const errors = [];
 
-  for (const attempt of attempts) {
-    try {
-      const response = await attempt.run();
-      if (!response.ok) {
-        const errorText = await response.text().catch(() => "");
-        if (response.status === 401 || response.status === 403) {
-          sawAuthError = true;
+  try {
+    for (const attempt of attempts) {
+      if (total.signal.aborted) break;
+      const attemptController = new AbortController();
+      const attemptTimer = setTimeout(() => attemptController.abort(new Error("Kiro usage attempt timeout")), 10_000);
+      attemptTimer.unref?.();
+      const signal = AbortSignal.any([total.signal, attemptController.signal]);
+      try {
+        const response = await Promise.race([attempt.run(signal), totalTimeout]);
+        if (!response.ok) {
+          const errorText = await response.text().catch(() => "");
+          if (response.status === 401 || response.status === 403) {
+            sawAuthError = true;
+            break; // another endpoint cannot fix a rejected credential
+          }
+          errors.push(`${attempt.name}:${response.status}${errorText ? `:${errorText}` : ""}`);
+          continue;
         }
-        errors.push(`${attempt.name}:${response.status}${errorText ? `:${errorText}` : ""}`);
-        continue;
-      }
 
-      const data = await response.json();
-      return parseKiroQuotaData(data);
-    } catch (error) {
-      errors.push(`${attempt.name}:${error.message}`);
+        const data = await response.json();
+        return parseKiroQuotaData(data);
+      } catch (error) {
+        errors.push(`${attempt.name}:${error.message}`);
+        if (total.signal.aborted) break;
+      } finally {
+        clearTimeout(attemptTimer);
+      }
     }
+  } finally {
+    clearTimeout(timer);
   }
 
   if (sawAuthError && authMethod === "idc") {

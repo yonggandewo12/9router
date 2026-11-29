@@ -29,6 +29,10 @@ const MP4_BYTES = Buffer.from("FAKE-MP4-DATA-0123456789");
 function startServer(handler) {
   return new Promise((resolve) => {
     const server = http.createServer(handler);
+    server.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
     server.listen(0, "127.0.0.1", () => resolve({ server, port: server.address().port }));
   });
 }
@@ -37,13 +41,17 @@ const closeServer = (server) => new Promise((r) => server.close(r));
 
 let tmpDir;
 let server;
+let sockets;
 
 beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "xai-video-test-"));
+  sockets = new Set();
 });
 
 afterEach(async () => {
+  for (const socket of sockets) socket.destroy();
   if (server) {
+    server.removeAllListeners("connection");
     await closeServer(server);
     server = null;
   }
@@ -270,4 +278,102 @@ describe("downloadToFile", () => {
     expect(fs.existsSync(out)).toBe(false);
     expect(fs.existsSync(`${out}.part`)).toBe(false);
   });
+
+  it("rejects an oversized download and removes the partial file", async () => {
+    ({ server } = await startServer((req, res) => {
+      res.writeHead(200, { "Content-Length": "1024" });
+      res.end(Buffer.alloc(1024, 1));
+    }));
+    const oldLimit = process.env.NINEROUTER_XAI_VIDEO_MAX_DOWNLOAD_BYTES;
+    process.env.NINEROUTER_XAI_VIDEO_MAX_DOWNLOAD_BYTES = "32";
+    try {
+      const out = path.join(tmpDir, "too-large.mp4");
+      await expect(downloadToFile(`http://127.0.0.1:${server.address().port}/f.mp4`, out))
+        .rejects.toThrow(/too large|maximum|limit/i);
+      expect(fs.existsSync(out)).toBe(false);
+      expect(fs.existsSync(`${out}.part`)).toBe(false);
+    } finally {
+      if (oldLimit === undefined) delete process.env.NINEROUTER_XAI_VIDEO_MAX_DOWNLOAD_BYTES;
+      else process.env.NINEROUTER_XAI_VIDEO_MAX_DOWNLOAD_BYTES = oldLimit;
+    }
+  });
+});
+
+describe("total video deadline", () => {
+  it("aborts a create request that never sends headers", async () => {
+    ({ server } = await startServer(() => {}));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const errors = [];
+    vi.spyOn(console, "error").mockImplementation((...a) => errors.push(a.join(" ")));
+    const code = await run([
+      "--prompt", "x", "--output", path.join(tmpDir, "create.mp4"),
+      "--port", String(server.address().port), "--timeout", "1",
+    ]);
+    expect(code).toBe(1);
+    expect(errors.join("\n")).toMatch(/Timed out/i);
+  }, 4000);
+
+  it("aborts a polling request that hangs after receiving headers", async () => {
+    ({ server } = await startServer((req, res) => {
+      if (req.method === "POST") {
+        req.resume();
+        req.on("end", () => res.end(JSON.stringify({ request_id: "hang" })));
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.write('{"status":"pending"');
+        // Never finish the response body.
+      }
+    }));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const errors = [];
+    vi.spyOn(console, "error").mockImplementation((...a) => errors.push(a.join(" ")));
+    const code = await run([
+      "--prompt", "x", "--output", path.join(tmpDir, "poll.mp4"),
+      "--port", String(server.address().port), "--timeout", "1",
+    ]);
+    expect(code).toBe(1);
+    expect(errors.join("\n")).toMatch(/Timed out/i);
+  }, 4000);
+
+  it("aborts a download that stalls and leaves no partial file", async () => {
+    ({ server } = await startServer((req, res) => {
+      if (req.method === "POST") {
+        req.resume();
+        req.on("end", () => res.end(JSON.stringify({ request_id: "download-hang" })));
+      } else if (req.url === "/v1/videos/download-hang") {
+        res.end(JSON.stringify({ status: "done", video: { url: `http://127.0.0.1:${server.address().port}/video` } }));
+      } else {
+        res.writeHead(200, { "Content-Type": "video/mp4" });
+        res.write(MP4_BYTES);
+      }
+    }));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const errors = [];
+    vi.spyOn(console, "error").mockImplementation((...a) => errors.push(a.join(" ")));
+    const out = path.join(tmpDir, "download.mp4");
+    const code = await run([
+      "--prompt", "x", "--output", out,
+      "--port", String(server.address().port), "--timeout", "1",
+    ]);
+    expect(code).toBe(1);
+    expect(errors.join("\n")).toMatch(/Timed out/i);
+    expect(fs.existsSync(out)).toBe(false);
+    expect(fs.existsSync(`${out}.part`)).toBe(false);
+  }, 4000);
+
+  it("bounds gateway JSON response bodies", async () => {
+    ({ server } = await startServer((req, res) => {
+      req.resume();
+      req.on("end", () => res.end(JSON.stringify({ request_id: "large", padding: "x".repeat(1024 * 1024) })));
+    }));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const errors = [];
+    vi.spyOn(console, "error").mockImplementation((...a) => errors.push(a.join(" ")));
+    const code = await run([
+      "--prompt", "x", "--output", path.join(tmpDir, "large.mp4"),
+      "--port", String(server.address().port), "--timeout", "2",
+    ]);
+    expect(code).toBe(1);
+    expect(errors.join("\n")).toMatch(/response.*(too large|limit|maximum)/i);
+  }, 4000);
 });

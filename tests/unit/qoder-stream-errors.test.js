@@ -31,9 +31,21 @@ describe("Qoder first-frame errors", () => {
     expect(wrapped.status).toBe(403);
     expect(wrapped.ok).toBe(false);
     expect(wrapped.headers.get("content-type")).toBe("application/json");
+    expect(wrapped.headers.get("x-auth-refresh-skip")).toBe("1");
     const body = await wrapped.json();
     expect(body.error.message).toBe(duplicate);
     expect(body).not.toHaveProperty("choices");
+  });
+
+  it.each([
+    '{"code":"401","message":"Unauthorized: token expired"}',
+    '{"message":"authentication failed"}',
+    '{"message":"invalid credentials"}',
+  ])("allows refresh for an explicit auth failure: %s", async (body) => {
+    const { response } = upstream([frame(403, body)]);
+    const wrapped = await wrapQoderSSE(response, "qoder/auto");
+    expect(wrapped.status).toBe(403);
+    expect(wrapped.headers.get("x-auth-refresh-skip")).toBeNull();
   });
 
   it("cancels the upstream keepalive immediately after an error", async () => {

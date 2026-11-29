@@ -60,10 +60,48 @@ describe("Qoder signed inference transport", () => {
       throw new TypeError("response lost after upstream accepted request");
     });
     const executor = await loadExecutor(fetchMock);
-    await expect(executor.execute({ ...request, proxyOptions })).rejects.toThrow("response lost");
+    const result = await executor.execute({ ...request, proxyOptions });
+    expect(result.response.status).toBe(502);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][1].dispatcher).toBeDefined();
     if (proxyOptions) expect(proxyOptions.strictProxy).toBe(false);
+  });
+
+  it("marks a non-auth 403 as ineligible for token refresh", async () => {
+    const fetchMock = vi.fn(async () => new Response(
+      'data: {"statusCodeValue":403,"body":"{\\"code\\":\\"103\\",\\"message\\":\\"Duplicate request\\"}"}\n\n',
+      { headers: { "Content-Type": "text/event-stream" } },
+    ));
+    const executor = await loadExecutor(fetchMock);
+    const result = await executor.execute(request);
+    expect(result.response.status).toBe(403);
+    expect(result.response.headers.get("x-auth-refresh-skip")).toBe("1");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks a raw non-auth HTTP 403 as ineligible for token refresh", async () => {
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify({ code: "103", message: "Duplicate request" }),
+      { status: 403, headers: { "Content-Type": "application/json" } },
+    ));
+    const executor = await loadExecutor(fetchMock);
+    const result = await executor.execute(request);
+    expect(result.response.status).toBe(403);
+    expect(result.response.headers.get("x-auth-refresh-skip")).toBe("1");
+    expect(await result.response.json()).toEqual({ code: "103", message: "Duplicate request" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a raw explicit auth HTTP 403 eligible for token refresh", async () => {
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify({ code: "401", message: "Invalid or expired token" }),
+      { status: 403, headers: { "Content-Type": "application/json" } },
+    ));
+    const executor = await loadExecutor(fetchMock);
+    const result = await executor.execute(request);
+    expect(result.response.status).toBe(403);
+    expect(result.response.headers.get("x-auth-refresh-skip")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("generates a fresh COSY identity when the caller retries after transport failure", async () => {
@@ -71,7 +109,8 @@ describe("Qoder signed inference transport", () => {
       .mockRejectedValueOnce(new TypeError("response lost"))
       .mockResolvedValueOnce(success());
     const executor = await loadExecutor(fetchMock);
-    await expect(executor.execute(request)).rejects.toThrow("response lost");
+    const failed = await executor.execute(request);
+    expect(failed.response.status).toBe(502);
     const result = await executor.execute(request);
     expect(result.response.ok).toBe(true);
     await result.response.text();

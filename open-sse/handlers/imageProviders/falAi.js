@@ -18,18 +18,18 @@ export default {
     if (body.image) req.image_url = body.image;
     return req;
   },
-  async parseResponse(response, { headers }) {
+  async parseResponse(response, { headers, proxyOptions, signal }) {
     const { status_url, response_url } = await response.json();
     const deadline = Date.now() + POLL_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      await sleep(POLL_INTERVAL_MS);
+      await sleep(POLL_INTERVAL_MS, signal);
       // The deadline is only re-checked once a poll returns, so an unbounded fetch
       // here can outrun POLL_TIMEOUT_MS by however long the socket takes to die.
-      const r = await fetchWithConnectTimeout(status_url, { headers });
+      const r = await fetchWithConnectTimeout(status_url, { headers, signal }, undefined, proxyOptions);
       if (!r.ok) throw new Error(`Fal status ${r.status}`);
       const s = await r.json();
       if (s.status === "COMPLETED") {
-        const fr = await fetchWithConnectTimeout(response_url, { headers });
+        const fr = await fetchWithConnectTimeout(response_url, { headers, signal }, undefined, proxyOptions);
         if (!fr.ok) throw new Error(`Fal result ${fr.status}`);
         return await fr.json();
       }

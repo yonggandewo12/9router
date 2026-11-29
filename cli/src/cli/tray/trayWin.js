@@ -73,15 +73,27 @@ function initWinTray(options) {
       sendCommand({ action: "set-tooltip", text });
     },
     kill() {
-      try {
-        sendCommand({ action: "kill" });
-      } catch (e) {}
-      setTimeout(() => {
-        if (psProcess && !psProcess.killed) {
-          try { psProcess.kill(); } catch (e) {}
-        }
-        psProcess = null;
-      }, 300);
+      const child = psProcess;
+      if (!child) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          child.removeListener("exit", finish);
+          child.removeListener("error", finish);
+          if (psProcess === child) psProcess = null;
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          try { child.kill(); } catch (e) {}
+          finish();
+        }, 300);
+        child.once("exit", finish);
+        child.once("error", finish);
+        try { sendCommand({ action: "kill" }); } catch (e) {}
+      });
     }
   };
 }

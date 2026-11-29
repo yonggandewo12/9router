@@ -131,8 +131,10 @@ export function getThinkingLevels(provider, model) {
   const modelLevels = normalizedProvider === "codex"
     ? getProviderModels("cx").find((entry) => entry.id === baseId)?.thinkingLevels
     : null;
+  // Intl serves the same product config and accepts the same effort sets as CN.
+  const levelProvider = normalizedProvider === "codebuddy-intl" ? "codebuddy-cn" : normalizedProvider;
   const hit = PATTERN_THINKING.find((entry) =>
-    (!entry.provider || entry.provider === normalizedProvider) && matchPattern(entry.pattern, model)
+    (!entry.provider || entry.provider === levelProvider) && matchPattern(entry.pattern, model)
   );
   let levels = modelLevels || hit?.levels
     || (isOpenAICompatibleNode(normalizedProvider) && OPENAI_MAX_EFFORT_MODEL.test(baseId) ? CODEX_GPT_5_6_LEVELS : null)

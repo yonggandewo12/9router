@@ -171,7 +171,10 @@ export function canonicalizeUsage(usage) {
   // (buildUsage()'s OpenAI-forwarding format) when the top-level field is
   // absent, so callers that pass a buildUsage() object through don't silently
   // drop cache_creation.
-  const cacheCreation = num(usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens);
+  const cacheCreation = Math.max(
+    num(usage.cache_creation_input_tokens),
+    num(usage.prompt_tokens_details?.cache_creation_tokens),
+  );
 
   let prompt = num(usage.prompt_tokens ?? usage.input_tokens);
   let cached;
@@ -193,7 +196,10 @@ export function canonicalizeUsage(usage) {
     // Mirror the cacheCreation fallback above: buildUsage() only ever emits the
     // nested prompt_tokens_details.cached_tokens shape, so without this the
     // cache-read count is silently dropped on every buildUsage()-derived usage.
-    cached = num(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens);
+    cached = Math.max(
+      num(usage.cached_tokens),
+      num(usage.prompt_tokens_details?.cached_tokens),
+    );
   }
 
   const result = {
@@ -263,7 +269,7 @@ export function extractUsage(chunk) {
   }
 
   // OpenAI Responses API format (response.completed or response.done)
-  if ((chunk.type === "response.completed" || chunk.type === "response.done") && chunk.response?.usage && typeof chunk.response.usage === "object") {
+  if ((chunk.type === "response.completed" || chunk.type === "response.done" || chunk.type === "response.failed" || chunk.type === "response.incomplete") && chunk.response?.usage && typeof chunk.response.usage === "object") {
     const usage = chunk.response.usage;
     const cachedTokens = usage.input_tokens_details?.cached_tokens;
     return normalizeUsage({
@@ -280,7 +286,11 @@ export function extractUsage(chunk) {
     return normalizeUsage({
       prompt_tokens: chunk.usage.prompt_tokens,
       completion_tokens: chunk.usage.completion_tokens || 0,
-      cached_tokens: chunk.usage.prompt_tokens_details?.cached_tokens || chunk.usage.prompt_cache_hit_tokens,
+      cached_tokens: chunk.usage.prompt_tokens_details?.cached_tokens
+        ?? chunk.usage.cache_read_input_tokens
+        ?? chunk.usage.cached_tokens
+        ?? chunk.usage.prompt_cache_hit_tokens,
+      cache_creation_input_tokens: chunk.usage.cache_creation_input_tokens,
       reasoning_tokens: chunk.usage.completion_tokens_details?.reasoning_tokens,
       prompt_tokens_details: chunk.usage.prompt_tokens_details,
       completion_tokens_details: chunk.usage.completion_tokens_details
@@ -330,8 +340,12 @@ export function mergeUsage(prev, next) {
   if (!prev) return next || null;
   if (!next) return prev;
   const merged = { ...prev };
-  const nextHasCache = next.cache_read_input_tokens != null || next.cache_creation_input_tokens != null;
-  const prevHasCache = prev.cache_read_input_tokens != null || prev.cache_creation_input_tokens != null;
+  const hasCache = (usage) => Number(usage.cache_read_input_tokens) > 0
+    || Number(usage.cache_creation_input_tokens) > 0
+    || Number(usage.prompt_tokens_details?.cached_tokens) > 0
+    || Number(usage.prompt_tokens_details?.cache_creation_tokens) > 0;
+  const nextHasCache = hasCache(next);
+  const prevHasCache = hasCache(prev);
   const preferNextInput = nextHasCache && !prevHasCache && next.prompt_tokens != null;
   for (const [k, v] of Object.entries(next)) {
     // typeof NaN === "number" — guard with Number.isFinite so one malformed
@@ -343,7 +357,20 @@ export function mergeUsage(prev, next) {
         merged[k] = Math.max(typeof merged[k] === "number" ? merged[k] : 0, v);
       }
     } else if (v && typeof v === "object") {
-      merged[k] = v; // nested details objects: take latest
+      const previous = merged[k];
+      if (previous && typeof previous === "object" && !Array.isArray(previous)) {
+        const nested = { ...previous };
+        for (const [nestedKey, nestedValue] of Object.entries(v)) {
+          if (typeof nestedValue === "number" && Number.isFinite(nestedValue)) {
+            nested[nestedKey] = Math.max(Number(nested[nestedKey]) || 0, nestedValue);
+          } else {
+            nested[nestedKey] = nestedValue;
+          }
+        }
+        merged[k] = nested;
+      } else {
+        merged[k] = v;
+      }
     }
   }
   return merged;

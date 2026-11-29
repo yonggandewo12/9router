@@ -167,13 +167,13 @@ export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, 
 // conditional: saveRequestDetail returns early when observability is off. usageHistory
 // is the one surface that is always on — the recent-logs line and the Usage panel's
 // dot both read it — so failures have to be filed here or they never appear anywhere.
-export function saveFailureUsage({ provider, model, connectionId, apiKey, endpoint, status }) {
+export function saveFailureUsage({ provider, model, connectionId, apiKey, endpoint, status, tokens = null }) {
   // 499 is our own "the client hung up" marker. A cancelled turn is not a provider
   // failure, and the streaming path already keeps it out of the failure column —
   // filing it here would paint the Usage panel red for someone who hit stop.
   if (Number(status) === HTTP_STATUS.CLIENT_CLOSED_REQUEST) return;
   saveUsageStats({
-    provider, model, tokens: null, connectionId, apiKey, endpoint,
+    provider, model, tokens, connectionId, apiKey, endpoint,
     silent: true, status: `FAILED ${status || HTTP_STATUS.BAD_GATEWAY}`
   });
 }

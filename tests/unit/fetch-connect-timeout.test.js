@@ -11,7 +11,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { connectTimeoutGuard, fetchWithConnectTimeout } from "../../open-sse/utils/fetchTimeout.js";
+import { connectTimeoutGuard, fetchWithConnectTimeout, readResponseTextLimited } from "../../open-sse/utils/fetchTimeout.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -81,6 +81,24 @@ describe("fetchWithConnectTimeout", () => {
 
     await fetchWithConnectTimeout("https://x/y", {}, 60_000);
     expect(clearSpy).toHaveBeenCalled();
+  });
+});
+
+describe("readResponseTextLimited", () => {
+  it("cancels an oversized upstream error body and keeps a bounded prefix", async () => {
+    const cancel = vi.fn();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("x".repeat(1024)));
+        controller.enqueue(new TextEncoder().encode("y".repeat(1024)));
+      },
+      cancel,
+    });
+    const text = await readResponseTextLimited(new Response(stream), 512);
+
+    expect(text).toContain("[upstream error body truncated]");
+    expect(text.length).toBeLessThan(600);
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 });
 

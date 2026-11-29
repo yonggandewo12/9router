@@ -42,6 +42,41 @@ function convertFinishReason(reason) {
   }
 }
 
+function canonicalUsageFromOpenAI(usage = {}) {
+  const promptTokens = typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0;
+  const completionTokens = typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0;
+  const cachedTokens = usage.cache_read_input_tokens
+    ?? usage.prompt_tokens_details?.cached_tokens
+    ?? 0;
+  const cacheCreationTokens = usage.cache_creation_input_tokens
+    ?? usage.prompt_tokens_details?.cache_creation_tokens
+    ?? 0;
+  const canonical = {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+    cached_tokens: typeof cachedTokens === "number" ? cachedTokens : 0,
+    cache_creation_input_tokens: typeof cacheCreationTokens === "number" ? cacheCreationTokens : 0,
+  };
+  return canonical;
+}
+
+// Claude's input_tokens excludes cache read/write. Keep that client-only
+// conversion at the boundary instead of storing an inclusive prompt beside
+// cache-exclusive fields in state.usage.
+function claudeUsageFromCanonical(usage) {
+  const canonical = usage || canonicalUsageFromOpenAI();
+  const cached = canonical.cached_tokens || 0;
+  const cacheCreation = canonical.cache_creation_input_tokens || 0;
+  const clientUsage = {
+    input_tokens: Math.max(0, (canonical.prompt_tokens || 0) - cached - cacheCreation),
+    output_tokens: canonical.completion_tokens || 0,
+  };
+  if (cached > 0) clientUsage.cache_read_input_tokens = cached;
+  if (cacheCreation > 0) clientUsage.cache_creation_input_tokens = cacheCreation;
+  return clientUsage;
+}
+
 /**
  * Convert one OpenAI-format chunk (from KiroExecutor) into Claude SSE events.
  * Returns an array of Claude events, or null when the chunk yields nothing.
@@ -74,24 +109,11 @@ export function kiroToClaudeResponse(chunk, state) {
   const choice = data.choices[0];
   const delta = choice.delta || {};
 
-  // Track usage if present on the chunk.
+  // Track canonical usage if present on the chunk. Kiro/OpenAI prompt_tokens is
+  // cache-inclusive; Claude's cache-exclusive input shape is built only when the
+  // terminal message_delta is emitted below.
   if (data.usage && typeof data.usage === "object") {
-    const promptTokens =
-      typeof data.usage.prompt_tokens === "number" ? data.usage.prompt_tokens : 0;
-    const outputTokens =
-      typeof data.usage.completion_tokens === "number"
-        ? data.usage.completion_tokens
-        : 0;
-    state.usage = { input_tokens: promptTokens, output_tokens: outputTokens };
-    // Claude clients read cache_read/cache_creation to price a turn and to size
-    // their prompt cache. Both spellings are accepted because the Kiro executor
-    // emits the Chat shape and passthrough responses use the nested details form.
-    const cacheRead = data.usage.cache_read_input_tokens
-      ?? data.usage.prompt_tokens_details?.cached_tokens;
-    const cacheCreation = data.usage.cache_creation_input_tokens
-      ?? data.usage.prompt_tokens_details?.cache_creation_tokens;
-    if (typeof cacheRead === "number") state.usage.cache_read_input_tokens = cacheRead;
-    if (typeof cacheCreation === "number") state.usage.cache_creation_input_tokens = cacheCreation;
+    state.usage = canonicalUsageFromOpenAI(data.usage);
   }
 
   // First chunk → emit message_start.
@@ -224,7 +246,7 @@ export function kiroToClaudeResponse(chunk, state) {
     }
 
     state.finishReason = choice.finish_reason;
-    const finalUsage = state.usage || { input_tokens: 0, output_tokens: 0 };
+    const finalUsage = claudeUsageFromCanonical(state.usage);
     results.push({
       type: "message_delta",
       delta: { stop_reason: convertFinishReason(choice.finish_reason) },
@@ -269,7 +291,7 @@ export function kiroToClaudeNonStreaming(data) {
     }
   }
 
-  const usage = data?.usage || {};
+  const canonical = canonicalUsageFromOpenAI(data?.usage || {});
   return {
     id: `msg_${Date.now()}`,
     type: "message",
@@ -277,17 +299,7 @@ export function kiroToClaudeNonStreaming(data) {
     content,
     model: data?.model || "kiro",
     stop_reason: convertFinishReason(choice?.finish_reason || "stop"),
-    usage: {
-      input_tokens: usage.prompt_tokens || 0,
-      output_tokens: usage.completion_tokens || 0,
-      // Same cache preservation as the streaming path above.
-      ...(typeof (usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens) === "number"
-        ? { cache_read_input_tokens: usage.cache_read_input_tokens ?? usage.prompt_tokens_details.cached_tokens }
-        : {}),
-      ...(typeof (usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens) === "number"
-        ? { cache_creation_input_tokens: usage.cache_creation_input_tokens ?? usage.prompt_tokens_details.cache_creation_tokens }
-        : {}),
-    },
+    usage: claudeUsageFromCanonical(canonical),
   };
 }
 

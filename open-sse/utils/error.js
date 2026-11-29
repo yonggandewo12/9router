@@ -1,4 +1,5 @@
 import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES } from "../config/errorConfig.js";
+import { readResponseTextLimited } from "./fetchTimeout.js";
 
 /**
  * Build OpenAI-compatible error response body
@@ -59,7 +60,7 @@ export async function writeStreamError(writer, statusCode, message) {
 export async function parseUpstreamError(response, executor = null) {
   let bodyText = "";
   try {
-    bodyText = await response.text();
+    bodyText = await readResponseTextLimited(response);
   } catch {
     bodyText = "";
   }

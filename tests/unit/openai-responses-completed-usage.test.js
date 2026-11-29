@@ -198,7 +198,8 @@ describe("Responses response.completed reports token usage", () => {
       expect(parseEvents(output).filter((e) => e.event === "response.completed")).toHaveLength(1);
     } finally {
       clearTimeout(timer);
-      upstream.close();
+      // The terminal frame cancels the upstream pipe, so its controller is closed.
+      try { upstream.close(); } catch { /* terminal frame already cancelled the pipe */ }
       await reader.cancel();
     }
   });

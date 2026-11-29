@@ -10,7 +10,7 @@
  * plus the badge's expiresAt override.
  */
 
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: vi.fn(),
@@ -53,7 +53,13 @@ function jsonResponse(body, status = 200) {
 
 beforeEach(() => {
   proxyAwareFetch.mockReset();
+  vi.stubGlobal("fetch", proxyAwareFetch);
   clearQoderCatalog();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe("scene-union catalog parsing", () => {
@@ -211,15 +217,18 @@ describe("deviceToken/refresh", () => {
       refresh_token_expires_at: 1_894_011_557,
     }));
     const c = creds();
-    const result = await refreshQoderDeviceToken(c, { region: "cn" });
+    const proxyOptions = { connectionProxyEnabled: true, connectionProxyUrl: "http://127.0.0.1:8080", strictProxy: true };
+    const result = await refreshQoderDeviceToken(c, { region: "cn", proxyOptions });
     expect(result).toMatchObject({
       accessToken: "dt-new",
       refreshToken: "drt-new",
       expiresAt: "2026-12-07T00:00:00.000Z",
       providerSpecificData: { refreshTokenExpiresAt: new Date(1_894_011_557_000).toISOString() },
     });
-    const [url, init] = proxyAwareFetch.mock.calls[0];
+    const [url, init, proxy] = proxyAwareFetch.mock.calls[0];
     expect(url).toBe("https://openapi.qoder.com.cn/api/v1/deviceToken/refresh");
+    expect(proxy).toEqual(proxyOptions);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(init.method).toBe("POST");
     expect(JSON.parse(init.body)).toEqual({ refresh_token: c.refreshToken, machine_id: "machine-1" });
     expect(init.headers.Authorization).toBeUndefined();
@@ -262,6 +271,30 @@ describe("deviceToken/refresh", () => {
     ]);
     expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
     expect(a).toEqual(b);
+  });
+
+  it("aborts the upstream at the total deadline and does not cache a late rotation", async () => {
+    vi.useFakeTimers();
+    const c = creds();
+    const proxyOptions = { connectionProxyEnabled: true, connectionProxyUrl: "http://127.0.0.1:8080" };
+    let upstreamSignal;
+    let releaseLate;
+    proxyAwareFetch.mockImplementationOnce((_url, init) => {
+      upstreamSignal = init.signal;
+      return new Promise((resolve) => { releaseLate = resolve; });
+    });
+
+    const pending = refreshQoderDeviceToken(c, { region: "cn", proxyOptions });
+    await vi.advanceTimersByTimeAsync(30_001);
+    await expect(pending).resolves.toBeNull();
+    expect(upstreamSignal?.aborted).toBe(true);
+
+    releaseLate(jsonResponse({ device_token: "dt-late", refresh_token: "drt-late" }));
+    await Promise.resolve();
+    proxyAwareFetch.mockResolvedValueOnce(jsonResponse({ device_token: "dt-next", refresh_token: "drt-next" }));
+    await expect(refreshQoderDeviceToken(c, { region: "cn", proxyOptions }))
+      .resolves.toMatchObject({ accessToken: "dt-next" });
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(2);
   });
 
   it("routes intl credentials to the intl openapi host", async () => {

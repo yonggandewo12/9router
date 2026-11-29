@@ -24,6 +24,7 @@ import {
 import { refreshCodeartsFromCredentials } from "../shared/codearts/auth.js";
 import { refreshDevecoFromCredentials } from "../shared/deveco/auth.js";
 import { refreshQoderDeviceToken } from "../shared/qoder/refresh.js";
+import { fetchTokenRefresh } from "./tokenRefresh/request.js";
 
 // Re-export all provider refresh functions (preserves public API for all consumers)
 export {
@@ -83,7 +84,7 @@ export function parseVertexSaJson(apiKey) {
 // Cache Vertex tokens keyed by service account email { token, expiresAt }
 const vertexTokenCache = new Map();
 
-export async function refreshVertexToken(saJson, log) {
+export async function refreshVertexToken(saJson, log, proxyOptions = null) {
   const cacheKey = saJson.client_email;
   const cached = vertexTokenCache.get(cacheKey);
 
@@ -105,14 +106,14 @@ export async function refreshVertexToken(saJson, log) {
       .setExpirationTime(now + 3600)
       .sign(privateKey);
 
-    const res = await fetch(OAUTH_ENDPOINTS.google.token, {
+    const res = await fetchTokenRefresh(OAUTH_ENDPOINTS.google.token, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
         assertion: jwt,
       }),
-    });
+    }, proxyOptions);
 
     if (!res.ok) {
       const err = await res.text();
@@ -136,7 +137,7 @@ export async function refreshVertexToken(saJson, log) {
 function vertexRefreshHandler(c, log) {
   const saJson = parseVertexSaJson(c.apiKey);
   if (!saJson) return null;
-  return refreshVertexToken(saJson, log);
+  return refreshVertexToken(saJson, log, connectionProxyOptions(c));
 }
 
 // A refresh POST has to leave by the same egress the chat request uses: a
@@ -150,21 +151,23 @@ function connectionProxyOptions(c) {
     connectionProxyUrl: c?.providerSpecificData?.connectionProxyUrl || "",
     connectionNoProxy: c?.providerSpecificData?.connectionNoProxy || "",
     vercelRelayUrl: c?.providerSpecificData?.vercelRelayUrl || "",
+    proxyPoolId: c?.providerSpecificData?.connectionProxyPoolId || c?.providerSpecificData?.proxyPoolId || null,
+    strictProxy: c?.providerSpecificData?.strictProxy === true,
   };
 }
 
 const REFRESH_HANDLERS = {
-  "gemini-cli": (c, log) => refreshGoogleToken(c.refreshToken, PROVIDERS["gemini-cli"].clientId, PROVIDERS["gemini-cli"].clientSecret, log),
-  antigravity: (c, log) => refreshGoogleToken(c.refreshToken, PROVIDERS.antigravity.clientId, PROVIDERS.antigravity.clientSecret, log),
-  claude: (c, log) => refreshClaudeOAuthToken(c.refreshToken, log),
-  codex: (c, log) => refreshCodexToken(c.refreshToken, log),
-  iflow: (c, log) => refreshIflowToken(c.refreshToken, log),
-  github: (c, log) => refreshGitHubToken(c.refreshToken, log),
-  kiro: (c, log) => refreshKiroToken(c.refreshToken, c.providerSpecificData, log),
-  xai: (c, log) => refreshXaiToken(c.refreshToken, log),
+  "gemini-cli": (c, log) => refreshGoogleToken(c.refreshToken, PROVIDERS["gemini-cli"].clientId, PROVIDERS["gemini-cli"].clientSecret, log, connectionProxyOptions(c)),
+  antigravity: (c, log) => refreshGoogleToken(c.refreshToken, PROVIDERS.antigravity.clientId, PROVIDERS.antigravity.clientSecret, log, connectionProxyOptions(c)),
+  claude: (c, log) => refreshClaudeOAuthToken(c.refreshToken, log, connectionProxyOptions(c)),
+  codex: (c, log) => refreshCodexToken(c.refreshToken, log, connectionProxyOptions(c)),
+  iflow: (c, log) => refreshIflowToken(c.refreshToken, log, connectionProxyOptions(c)),
+  github: (c, log) => refreshGitHubToken(c.refreshToken, log, connectionProxyOptions(c)),
+  kiro: (c, log) => refreshKiroToken(c.refreshToken, c.providerSpecificData, log, connectionProxyOptions(c)),
+  xai: (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
   // Grok CLI shares xAI OAuth client + token endpoint (device-code tokens refresh the same way)
-  "grok-cli": (c, log) => refreshXaiToken(c.refreshToken, log),
-  gcli: (c, log) => refreshXaiToken(c.refreshToken, log),
+  "grok-cli": (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
+  gcli: (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
   "codebuddy-cn": (c, log) => refreshCodebuddyToken(c.refreshToken, log, connectionProxyOptions(c)),
   "codebuddy-intl": (c, log) => refreshCodebuddyIntlToken(c.refreshToken, log, connectionProxyOptions(c)),
   // CodeArts mints a temporary Huawei AK/SK, not a bearer token: the DPoP proof
@@ -173,21 +176,21 @@ const REFRESH_HANDLERS = {
   // mapping chatCore builds for the request path).
   codearts: (c, log) => refreshCodeartsFromCredentials(c, { log, proxyOptions: connectionProxyOptions(c) }),
   deveco: (c, log) => refreshDevecoFromCredentials(c, { log, proxyOptions: connectionProxyOptions(c) }),
-  trae: (c, log) => refreshTraeToken(c.refreshToken, c, log, "trae"),
-  "trae-enterprise": (c, log) => refreshTraeToken(c.refreshToken, c, log, "trae-enterprise"),
-  cline: (c, log) => refreshClineToken(c.refreshToken, log),
+  trae: (c, log) => refreshTraeToken(c.refreshToken, c, log, "trae", connectionProxyOptions(c)),
+  "trae-enterprise": (c, log) => refreshTraeToken(c.refreshToken, c, log, "trae-enterprise", connectionProxyOptions(c)),
+  cline: (c, log) => refreshClineToken(c.refreshToken, log, connectionProxyOptions(c)),
   // ClinePass shares Cline's WorkOS auth endpoints, so the same refresh works.
-  clinepass: (c, log) => refreshClineToken(c.refreshToken, log),
+  clinepass: (c, log) => refreshClineToken(c.refreshToken, log, connectionProxyOptions(c)),
   zed: () => refreshZedToken(),
   windsurf: (c, log) => refreshWindsurfToken(c, log),
   // Kimi Code OAuth (merged into id `kimi`); legacy id still routes here
-  kimi: (c, log) => refreshKimiToken(c.refreshToken, c, log),
-  "kimi-coding": (c, log) => refreshKimiToken(c.refreshToken, c, log),
+  kimi: (c, log) => refreshKimiToken(c.refreshToken, c, log, connectionProxyOptions(c)),
+  "kimi-coding": (c, log) => refreshKimiToken(c.refreshToken, c, log, connectionProxyOptions(c)),
   // MiniMax Code — single-use refresh tokens; the handler dedupes by token
   // value and classifies invalid_grant (docs/minimax-code-proxy-plan.md §2.3)
-  "minimax-code": (c, log) => refreshMiniMaxCodeToken("minimax-code", c.refreshToken, log),
-  "minimax-code-global": (c, log) => refreshMiniMaxCodeToken("minimax-code-global", c.refreshToken, log),
-  nous: (c, log) => refreshNousToken(c.refreshToken, log),
+  "minimax-code": (c, log) => refreshMiniMaxCodeToken("minimax-code", c.refreshToken, log, connectionProxyOptions(c)),
+  "minimax-code-global": (c, log) => refreshMiniMaxCodeToken("minimax-code-global", c.refreshToken, log, connectionProxyOptions(c)),
+  nous: (c, log) => refreshNousToken(c.refreshToken, log, connectionProxyOptions(c)),
   // Qoder device tokens renew on the openapi host (plain JSON, rotates the RT);
   // the refresh POST rides the connection proxy like every other lane.
   qoder: (c, log) => refreshQoderDeviceToken(c, { log, proxyOptions: connectionProxyOptions(c), region: "intl" }),
@@ -206,7 +209,7 @@ export async function getAccessToken(provider, credentials, log) {
 
 async function _getAccessTokenInternal(provider, credentials, log) {
   if (provider === "gemini") {
-    return refreshGoogleToken(credentials.refreshToken, PROVIDERS.gemini.clientId, PROVIDERS.gemini.clientSecret, log);
+    return refreshGoogleToken(credentials.refreshToken, PROVIDERS.gemini.clientId, PROVIDERS.gemini.clientSecret, log, connectionProxyOptions(credentials));
   }
   const handler = REFRESH_HANDLERS[provider];
   if (!handler) {
@@ -219,7 +222,7 @@ async function _getAccessTokenInternal(provider, credentials, log) {
 export async function refreshTokenByProvider(provider, credentials, log) {
   if (!credentials.refreshToken) return null;
   const handler = REFRESH_HANDLERS[provider];
-  return handler ? handler(credentials, log) : refreshAccessToken(provider, credentials.refreshToken, credentials, log);
+  return handler ? handler(credentials, log) : refreshAccessToken(provider, credentials.refreshToken, credentials, log, connectionProxyOptions(credentials));
 }
 
 export function formatProviderCredentials(provider, credentials, log) {
@@ -278,7 +281,8 @@ export async function getAllAccessTokens(userInfo, log) {
     for (const connection of userInfo.connections) {
       if (connection.isActive && connection.provider) {
         const token = await getAccessToken(connection.provider, {
-          refreshToken: connection.refreshToken
+          refreshToken: connection.refreshToken,
+          providerSpecificData: connection.providerSpecificData,
         }, log);
 
         if (token) {

@@ -1,5 +1,6 @@
 // Shared TTS helpers
 import { Buffer } from "node:buffer";
+import { readResponseTextLimited } from "../../utils/fetchTimeout.js";
 
 export const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
 
@@ -17,7 +18,7 @@ export async function responseToBase64(res, defaultFormat = "mp3") {
 }
 
 export async function throwUpstreamError(res) {
-  const text = await res.text().catch(() => "");
+  const text = await readResponseTextLimited(res);
   let msg = `Upstream error (${res.status})`;
   try {
     const parsed = JSON.parse(text);

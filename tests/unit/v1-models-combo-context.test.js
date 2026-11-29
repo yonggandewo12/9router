@@ -31,7 +31,7 @@ async function modelsWithCombo(providerId, modelId, combos) {
       provider === providerId && model === modelId ? syncedLimits : null,
   });
   try {
-    return await buildModelsList(["llm"]);
+    return await buildModelsList(["llm"], { skipDynamicFetch: true });
   } finally {
     setCatalogSource(null);
   }
@@ -86,6 +86,23 @@ describe("/v1/models combo limits", () => {
 // (perplexity-web) kept advertising a catalog the picker had already hidden.
 // Both now go through providerSupportsKind().
 describe("/v1/models provider kind rule", () => {
+  it("skips live catalogs when dynamic fetch is disabled", async () => {
+    db.getProviderConnections.mockResolvedValue([{
+      id: 1,
+      provider: "opencode",
+      isActive: true,
+      providerSpecificData: {},
+    }]);
+    db.getCombos.mockResolvedValue([]);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected live catalog fetch"));
+    try {
+      await buildModelsList(["llm"], { skipDynamicFetch: true });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   const listFor = async (providerId, kindFilter) => {
     db.getProviderConnections.mockResolvedValue([{
       id: 1,
@@ -94,7 +111,7 @@ describe("/v1/models provider kind rule", () => {
       providerSpecificData: {},
     }]);
     db.getCombos.mockResolvedValue([]);
-    return (await buildModelsList(kindFilter)).map((model) => model.id);
+    return (await buildModelsList(kindFilter, { skipDynamicFetch: true })).map((model) => model.id);
   };
 
   it("lists a parked provider's catalog nowhere (serviceKinds: [])", async () => {

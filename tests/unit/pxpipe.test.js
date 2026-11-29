@@ -88,6 +88,37 @@ describe("compressWithPxpipe gates", () => {
     expect(summary.reason).toBe("timeout");
   });
 
+  it("clears the timeout after a fast transform", async () => {
+    vi.useFakeTimers();
+    try {
+      const compressed = { model: "claude-fable-5", messages: [{ role: "user", content: "imaged" }] };
+      await compressWithPxpipe(claudeBody(), {
+        enabled: true, format: "claude", minChars: 1000, timeoutMs: 60_000,
+        transform: appliedTransform(compressed),
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces the budget even when transform blocks the event loop", async () => {
+    const compressed = { model: "claude-fable-5", messages: [{ role: "user", content: "imaged" }] };
+    const transform = () => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+      return Promise.resolve({
+        applied: true,
+        body: new TextEncoder().encode(JSON.stringify(compressed)),
+        info: { compressedChars: 10, imageCount: 1 },
+      });
+    };
+    const { body, summary } = await compressWithPxpipe(claudeBody(), {
+      enabled: true, format: "claude", minChars: 1000, timeoutMs: 10, transform,
+    });
+    expect(body).toBeNull();
+    expect(summary.reason).toBe("timeout");
+  });
+
   it("does not log skipped requests as savings", () => {
     expect(formatPxpipeLog({ applied: false, reason: "below_threshold" })).toBeNull();
     expect(formatPxpipeLog(null)).toBeNull();

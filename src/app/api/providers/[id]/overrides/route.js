@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { getSettings, updateSettings } from "@/lib/localDb";
+import { getSettings } from "@/lib/localDb";
+import { getAdapter } from "@/lib/db/driver.js";
+import { parseJson, stringifyJson } from "@/lib/db/helpers/jsonCol.js";
+import { invalidateSettingsCache } from "@/lib/db/repos/settingsRepo.js";
 import { PROVIDERS } from "open-sse/config/providers.js";
 import { resolveProviderAlias } from "open-sse/services/model.js";
 
@@ -97,11 +100,26 @@ export async function PUT(request, { params }) {
     if (error) {
       return NextResponse.json({ error }, { status: 400 });
     }
-    const current = await readOverrides();
-    const next = { ...current };
-    if (override) next[canonical] = override;
-    else delete next[canonical];
-    await updateSettings({ providerOverrides: next });
+
+    const db = await getAdapter();
+    db.transaction(() => {
+      // Read and merge inside the same transaction as the write. Reading the
+      // whole object before updateSettings() lost concurrent updates to other
+      // provider keys because updateSettings replaces the top-level value.
+      const row = db.get(`SELECT data FROM settings WHERE id = 1`);
+      const current = row ? parseJson(row.data, {}) : {};
+      const currentOverrides = current.providerOverrides && typeof current.providerOverrides === "object" && !Array.isArray(current.providerOverrides)
+        ? current.providerOverrides
+        : {};
+      const nextOverrides = { ...currentOverrides };
+      if (override) nextOverrides[canonical] = override;
+      else delete nextOverrides[canonical];
+      db.run(
+        `INSERT INTO settings(id, data) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
+        [stringifyJson({ ...current, providerOverrides: nextOverrides })],
+      );
+    });
+    invalidateSettingsCache();
     return NextResponse.json({ headers: override?.headers || {} });
   } catch (error) {
     console.log("Error saving provider overrides:", error);

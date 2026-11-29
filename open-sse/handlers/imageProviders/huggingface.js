@@ -8,7 +8,7 @@
 //
 // The legacy `api-inference.huggingface.co` host is gone (DNS ENOTFOUND) and is
 // deliberately not referenced anywhere here.
-import { nowSec, urlToBase64 } from "./_base.js";
+import { nowSec, urlToBase64, readMediaLimited } from "./_base.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 
 const imageConfig = () => PROVIDER_MEDIA["huggingface"]?.imageConfig || {};
@@ -33,11 +33,11 @@ function customBaseUrl(creds) {
 
 // The router's image-to-image payload wants raw base64 — not a data URL, not a URL.
 // Accept every shape our own callers use (data URL, bare base64, remote URL, array).
-async function sourceImage(body) {
+async function sourceImage(body, context) {
   const raw = body?.image || (Array.isArray(body?.images) ? body.images[0] : null);
   if (typeof raw !== "string" || !raw.trim()) return null;
   const value = raw.trim();
-  if (/^https?:\/\//i.test(value)) return await urlToBase64(value);
+  if (/^https?:\/\//i.test(value)) return await urlToBase64(value, context?.proxyOptions, context?.signal);
   const match = /^data:image\/[^;]+;base64,(.+)$/i.exec(value);
   return match ? match[1] : value;
 }
@@ -70,12 +70,12 @@ export default {
     if (key) headers["Authorization"] = `Bearer ${key}`;
     return headers;
   },
-  buildBody: async (model, body) => {
+  buildBody: async (model, body, context) => {
     const entry = lookup(model);
     const task = mappingTask(entry || "");
 
     if (task === "image-to-image") {
-      const image = await sourceImage(body);
+      const image = await sourceImage(body, context);
       if (!image) {
         throw new Error(
           `HuggingFace: model "${model}" requires a source image. ` +
@@ -90,7 +90,7 @@ export default {
   },
   // HF returns raw image bytes — convert to b64_json
   async parseResponse(response) {
-    const buf = await response.arrayBuffer();
+    const buf = await readMediaLimited(response);
     const base64 = Buffer.from(buf).toString("base64");
     return { created: nowSec(), data: [{ b64_json: base64 }] };
   },

@@ -4,6 +4,28 @@ const fs = require("fs");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 
+const DEFAULT_H2C_BODY_TIMEOUT_MS = 30000;
+const DEFAULT_PROXY_CLIENT_MAX_BODY_SIZE = "128mb";
+
+// Keep the pre-auth h2c downgrade consistent with next.config.mjs. Parse here
+// rather than importing the ESM config: the standalone custom server is CJS.
+function parseByteSize(value, fallback) {
+  const match = String(value || "").trim().match(/^(\d+)\s*(b|kb|mb|gb)?$/i);
+  if (!match) return fallback;
+  const multiplier = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3 }[(match[2] || "b").toLowerCase()];
+  const bytes = Number(match[1]) * multiplier;
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : fallback;
+}
+
+const H2C_BODY_LIMIT_BYTES = parseByteSize(
+  process.env.NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE || DEFAULT_PROXY_CLIENT_MAX_BODY_SIZE,
+  128 * 1024 * 1024
+);
+const configuredBodyTimeout = Number(process.env.NINEROUTER_H2C_BODY_TIMEOUT_MS);
+const H2C_BODY_TIMEOUT_MS = Number.isFinite(configuredBodyTimeout) && configuredBodyTimeout > 0
+  ? configuredBodyTimeout
+  : DEFAULT_H2C_BODY_TIMEOUT_MS;
+
 const origCreate = http.createServer.bind(http);
 
 // Per-process secret proving x-9r-real-ip was stamped below rather than sent by the client.
@@ -85,17 +107,55 @@ http.createServer = (...args) => {
     }
 
     const contentLength = Number(req.headers["content-length"] || 0);
-    if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
+    if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength > H2C_BODY_LIMIT_BYTES) {
       socket.destroy();
       return true;
     }
-    const chunks = [head];
+    if (head.length > H2C_BODY_LIMIT_BYTES) {
+      socket.destroy();
+      return true;
+    }
+
+    let chunks = [head];
     let received = head.length;
+    let settled = false;
+    let bodyTimer = null;
+
+    const releaseBody = () => {
+      socket.off("data", readBody);
+      socket.off("close", onClose);
+      socket.off("error", onError);
+      if (bodyTimer) clearTimeout(bodyTimer);
+      bodyTimer = null;
+      // Drop references before invoking application code (which may stream for
+      // a long time), and on every abort/disconnect path.
+      if (chunks) chunks.length = 0;
+      chunks = null;
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      releaseBody();
+    };
+    const onError = () => {
+      // Node closes a socket after an error; release the buffered body now.
+      onClose();
+    };
+    const abortBody = () => {
+      if (settled) return;
+      settled = true;
+      releaseBody();
+      socket.destroy();
+    };
     const serve = () => {
+      if (settled) return;
+      settled = true;
       // Replay the upgraded request through the existing HTTP/1.1 handler.
+      const body = received ? Buffer.concat(chunks, received).subarray(0, contentLength) : null;
+      releaseBody();
       const replay = new http.IncomingMessage(socket);
       Object.assign(replay, { method: req.method, url: req.url, headers: req.headers, complete: true });
-      if (received) replay.push(Buffer.concat(chunks, received).subarray(0, contentLength));
+      if (body) replay.push(body);
       replay.push(null);
       const res = new http.ServerResponse(replay);
       res.shouldKeepAlive = false;
@@ -106,15 +166,23 @@ http.createServer = (...args) => {
         socket.destroy();
       });
     };
+    const readBody = (chunk) => {
+      if (settled) return;
+      chunks.push(chunk);
+      received += chunk.length;
+      if (received > H2C_BODY_LIMIT_BYTES) {
+        abortBody();
+        return;
+      }
+      if (received >= contentLength) serve();
+    };
+
     if (received >= contentLength) serve();
     else {
-      socket.on("data", function readBody(chunk) {
-        chunks.push(chunk);
-        received += chunk.length;
-        if (received < contentLength) return;
-        socket.off("data", readBody);
-        serve();
-      });
+      socket.on("data", readBody);
+      socket.once("close", onClose);
+      socket.once("error", onError);
+      bodyTimer = setTimeout(abortBody, H2C_BODY_TIMEOUT_MS);
       socket.resume();
     }
     delete req.headers.upgrade;

@@ -6,7 +6,7 @@ const DEFAULT_VOICE = "default";
 const KNOWN_PHONON_VOICES = new Set(["default", "zoey", "easton", "freya"]);
 
 export default {
-  async synthesize(text, model, credentials, responseFormat = "mp3") {
+  async synthesize(text, model, credentials, responseFormat = "mp3", { fetchImpl = fetch } = {}) {
     const rawHost = resolveOllamaLocalHost(credentials);
     const host = String(rawHost)
       .replace(/\/+$/, "")
@@ -54,7 +54,7 @@ export default {
 
     let res;
     try {
-      res = await fetch(`${host}/v1/audio/speech`, {
+      res = await fetchImpl(`${host}/v1/audio/speech`, {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
@@ -62,9 +62,10 @@ export default {
 
       // If requested phonon model 404s, discover installed phonon tags or fallback
       if (!res.ok && res.status === 404 && ttsModel.startsWith("phonon")) {
+        try { await res.body?.cancel?.(); } catch { /* noop */ }
         let altModel = null;
         try {
-          const tagsRes = await fetch(`${host}/api/tags`).catch(() => null);
+          const tagsRes = await fetchImpl(`${host}/api/tags`).catch(() => null);
           if (tagsRes && tagsRes.ok) {
             const data = await tagsRes.json().catch(() => ({}));
             const installedModels = (data.models || []).map((m) => m.name || m.model).filter(Boolean);
@@ -78,7 +79,7 @@ export default {
         }
 
         if (altModel) {
-          const retryModelRes = await fetch(`${host}/v1/audio/speech`, {
+          const retryModelRes = await fetchImpl(`${host}/v1/audio/speech`, {
             method: "POST",
             headers,
             body: JSON.stringify({ ...payload, model: altModel }),
@@ -96,11 +97,13 @@ export default {
       if (!res.ok && res.status === 400 && voice !== DEFAULT_VOICE) {
         const errText = await res.clone().text().catch(() => "");
         if (errText.includes("voice") && errText.includes("not found")) {
-          const retryVoiceRes = await fetch(`${host}/v1/audio/speech`, {
+          try { await res.body?.cancel?.(); } catch { /* noop */ }
+          const retryVoiceRes = await fetchImpl(`${host}/v1/audio/speech`, {
             method: "POST",
             headers,
             body: JSON.stringify({ ...payload, model: ttsModel, voice: DEFAULT_VOICE }),
           });
+          res = retryVoiceRes;
           if (retryVoiceRes.ok) {
             return responseToBase64(retryVoiceRes, responseFormat || "wav");
           }

@@ -122,6 +122,7 @@ describe("Nous route wiring (API key + OAuth)", () => {
     const paymentRequired = await validateProvider(makeValidationRequest());
     expect(await paymentRequired.json()).toEqual({
       valid: false,
+      inconclusive: true,
       error: "Unable to verify API key (Nous returned 402)",
     });
   });

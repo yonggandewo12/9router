@@ -19,6 +19,7 @@
 // same address to hex form ("::ffff:7f00:1") — a mismatch, not an oversight.
 
 import dns from "node:dns";
+import { Agent } from "undici";
 
 const BLOCKED_HOSTNAMES = new Set(["localhost", "ip6-localhost", "ip6-loopback"]);
 const BLOCKED_SUFFIXES = [".internal", ".local", ".localhost"];
@@ -177,39 +178,165 @@ export async function assertPublicUrlResolved(rawUrl) {
   // Already a literal IPv4/IPv6 address — isBlockedHost above already covered it,
   // no DNS lookup applies (and dns.lookup would just echo it back anyway).
   const bracketless = host.replace(/^\[|\]$/g, "");
-  if (ipv4ToInt(bracketless) !== null || bracketless.includes(":")) return;
+  if (ipv4ToInt(bracketless) !== null || bracketless.includes(":")) return null;
 
   let addresses;
   try {
     addresses = await dns.promises.lookup(host, { all: true, verbatim: true });
-  } catch {
-    // Resolution failure isn't an SSRF signal by itself — let the subsequent
-    // fetch() fail with its own (clearer) network error.
-    return;
+  } catch (error) {
+    throw new Error("Blocked URL: hostname resolution failed", { cause: error });
   }
+  if (!addresses.length) throw new Error("Blocked URL: hostname resolution failed");
   for (const { address, family } of addresses) {
     if (family === 4 ? isBlockedIpv4(address) : isBlockedIpv6Groups(parseIPv6ToGroups(address) || [])) {
       throw new Error("Blocked URL: hostname resolves to an internal host");
     }
   }
+  return { hostname: host, addresses };
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const REDIRECT_BODY_HEADERS = [
+  "content-length", "content-type", "content-encoding", "content-language", "content-location",
+];
+const CROSS_ORIGIN_SENSITIVE_HEADERS = ["authorization", "cookie", "proxy-authorization"];
+
+function isReplayableBody(body) {
+  if (body === undefined || body === null) return true;
+  if (typeof body === "string" || body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return true;
+  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return true;
+  if (typeof Blob !== "undefined" && body instanceof Blob) return true;
+  if (typeof FormData !== "undefined" && body instanceof FormData) return true;
+  // ReadableStream and Node streams are single-use. Some other body types are
+  // also one-shot iterators, so only known replayable values may be reused.
+  return false;
+}
+
+function buildRedirectInit(currentUrl, nextUrl, status, init) {
+  const nextInit = { ...init };
+  if (new URL(currentUrl).origin !== new URL(nextUrl).origin) {
+    const headers = new Headers(init.headers);
+    for (const name of CROSS_ORIGIN_SENSITIVE_HEADERS) headers.delete(name);
+    nextInit.headers = headers;
+  }
+
+  if (status === 301 || status === 302 || status === 303) {
+    nextInit.method = "GET";
+    delete nextInit.body;
+    const headers = new Headers(nextInit.headers);
+    for (const name of REDIRECT_BODY_HEADERS) headers.delete(name);
+    nextInit.headers = headers;
+  }
+  return nextInit;
+}
+
+function createPinnedTransport(validation) {
+  if (!validation) return { dispatcher: null, close: () => {} };
+  const lookup = (hostname, options, callback) => {
+    if (normalizeHost(hostname) !== validation.hostname) {
+      callback(new Error("Blocked URL: unexpected DNS host"));
+      return;
+    }
+    const family = typeof options === "number" ? options : options?.family;
+    const candidates = validation.addresses.filter((entry) => !family || entry.family === family);
+    if (!candidates.length) {
+      callback(new Error("Blocked URL: no validated address for requested family"));
+      return;
+    }
+    if (typeof options === "object" && options.all) {
+      callback(null, candidates.map(({ address, family: entryFamily }) => ({ address, family: entryFamily })));
+      return;
+    }
+    callback(null, candidates[0].address, candidates[0].family);
+  };
+  const agent = new Agent({ connect: { lookup } });
+  return {
+    dispatcher: agent,
+    close: () => { agent.close().catch(() => {}); },
+  };
+}
+
+function withTransportCleanup(response, close) {
+  if (!response.body || typeof response.body.getReader !== "function") {
+    close();
+    return response;
+  }
+  const reader = response.body.getReader();
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { reader.releaseLock(); } catch { /* already released */ }
+    close();
+  };
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          cleanup();
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        cleanup();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      try { await reader.cancel(reason); } finally { cleanup(); }
+    },
+  });
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 // fetch() with SSRF-safe manual redirect handling: each hop's target is
-// re-validated through assertPublicUrlResolved before being followed, so a
-// validated public URL can't 30x its way to an internal target. Bounded to
-// maxRedirects hops (fetch's own default following behavior has no bound
-// relevant here since we never let it auto-follow).
-export async function fetchPublic(url, init = {}, { maxRedirects = 5 } = {}) {
-  await assertPublicUrlResolved(url);
+// re-validated through assertPublicUrlResolved before being followed, and direct
+// connections pin the validated DNS answer so a second lookup cannot rebind to
+// an internal address. Bounded to maxRedirects hops.
+export async function fetchPublic(url, init = {}, { maxRedirects = 5, fetchImpl = fetch } = {}) {
+  let validation = await assertPublicUrlResolved(url);
   let currentUrl = url;
+  let currentInit = init;
   for (let hop = 0; ; hop++) {
-    const res = await fetch(currentUrl, { ...init, redirect: "manual" });
-    const isRedirect = res.status >= 300 && res.status < 400;
-    const location = isRedirect ? res.headers.get("location") : null;
+    const transport = createPinnedTransport(validation);
+    let res;
+    try {
+      res = await fetchImpl(currentUrl, {
+        ...currentInit,
+        redirect: "manual",
+        ...(transport.dispatcher ? { dispatcher: transport.dispatcher } : {}),
+      });
+    } catch (error) {
+      transport.close();
+      throw error;
+    }
+    res = withTransportCleanup(res, transport.close);
+    const location = REDIRECT_STATUSES.has(res.status) ? res.headers.get("location") : null;
     if (!location) return res;
-    if (hop >= maxRedirects) throw new Error("Blocked URL: too many redirects");
+    if (hop >= maxRedirects) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error("Blocked URL: too many redirects");
+    }
     const nextUrl = new URL(location, currentUrl).toString();
-    await assertPublicUrlResolved(nextUrl);
+    try {
+      validation = await assertPublicUrlResolved(nextUrl);
+    } catch (error) {
+      await res.body?.cancel?.().catch(() => {});
+      throw error;
+    }
+    if ((res.status === 307 || res.status === 308) && !isReplayableBody(currentInit.body)) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`Blocked URL: cannot replay request body across HTTP ${res.status} redirect`);
+    }
+    const nextInit = buildRedirectInit(currentUrl, nextUrl, res.status, currentInit);
+    await res.body?.cancel?.().catch(() => {});
     currentUrl = nextUrl;
+    currentInit = nextInit;
   }
 }

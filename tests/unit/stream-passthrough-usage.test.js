@@ -45,7 +45,10 @@ async function runPassthrough(frames, options = {}) {
   })();
 
   for (const frame of frames) await writer.write(encoder.encode(frame));
-  await writer.close();
+  // A terminal frame terminates the transform, which also closes its writable side.
+  await writer.close().catch((error) => {
+    if (!String(error?.message).includes("WritableStream is closed")) throw error;
+  });
   const raw = await collected;
 
   return {

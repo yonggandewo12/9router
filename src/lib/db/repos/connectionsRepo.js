@@ -267,7 +267,7 @@ export async function createProviderConnection(data) {
 }
 
 // Critical: OAuth refresh token race — atomic merge inside transaction
-export async function updateProviderConnection(id, data) {
+export async function updateProviderConnection(id, data, options = {}) {
   const db = await getAdapter();
   let result;
   db.transaction(() => {
@@ -276,6 +276,27 @@ export async function updateProviderConnection(id, data) {
     const existing = rowToConn(row);
     const normalized = resetHealthStateOnActivation(existing, data);
     const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
+
+    const hasProviderSpecificDataOptions =
+      options.mergeProviderSpecificData !== undefined || options.deleteProviderSpecificData !== undefined;
+    if (hasProviderSpecificDataOptions) {
+      const current = existing.providerSpecificData;
+      const providerSpecificData = current && typeof current === "object" && !Array.isArray(current)
+        ? { ...current }
+        : {};
+      if (options.mergeProviderSpecificData && typeof options.mergeProviderSpecificData === "object") {
+        const patch = typeof options.restoreProviderSpecificData === "function"
+          ? options.restoreProviderSpecificData(current, options.mergeProviderSpecificData)
+          : options.mergeProviderSpecificData;
+        Object.assign(providerSpecificData, patch);
+      }
+      const deletes = Array.isArray(options.deleteProviderSpecificData)
+        ? options.deleteProviderSpecificData
+        : options.deleteProviderSpecificData == null ? [] : [options.deleteProviderSpecificData];
+      for (const key of deletes) delete providerSpecificData[key];
+      merged.providerSpecificData = providerSpecificData;
+    }
+
     upsert(db, merged);
     if (data.priority !== undefined) reorderInTx(db, existing.provider);
     result = merged;

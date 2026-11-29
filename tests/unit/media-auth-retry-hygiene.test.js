@@ -23,6 +23,7 @@ vi.mock("@/lib/usageDb.js", () => ({
 
 const { handleImageGenerationCore } = await import("../../open-sse/handlers/imageGenerationCore.js");
 const { handleEmbeddingsCore } = await import("../../open-sse/handlers/embeddingsCore.js");
+const { refreshWithRetry } = await import("../../open-sse/services/tokenRefresh.js");
 
 const originalFetch = global.fetch;
 
@@ -37,6 +38,7 @@ function unauthorized() {
 }
 
 beforeEach(() => {
+  vi.clearAllMocks();
   global.fetch = vi.fn();
 });
 
@@ -67,6 +69,51 @@ describe("media lane auth retry", () => {
     expect(vi.mocked(global.fetch).mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
     expect(global.fetch.mock.calls[1][1].signal).toBeInstanceOf(AbortSignal);
     expect(cancel).toHaveBeenCalled();
+  });
+
+  it.each([
+    ["image", handleImageGenerationCore, {
+      body: { prompt: "a cat", model: "dall-e-3" },
+      modelInfo: { provider: "openai", model: "dall-e-3" },
+    }, new Response(JSON.stringify({ data: [{ b64_json: "aGVsbG8=" }] }))],
+    ["embeddings", handleEmbeddingsCore, {
+      body: { input: "hello", model: "text-embedding-ada-002" },
+      modelInfo: { provider: "openai", model: "text-embedding-ada-002" },
+    }, new Response(JSON.stringify({ object: "list", data: [{ object: "embedding", index: 0, embedding: [0.1] }] }))],
+  ])("cancels the old %s 401 body before a pending refresh and only once", async (_lane, handler, request, retryResponse) => {
+    const { response: first, cancel } = unauthorized();
+    const events = [];
+    let releaseRefresh;
+    const refreshPending = new Promise((resolve) => { releaseRefresh = resolve; });
+    refreshWithRetry.mockImplementationOnce(() => {
+      events.push("refresh");
+      return refreshPending;
+    });
+    cancel.mockImplementationOnce(async () => { events.push("cancel"); });
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(first)
+      .mockImplementationOnce(async () => {
+        events.push("retry");
+        return retryResponse;
+      });
+
+    const pending = handler({
+      ...request,
+      credentials: { apiKey: "sk-old", accessToken: "at-old", refreshToken: "rt" },
+      log: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    });
+    try {
+      await vi.waitFor(() => expect(refreshWithRetry).toHaveBeenCalled());
+      expect(events).toEqual(["cancel", "refresh"]);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseRefresh({ accessToken: "at-new", apiKey: "at-new" });
+      await pending;
+    }
+
+    expect(events).toEqual(["cancel", "refresh", "retry"]);
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it("retries embeddings with a bounded signal and releases the 401 socket", async () => {

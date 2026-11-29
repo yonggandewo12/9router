@@ -28,7 +28,7 @@ async function run(sse) {
     return out;
   })();
   await writer.write(new TextEncoder().encode(sse));
-  await writer.close();
+  await writer.close().catch(() => { /* terminal sentinel already closed the transform */ });
   return readPromise;
 }
 

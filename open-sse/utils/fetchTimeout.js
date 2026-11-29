@@ -1,4 +1,4 @@
-import { FETCH_CONNECT_TIMEOUT_MS } from "../config/runtimeConfig.js";
+import { FETCH_CONNECT_TIMEOUT_MS, UPSTREAM_ERROR_BODY_MAX_BYTES } from "../config/runtimeConfig.js";
 
 /**
  * Abort guard for the wait on response HEADERS.
@@ -35,13 +35,68 @@ export function connectTimeoutGuard(signal = null, timeoutMs = FETCH_CONNECT_TIM
   };
 }
 
+export function hasConfiguredProxy(proxyOptions) {
+  if (!proxyOptions) return false;
+  if (proxyOptions.source) {
+    return !["none", "error"].includes(proxyOptions.source) || proxyOptions.strictProxy === true;
+  }
+  return Boolean(
+    proxyOptions.vercelRelayUrl
+    || proxyOptions.proxyPoolId
+    || proxyOptions.enabled === true
+    || proxyOptions.connectionProxyEnabled === true
+    || proxyOptions.url
+    || proxyOptions.connectionProxyUrl
+    || proxyOptions.strictProxy === true
+  );
+}
+
+export async function readResponseTextLimited(response, maxBytes = UPSTREAM_ERROR_BODY_MAX_BYTES) {
+  if (!response?.body || typeof response.body.getReader !== "function") {
+    return String((await response?.text?.()) || "");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let received = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+      const previous = received - value.byteLength;
+      if (received > maxBytes) {
+        const remaining = Math.max(0, maxBytes - previous);
+        if (remaining) text += decoder.decode(value.subarray(0, remaining), { stream: true });
+        truncated = true;
+        try { await reader.cancel(); } catch { /* noop */ }
+        break;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    if (!truncated) text += decoder.decode();
+  } catch {
+    // Error-body inspection is best-effort; preserve the prefix already read.
+  } finally {
+    try { reader.releaseLock(); } catch { /* noop */ }
+  }
+  return truncated ? `${text}\n[upstream error body truncated]` : text;
+}
+
 /**
  * fetch() bounded to the wait for response headers. See connectTimeoutGuard.
  */
-export async function fetchWithConnectTimeout(url, init = {}, timeoutMs = FETCH_CONNECT_TIMEOUT_MS) {
+export async function fetchWithConnectTimeout(url, init = {}, timeoutMs = FETCH_CONNECT_TIMEOUT_MS, proxyOptions = null) {
   const guard = connectTimeoutGuard(init.signal, timeoutMs);
+  const requestInit = { ...init, signal: guard.signal };
   try {
-    return await fetch(url, { ...init, signal: guard.signal });
+    if (hasConfiguredProxy(proxyOptions)) {
+      const { proxyAwareFetch } = await import("../utils/proxyFetch.js");
+      return await proxyAwareFetch(url, requestInit, proxyOptions);
+    }
+    return await fetch(url, requestInit);
   } catch (error) {
     throw guard.settleError(error);
   } finally {

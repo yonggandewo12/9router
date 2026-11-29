@@ -62,7 +62,7 @@ const PASSTHROUGH_FIELDS = [
 ];
 
 export default {
-  async synthesize(text, model, credentials, responseFormat, { language, options } = {}) {
+  async synthesize(text, model, credentials, responseFormat, { language, options, fetchImpl = fetch } = {}) {
     if (!credentials?.apiKey) throw new Error("ElevenLabs API key required");
     let modelId = "eleven_flash_v2_5";
     let voiceId = model;
@@ -84,7 +84,7 @@ export default {
     }
 
     const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${out.param}`;
-    const res = await fetch(url, {
+    const res = await fetchImpl(url, {
       method: "POST",
       headers: { "xi-api-key": credentials.apiKey, "Content-Type": "application/json" },
       body: JSON.stringify(body),
