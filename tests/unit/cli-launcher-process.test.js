@@ -32,8 +32,20 @@ describe("launcher PID record", () => {
 
   it("round-trips a record and creates the data dir", () => {
     const record = { cliPid: 111, serverPid: 222, port: 20128, exe: EXE };
-    lp.writePidRecord(file, record);
+    lp.writePidRecord(file, record, { startToken: () => "" });
     expect(lp.readPidRecord(file)).toEqual({ ...record, cliStartToken: "", serverStartToken: "", cliPath: "", serverPath: "" });
+  });
+
+  it("derives the start tokens of the recorded PIDs", () => {
+    const record = { cliPid: 111, serverPid: 222, port: 20128, exe: EXE };
+    lp.writePidRecord(file, record, { startToken: (pid) => `start-${pid}` });
+    expect(lp.readPidRecord(file)).toEqual({ ...record, cliStartToken: "start-111", serverStartToken: "start-222", cliPath: "", serverPath: "" });
+  });
+
+  it("keeps explicit start tokens instead of re-deriving them", () => {
+    const record = { cliPid: 111, serverPid: 222, port: 20128, exe: EXE, cliStartToken: "cli-token", serverStartToken: "server-token" };
+    lp.writePidRecord(file, record, { startToken: () => "should-not-be-used" });
+    expect(lp.readPidRecord(file)).toEqual({ ...record, cliStartToken: "cli-token", serverStartToken: "server-token", cliPath: "", serverPath: "" });
   });
 
   it("returns null when the record is missing", () => {

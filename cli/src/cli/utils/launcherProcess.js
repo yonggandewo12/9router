@@ -80,11 +80,11 @@ function commandHasExactPath(command, expectedPath) {
   return new RegExp(`^${normalizedPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, flags).test(normalizedScript);
 }
 
-function writePidRecord(file, record) {
+function writePidRecord(file, record, { startToken = processStartToken } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  const cliStartToken = record.cliStartToken ?? processStartToken(record.cliPid);
-  const serverStartToken = record.serverPid ? (record.serverStartToken ?? processStartToken(record.serverPid)) : "";
+  const cliStartToken = record.cliStartToken ?? startToken(record.cliPid);
+  const serverStartToken = record.serverPid ? (record.serverStartToken ?? startToken(record.serverPid)) : "";
   fs.writeFileSync(tmp, JSON.stringify({ ...record, cliStartToken, serverStartToken }));
   fs.renameSync(tmp, file);
 }
