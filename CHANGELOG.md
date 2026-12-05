@@ -1,4 +1,4 @@
-# Unreleased
+# v0.6.42 (2026-12-05)
 
 Per-endpoint TLS policy for compatible nodes, plus a cross-platform review pass over the CLI, the MITM manager and the outbound proxy.
 
