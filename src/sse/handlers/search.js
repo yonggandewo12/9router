@@ -15,6 +15,7 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo.js";
 import { getKeyAccessContext, enforceKeyAccessProvider } from "../services/keyAccess.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 
 /**
  * Handle web search request for the SSE/Next.js server.
@@ -202,9 +203,11 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
     log.info("AUTH", `\x1b[32mUsing ${providerId} account: ${credentials.connectionName}\x1b[0m`);
 
     const refreshedCredentials = await checkAndRefreshToken(providerId, credentials);
-    const proxyOptions = await resolveConnectionProxyConfig(
+    const resolvedProxy = await resolveConnectionProxyConfig(
       refreshedCredentials._connection?.providerSpecificData || refreshedCredentials.providerSpecificData || {}
     );
+    // Endpoint TLS is a compatible-node feature; other providers never get it.
+    const proxyOptions = { ...resolvedProxy, ...tlsPolicyForProvider(providerId, resolvedProxy) };
 
     const result = await handleSearchCore({
       body: coreBody,

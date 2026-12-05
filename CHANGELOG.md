@@ -1,3 +1,30 @@
+# Unreleased
+
+Endpoint TLS hardening: the policy is now scoped to compatible nodes, and only certificates are ever stored.
+
+## Fixes
+
+### Endpoint TLS policy scope
+
+- **The policy applied to any provider.** `tlsInsecure`/`tlsCa` were honoured wherever they appeared in `providerSpecificData`, so a stray field on an official OAuth connection turned certificate verification off for it — and the bulk-import routes wrote `providerSpecificData` straight into the database without validation. The fields are now dropped at the single connection write path (`connToRow`) for every provider that is not an openai/anthropic-compatible or custom-embedding node, and each runtime read point repeats the rule: chat, credentials, token refresh, connection test, usage, antigravity quota, the OAuth callback, the seven media/search lanes (video, TTS, image generation, web fetch, STT, embeddings, search) and the official-provider catalog resolvers. (`src/lib/db/repos/connectionsRepo.js`, `src/lib/network/tlsConfig.js`, `open-sse/handlers/chatCore.js`, `src/sse/services/auth.js`, `open-sse/services/tokenRefresh.js`, `src/sse/handlers/*`, `src/app/api/**`)
+- **`STRICT_SSL` could be talked out of verification by a node setting.** The global "never accept an unverified certificate" switch now wins over a per-endpoint skip-verification flag; it previously only suppressed the automatic cert-error downgrade. (`open-sse/utils/tlsTrust.js`)
+
+### Certificate handling
+
+- **A pasted private key was stored and echoed back.** The CA input kept the whole PEM, so a file containing a certificate plus `PRIVATE KEY` was persisted verbatim and returned by `GET /api/provider-nodes`. Only certificate blocks are stored now; node rows are re-reduced on the way in, so a restored database is cleaned too. (`src/lib/network/tlsConfig.js`, `src/lib/db/repos/nodesRepo.js`)
+- **A malformed CA took every request to that endpoint down.** The trust bundle handed the raw string to the TLS stack and undici threw while building the agent. It now takes certificate blocks only and falls back to the system trust set when none parse. (`open-sse/utils/tlsTrust.js`)
+
+### Hygiene
+
+- The clipboard temp file is created `0600` (it holds an API key); `.desktop` Exec arguments escape the characters the spec reserves and double `%`; a relative `XDG_*` path is ignored per spec; `waitForExit` keeps sleeping while a foreign process returns `EPERM`. (`cli/**`)
+
+### Tests
+
+- `tls-policy-scope.test.js`: certificate-only storage, provider scoping, malformed CA ignored, `STRICT_SSL` override, and a drift guard pinning the policy prefixes to the provider constants.
+- `tls-policy-write-gate.test.js`: runs against a real temporary database — a compatible node keeps the policy, an official provider is stripped, and the policy travels from the stored row through credentials into the chat request options. Mutation testing showed both the write gate and that path were previously unguarded.
+
+---
+
 # v0.6.42 (2026-12-05)
 
 Per-endpoint TLS policy for compatible nodes, plus a cross-platform review pass over the CLI, the MITM manager and the outbound proxy.

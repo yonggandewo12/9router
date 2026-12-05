@@ -12,6 +12,7 @@ import { AI_PROVIDERS } from "@/shared/constants/providers";
 import * as log from "../utils/logger.js";
 import { checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 
 // Providers requiring credentials for STT
 const CREDENTIALED_PROVIDERS = new Set(
@@ -104,9 +105,11 @@ export async function handleStt(request) {
     try {
       const isCodex = provider === "codex";
       if (isCodex) credentials = await checkAndRefreshToken(provider, credentials);
-      const proxyOptions = await resolveConnectionProxyConfig(
+      const resolvedProxy = await resolveConnectionProxyConfig(
         credentials._connection?.providerSpecificData || credentials.providerSpecificData || {}
       );
+      // Endpoint TLS is a compatible-node feature; other providers never get it.
+      const proxyOptions = { ...resolvedProxy, ...tlsPolicyForProvider(provider, resolvedProxy) };
       const args = { provider, model, formData, credentials, sttConfig: AI_PROVIDERS[provider]?.sttConfig, transport: modelTransport, signal: request.signal, proxyOptions };
       result = await handleSttCore(args);
       if (isCodex && result.status === 401 && credentials.refreshToken && !request.signal.aborted) {

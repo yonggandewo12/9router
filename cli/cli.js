@@ -406,7 +406,10 @@ function waitForExit(pid, timeoutMs) {
       // Returning true there declared the daemon exited, so a restart bound the
       // port while the old process was still running. launcherTargetAlive below
       // already treats it correctly.
-      if (err && err.code === "EPERM") continue;
+      if (err && err.code === "EPERM") {
+        sleepSync(100);
+        continue;
+      }
       return true;
     }
     sleepSync(100);

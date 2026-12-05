@@ -3,6 +3,7 @@ import { getCombos, createCombo, getProviderConnections } from "@/lib/localDb";
 import { buildPresetItems, PRESET_SOURCES } from "@/lib/comboPresets";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 
 export const dynamic = "force-dynamic";
 
@@ -17,7 +18,9 @@ async function fetchCursorLiveModels() {
       (c) => c.provider === "cursor" && c.isActive !== false
     );
     if (!conn) return null;
-    const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
+    const resolvedProxy = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
+    // Endpoint TLS is a compatible-node feature; the Cursor catalog is not one.
+    const proxyOptions = { ...resolvedProxy, ...tlsPolicyForProvider("cursor", resolvedProxy) };
     const result = await resolveCursorModels({
       accessToken: conn.accessToken,
       providerSpecificData: conn.providerSpecificData || {},

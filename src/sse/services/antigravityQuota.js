@@ -243,8 +243,6 @@ async function _doRefresh(connectionId, accessToken, providerSpecificData, now) 
       connectionProxyUrl: proxyCfg.connectionProxyUrl || "",
       connectionNoProxy: proxyCfg.connectionNoProxy || "",
       vercelRelayUrl: proxyCfg.vercelRelayUrl || "",
-      tlsCa: proxyCfg.tlsCa || "",
-      tlsInsecure: proxyCfg.tlsInsecure === true,
       strictProxy: proxyCfg.strictProxy === true,
     };
 

@@ -6,6 +6,7 @@ import { getUsageForProvider } from "open-sse/services/usage.js";
 import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
 import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
 
@@ -166,8 +167,8 @@ export async function GET(request, { params }) {
       connectionProxyUrl: proxyConfig.connectionProxyUrl || "",
       connectionNoProxy: proxyConfig.connectionNoProxy || "",
       vercelRelayUrl: proxyConfig.vercelRelayUrl || "",
-      tlsCa: proxyConfig.tlsCa || "",
-      tlsInsecure: proxyConfig.tlsInsecure === true,
+      // Endpoint TLS is a compatible-node feature; official providers never get it.
+      ...tlsPolicyForProvider(connection.provider, proxyConfig),
       strictProxy: false,
     };
 

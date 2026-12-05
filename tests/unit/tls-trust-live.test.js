@@ -117,11 +117,24 @@ describe.skipIf(!hasOpenssl)("live per-endpoint TLS handshake", () => {
   });
 
   it("skips verification only when asked to", async () => {
+    // STRICT_SSL only for the untrusted case: it suppresses the legacy
+    // "cert error -> retry insecure" downgrade, so an endpoint we do NOT trust
+    // really fails. It is cleared again before the explicit skip, because the
+    // global strict switch now refuses skip-verification too.
     process.env.STRICT_SSL = "true";
     try {
       await expect(probe({}, urlB)).rejects.toThrow();
-      const res = await probe({ tlsInsecure: true }, urlB);
-      expect(res.status).toBe(200);
+    } finally {
+      delete process.env.STRICT_SSL;
+    }
+    const res = await probe({ tlsInsecure: true }, urlB);
+    expect(res.status).toBe(200);
+  });
+
+  it("refuses skip-verification while STRICT_SSL is on", async () => {
+    process.env.STRICT_SSL = "1";
+    try {
+      await expect(probe({ tlsInsecure: true }, urlB)).rejects.toThrow();
     } finally {
       delete process.env.STRICT_SSL;
     }

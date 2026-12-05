@@ -9,6 +9,13 @@ const APP_LABEL = "com.9router.autostart";
 // launchd parses this file as XML. A node path containing & or < (a home
 // directory like /Users/a&b, or a symlinked nvm path) used to be interpolated
 // raw, producing a plist launchd rejects — autostart then silently never ran.
+// freedesktop Exec lines are parsed by a shell-like tokenizer: inside double
+// quotes, " \ $ ` are special, and % starts a field code (a literal percent has
+// to be doubled).
+const escapeDesktopArg = (value) => String(value ?? "")
+  .replace(/([\\"$`])/g, "\\$1")
+  .replace(/%/g, "%%");
+
 const xmlEscape = (value) => String(value ?? "")
   .replace(/&/g, "&amp;")
   .replace(/</g, "&lt;")
@@ -292,7 +299,7 @@ function enableLinux(cliPath) {
 Type=Application
 Name=9Router
 Comment=9Router API Proxy
-Exec="${nodePath}" "${routerScript}" --tray --skip-update
+Exec="${escapeDesktopArg(nodePath)}" "${escapeDesktopArg(routerScript)}" --tray --skip-update
 Hidden=false
 NoDisplay=false
 X-GNOME-Autostart-enabled=true

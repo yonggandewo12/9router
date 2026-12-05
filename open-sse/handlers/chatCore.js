@@ -1,4 +1,5 @@
 import { detectFormat, getTargetFormat, resolveTransport, isCompatibleProvider } from "../services/provider.js";
+import { tlsPolicyForProvider } from "../../src/lib/network/tlsConfig.js";
 import { translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { stripsThinkingParams } from "../translator/concerns/paramSupport.js";
@@ -80,8 +81,12 @@ export function isRoutableProvider(provider) {
  * asserted without driving a chat turn — until this was extracted, deleting the
  * TLS fields here left the whole suite green.
  */
-export function buildChatProxyOptions(credentials) {
+export function buildChatProxyOptions(credentials, provider) {
   const psd = credentials?.providerSpecificData || {};
+  // An endpoint TLS policy is a property of a compatible node. Honouring it for
+  // any other provider would let a stray field in providerSpecificData turn
+  // certificate verification off for that provider's upstream calls.
+  const tls = tlsPolicyForProvider(provider, psd);
   return {
     connectionProxyEnabled: psd.connectionProxyEnabled === true,
     connectionProxyUrl: psd.connectionProxyUrl || "",
@@ -93,8 +98,8 @@ export function buildChatProxyOptions(credentials) {
     strictProxy: psd.strictProxy === true,
     // Endpoint-level TLS policy (generic/compatible nodes). CA keeps full
     // verification; the insecure flag skips it for this endpoint only.
-    tlsCa: psd.tlsCa || "",
-    tlsInsecure: psd.tlsInsecure === true,
+    tlsCa: tls.tlsCa,
+    tlsInsecure: tls.tlsInsecure,
   };
 }
 
@@ -422,7 +427,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     log, provider, model, reqTag, signal
   });
 
-  const proxyOptions = buildChatProxyOptions(credentials);
+  const proxyOptions = buildChatProxyOptions(credentials, provider);
 
   if (proxyOptions.vercelRelayUrl) {
     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";

@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { extractCertificateBlocks } from "@/lib/network/tlsConfig";
 
 function rowToNode(row) {
   if (!row) return null;
@@ -17,11 +18,16 @@ function rowToNode(row) {
 
 function nodeToRow(n) {
   const { id, type, name, createdAt, updatedAt, ...rest } = n;
+  // Only certificates are ever stored for a node's trust anchor. A database
+  // restored from elsewhere may still carry a pasted private key next to the
+  // certificate — the node API echoes this row, so drop it on the way in.
+  const blocks = rest.tlsCa ? extractCertificateBlocks(rest.tlsCa) : [];
+  const data = rest.tlsCa ? { ...rest, tlsCa: blocks.length ? blocks.join("\n\n") + "\n" : null } : rest;
   return {
     id,
     type: type ?? null,
     name: name ?? null,
-    data: stringifyJson(rest),
+    data: stringifyJson(data),
     createdAt,
     updatedAt,
   };

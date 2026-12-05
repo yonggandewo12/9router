@@ -1,4 +1,5 @@
 import { PROVIDERS } from "../config/providers.js";
+import { tlsPolicyForProvider } from "../../src/lib/network/tlsConfig.js";
 import { OAUTH_ENDPOINTS, REFRESH_LEAD_MS } from "../config/appConstants.js";
 import {
   refreshXaiToken,
@@ -153,11 +154,8 @@ function connectionProxyOptions(c) {
     vercelRelayUrl: c?.providerSpecificData?.vercelRelayUrl || "",
     proxyPoolId: c?.providerSpecificData?.connectionProxyPoolId || c?.providerSpecificData?.proxyPoolId || null,
     strictProxy: c?.providerSpecificData?.strictProxy === true,
-    // Same reason as the four fields above: a token minted over a connection that
-    // the operator configured to need a private CA must not be verified against
-    // the system store only, or the refresh fails while chat works.
-    tlsCa: c?.providerSpecificData?.tlsCa || "",
-    tlsInsecure: c?.providerSpecificData?.tlsInsecure === true,
+    // Endpoint TLS is a compatible-node feature; OAuth connections never get it.
+    ...tlsPolicyForProvider(c?.provider, c?.providerSpecificData),
   };
 }
 
@@ -234,8 +232,9 @@ function credentialsWithProxyOptions(credentials, proxyOptions) {
     connectionProxyPoolId: proxyOptions.connectionProxyPoolId ?? proxyOptions.proxyPoolId,
     vercelRelayUrl: proxyOptions.vercelRelayUrl,
     strictProxy: proxyOptions.strictProxy,
-    tlsCa: proxyOptions.tlsCa,
-    tlsInsecure: proxyOptions.tlsInsecure,
+    // No TLS fields here: this path refreshes OAuth tokens for official
+    // providers, and an endpoint TLS policy is a compatible-node feature. The
+    // connection's own stored policy (if any) stays in providerSpecificData.
   };
   for (const [key, value] of Object.entries(fields)) {
     if (value !== undefined) providerSpecificData[key] = value;

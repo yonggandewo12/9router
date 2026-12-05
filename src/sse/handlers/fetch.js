@@ -16,6 +16,7 @@ import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo
 import { getKeyAccessContext, enforceKeyAccessProvider } from "../services/keyAccess.js";
 import { assertPublicUrlResolved } from "@/shared/utils/ssrfGuard.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 
 /**
  * Handle web fetch (URL extraction) request for the SSE/Next.js server.
@@ -193,9 +194,11 @@ async function handleSingleProviderFetch(body, providerInput, request, apiKey, s
     log.info("AUTH", `\x1b[32mUsing ${providerId} account: ${credentials.connectionName}\x1b[0m`);
 
     const refreshedCredentials = await checkAndRefreshToken(providerId, credentials);
-    const proxyOptions = await resolveConnectionProxyConfig(
+    const resolvedProxy = await resolveConnectionProxyConfig(
       refreshedCredentials._connection?.providerSpecificData || refreshedCredentials.providerSpecificData || {}
     );
+    // Endpoint TLS is a compatible-node feature; other providers never get it.
+    const proxyOptions = { ...resolvedProxy, ...tlsPolicyForProvider(providerId, resolvedProxy) };
 
     const result = await handleFetchCore({
       url: targetUrl,

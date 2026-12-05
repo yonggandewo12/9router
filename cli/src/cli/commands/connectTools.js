@@ -40,8 +40,15 @@ const envDir = (...names) => {
   return "";
 };
 
-const xdgConfigHome = () => envDir("XDG_CONFIG_HOME") || path.join(home(), ".config");
-const xdgDataHome = () => envDir("XDG_DATA_HOME") || path.join(home(), ".local", "share");
+// The XDG spec says a relative path is invalid and must be ignored — anchoring it
+// to the cwd would point the tool at a directory it never reads.
+const xdgHome = (name) => {
+  const value = process.env[name];
+  if (!value) return "";
+  return path.isAbsolute(value) ? path.resolve(value) : "";
+};
+const xdgConfigHome = () => xdgHome("XDG_CONFIG_HOME") || path.join(home(), ".config");
+const xdgDataHome = () => xdgHome("XDG_DATA_HOME") || path.join(home(), ".local", "share");
 
 const v1 = (baseUrl) => (baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`);
 const isStr = (v) => typeof v === "string" && v.length > 0;

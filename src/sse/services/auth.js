@@ -1,5 +1,6 @@
 import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
@@ -57,8 +58,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         connectionNoProxy: resolvedProxy.connectionNoProxy,
         connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
         vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
-        tlsCa: resolvedProxy.tlsCa || "",
-        tlsInsecure: resolvedProxy.tlsInsecure === true,
+        // Endpoint TLS is a compatible-node feature; other providers never get it.
+        ...tlsPolicyForProvider(providerId, resolvedProxy),
         strictProxy: resolvedProxy.strictProxy === true,
       },
     };
@@ -209,8 +210,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       connectionNoProxy: resolvedProxy.connectionNoProxy,
       connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
       vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
-      tlsCa: resolvedProxy.tlsCa || "",
-      tlsInsecure: resolvedProxy.tlsInsecure === true,
+      // Endpoint TLS is a compatible-node feature; other providers never get it.
+      ...tlsPolicyForProvider(providerId, resolvedProxy),
       strictProxy: resolvedProxy.strictProxy === true,
     },
     connectionId: connection.id,

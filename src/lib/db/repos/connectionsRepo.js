@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { stripTlsPolicyForProvider } from "@/lib/network/tlsConfig";
 
 const OPTIONAL_FIELDS = [
   "displayName", "email", "globalPriority", "defaultModel",
@@ -51,6 +52,11 @@ function rowToConn(row) {
 
 function connToRow(c) {
   const { id, provider, authType, name, email, priority, isActive, createdAt, updatedAt, ...rest } = c;
+  // Single write path for every importer (bulk import, OAuth callbacks, public
+  // API): an endpoint TLS policy only belongs on a compatible node, so it is
+  // dropped here instead of in each route.
+  const scopedPsd = stripTlsPolicyForProvider(provider, rest.providerSpecificData);
+  const data = scopedPsd === rest.providerSpecificData ? rest : { ...rest, providerSpecificData: scopedPsd };
   return {
     id,
     provider,
@@ -59,7 +65,7 @@ function connToRow(c) {
     email: email ?? null,
     priority: priority ?? null,
     isActive: isActive === false ? 0 : 1,
-    data: stringifyJson(rest),
+    data: stringifyJson(data),
     createdAt,
     updatedAt,
   };

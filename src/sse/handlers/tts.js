@@ -11,6 +11,7 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { handleComboChat } from "open-sse/services/combo.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 import * as log from "../utils/logger.js";
 
 // Derived from providers.js: any TTS provider not noAuth requires stored credentials
@@ -112,9 +113,11 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
 
     log.info("AUTH", `\x1b[32mUsing ${provider} account: ${credentials.connectionName}\x1b[0m`);
 
-    const proxyOptions = await resolveConnectionProxyConfig(
+    const resolvedProxy = await resolveConnectionProxyConfig(
       credentials._connection?.providerSpecificData || credentials.providerSpecificData || {}
     );
+    // Endpoint TLS is a compatible-node feature; other providers never get it.
+    const proxyOptions = { ...resolvedProxy, ...tlsPolicyForProvider(provider, resolvedProxy) };
     const result = await handleTtsCore({ provider, model, input: body.input, credentials, responseFormat, language, style, options: body, proxyOptions, signal });
 
     if (result.success) return result.response;

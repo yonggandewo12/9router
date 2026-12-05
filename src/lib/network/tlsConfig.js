@@ -13,9 +13,20 @@
 // browser — and they are normalised away by the shared tlsTrust normalizer.
 
 import { X509Certificate } from "node:crypto";
-import { normalizeCaPem } from "../../../open-sse/utils/tlsTrust.js";
+import { extractCertificateBlocks, normalizeCaPem } from "../../../open-sse/utils/tlsTrust.js";
+// The prefixes are spelled out here on purpose. The constants module is mocked
+// in several test files, and a named import of a predicate that a mock does not
+// provide throws at import time — taking the security gate down with it. A
+// test (tests/unit/tls-policy-scope.test.js) pins these literals to the
+// constants module so the two cannot drift.
+const OPENAI_COMPATIBLE_PREFIX = "openai-compatible-";
+const ANTHROPIC_COMPATIBLE_PREFIX = "anthropic-compatible-";
+const CUSTOM_EMBEDDING_PREFIX = "custom-embedding-";
 
 export const MAX_TLS_CA_PEM_BYTES = 32 * 1024;
+
+// Re-exported for callers that already import from here.
+export { extractCertificateBlocks };
 
 // Same block shape the dashboard parser and the runtime accept (CERTIFICATE,
 // X509 CERTIFICATE, TRUSTED CERTIFICATE). Diverging here is how a certificate the
@@ -41,6 +52,39 @@ function assertParses(pem) {
 const utf8Length = (text) => new TextEncoder().encode(text).length;
 
 /**
+ * Only a compatible node may carry an endpoint TLS policy. Applying it to an
+ * official OAuth provider would turn a stray field in providerSpecificData into
+ * "certificate verification off" for that provider's upstream calls.
+ */
+export function isTlsPolicyProvider(provider) {
+  if (typeof provider !== "string") return false;
+  return provider.startsWith(OPENAI_COMPATIBLE_PREFIX)
+    || provider.startsWith(ANTHROPIC_COMPATIBLE_PREFIX)
+    || provider.startsWith(CUSTOM_EMBEDDING_PREFIX);
+}
+
+/** The effective policy for a provider — empty for anything but a compatible node. */
+export function tlsPolicyForProvider(provider, providerSpecificData) {
+  if (!isTlsPolicyProvider(provider)) return { tlsCa: "", tlsInsecure: false };
+  return {
+    tlsCa: providerSpecificData?.tlsCa || "",
+    tlsInsecure: providerSpecificData?.tlsInsecure === true,
+  };
+}
+
+/**
+ * Remove the TLS fields from a providerSpecificData blob when the provider is not
+ * a compatible node. Used at the single write path so every importer (bulk
+ * import, OAuth callbacks, the public API) is covered at once.
+ */
+export function stripTlsPolicyForProvider(provider, providerSpecificData) {
+  if (!providerSpecificData || typeof providerSpecificData !== "object") return providerSpecificData;
+  if (isTlsPolicyProvider(provider)) return providerSpecificData;
+  const { tlsCa, tlsInsecure, ...rest } = providerSpecificData;
+  return rest;
+}
+
+/**
  * Normalize a CA value coming from the dashboard.
  * Returns undefined for "not provided" (leave stored value untouched), null for
  * "cleared", or the PEM text. Throws a user-facing message on invalid input.
@@ -53,7 +97,13 @@ export function normalizeTlsCaInput(value) {
     throw new Error("TLS CA certificate is too large");
   }
   assertParses(pem);
-  return pem;
+  // Store the certificate blocks only — a pasted bundle that also contains a
+  // private key would otherwise be persisted and echoed back by the node API.
+  const blocks = extractCertificateBlocks(pem);
+  if (!blocks.length) throw new Error("TLS CA must be a PEM certificate (BEGIN/END CERTIFICATE)");
+  // The blocks are stored verbatim, separated by a blank line: a single
+  // certificate round-trips unchanged, and a chain stays readable.
+  return blocks.join("\n\n");
 }
 
 /**

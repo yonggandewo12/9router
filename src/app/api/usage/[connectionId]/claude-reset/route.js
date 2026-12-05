@@ -4,6 +4,7 @@ import "open-sse/index.js";
 import { getProviderConnectionById } from "@/lib/localDb";
 import { consumeClaudeResetGrant } from "open-sse/services/usage.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 import { refreshAndUpdateCredentials } from "../route.js";
 
 // Spend one free Claude "limit reset" grant (irreversible)
@@ -24,8 +25,8 @@ export async function POST(request, { params }) {
       connectionProxyUrl: proxyConfig.connectionProxyUrl || "",
       connectionNoProxy: proxyConfig.connectionNoProxy || "",
       vercelRelayUrl: proxyConfig.vercelRelayUrl || "",
-      tlsCa: proxyConfig.tlsCa || "",
-      tlsInsecure: proxyConfig.tlsInsecure === true,
+      // Endpoint TLS is a compatible-node feature; official providers never get it.
+      ...tlsPolicyForProvider(connection.provider, proxyConfig),
       strictProxy: false,
     };
 

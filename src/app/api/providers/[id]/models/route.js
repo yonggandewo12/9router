@@ -197,8 +197,6 @@ const buildCodeBuddyResolver = (providerId, refreshFn) => async (connection) => 
     connectionProxyUrl: proxy.connectionProxyUrl || "",
     connectionNoProxy: proxy.connectionNoProxy || "",
     vercelRelayUrl: proxy.vercelRelayUrl || "",
-    tlsCa: proxy.tlsCa || "",
-    tlsInsecure: proxy.tlsInsecure === true,
     strictProxy: proxy.strictProxy === true,
   };
   const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
@@ -582,8 +580,6 @@ export const PROVIDER_MODELS_CONFIG = {
         connectionProxyUrl: proxy.connectionProxyUrl || "",
         connectionNoProxy: proxy.connectionNoProxy || "",
         vercelRelayUrl: proxy.vercelRelayUrl || "",
-        tlsCa: proxy.tlsCa || "",
-        tlsInsecure: proxy.tlsInsecure === true,
         strictProxy: proxy.strictProxy === true,
       };
       let warning;
@@ -663,8 +659,6 @@ export const PROVIDER_MODELS_CONFIG = {
             connectionProxyUrl: proxy.connectionProxyUrl || "",
             connectionNoProxy: proxy.connectionNoProxy || "",
             vercelRelayUrl: proxy.vercelRelayUrl || "",
-            tlsCa: proxy.tlsCa || "",
-            tlsInsecure: proxy.tlsInsecure === true,
             strictProxy: proxy.strictProxy === true,
           },
           onCredentialsRefreshed: async (refreshed) => {
@@ -715,8 +709,6 @@ export const PROVIDER_MODELS_CONFIG = {
           connectionProxyUrl: proxy.connectionProxyUrl || "",
           connectionNoProxy: proxy.connectionNoProxy || "",
           vercelRelayUrl: proxy.vercelRelayUrl || "",
-          tlsCa: proxy.tlsCa || "",
-          tlsInsecure: proxy.tlsInsecure === true,
           strictProxy: proxy.strictProxy === true,
         },
         onCredentialsRefreshed: async (refreshed) => {

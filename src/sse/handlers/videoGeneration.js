@@ -13,6 +13,7 @@ import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 
 const NO_AUTH_VIDEO_PROVIDERS = new Set(["veoaifree-web"]);
 import * as log from "../utils/logger.js";
@@ -174,9 +175,11 @@ export async function handleVideoCreate(request, action) {
     }
 
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
-    const proxyOptions = await resolveConnectionProxyConfig(
+    const resolvedProxy = await resolveConnectionProxyConfig(
       refreshedCredentials._connection?.providerSpecificData || refreshedCredentials.providerSpecificData || {}
     );
+    // Endpoint TLS is a compatible-node feature; other providers never get it.
+    const proxyOptions = { ...resolvedProxy, ...tlsPolicyForProvider(provider, resolvedProxy) };
 
     const result = await handleVideoProxyCore({
       provider,

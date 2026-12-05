@@ -582,8 +582,6 @@ export async function POST(request, { params }) {
           connectionProxyUrl: cfg.connectionProxyUrl || "",
           connectionNoProxy: cfg.connectionNoProxy || "",
           vercelRelayUrl: cfg.vercelRelayUrl || "",
-          tlsCa: cfg.tlsCa || "",
-          tlsInsecure: cfg.tlsInsecure === true,
           strictProxy: cfg.strictProxy === true,
         };
       }

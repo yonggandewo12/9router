@@ -26,6 +26,17 @@ import { rootCertificates } from "node:tls";
 const PEM_BLOCK = /-----BEGIN [A-Z0-9 ]*CERTIFICATE-----[\s\S]*?-----END [A-Z0-9 ]*CERTIFICATE-----/g;
 
 /**
+ * Every certificate block in the text, in order. Anything else in the paste (a
+ * private key, a DH parameter block) is dropped: this value is persisted and
+ * echoed back by the dashboard, and the TLS stack only ever needs certificates.
+ */
+export function extractCertificateBlocks(text) {
+  const raw = String(text || "");
+  const blocks = raw.match(PEM_BLOCK) || [];
+  return blocks.map((block) => block.trim()).filter(Boolean);
+}
+
+/**
  * Normalize a PEM pasted from any OS: strip a UTF-8 BOM (Windows Notepad),
  * undo literal "\n"/"\r\n" escapes (JSON clients), collapse CRLF/CR to LF.
  * Returns null for "nothing usable" so callers can distinguish "unset".
@@ -66,7 +77,13 @@ function readExtraCaCerts() {
 export function buildCaBundle(pem) {
   const normalized = normalizeCaPem(pem);
   if (!normalized) return null;
-  return [...rootCertificates, ...readExtraCaCerts(), normalized];
+  // Certificate blocks only. A value that is not a certificate (written by an
+  // importer that bypassed validation, or truncated in the database) must never
+  // reach the TLS stack: undici throws while building the agent and takes the
+  // whole request down instead of failing one TLS handshake.
+  const blocks = extractCertificateBlocks(normalized);
+  if (!blocks.length) return null;
+  return [...rootCertificates, ...readExtraCaCerts(), ...blocks];
 }
 
 /**
@@ -76,7 +93,13 @@ export function buildCaBundle(pem) {
  */
 export function buildTlsConnectOptions(tls = null) {
   if (!tls) return {};
-  if (tls.insecure === true) return { rejectUnauthorized: false };
+  // STRICT_SSL is the operator's global "never accept an unverified certificate"
+  // switch. It has to win over a per-endpoint skip-verification flag: a strict
+  // deployment must not be talked out of certificate verification by a node
+  // setting. (It already suppressed the automatic "cert error -> insecure"
+  // downgrade; this closes the second door.)
+  const strict = process.env.STRICT_SSL === "true" || process.env.STRICT_SSL === "1";
+  if (tls.insecure === true) return strict ? {} : { rejectUnauthorized: false };
   const bundle = buildCaBundle(tls.ca);
   return bundle ? { ca: bundle } : {};
 }

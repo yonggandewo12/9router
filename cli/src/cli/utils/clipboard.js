@@ -14,7 +14,14 @@ function copyWindows(text) {
     `9router-clip-${process.pid}-${Date.now()}.txt`
   );
   try {
-    fs.writeFileSync(file, text, { encoding: "utf8" });
+    // 0600: the temp file holds an API key. The default mode leaves it readable
+    // by every other user of the machine (Windows inherits the directory ACL).
+    const fd = fs.openSync(file, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, text, { encoding: "utf8" });
+    } finally {
+      fs.closeSync(fd);
+    }
     // Double any single quote so a temp path can never break out of the literal.
     const psPath = file.replace(/'/g, "''");
     execSync(
