@@ -20,6 +20,9 @@
 
 import dns from "node:dns";
 import { Agent } from "undici";
+// Relative, not the open-sse/* alias: this file is also imported through plain
+// Node (the packaged standalone server), where only relative specifiers resolve.
+import { buildTlsConnectOptions, normalizeCaPem } from "../../../open-sse/utils/tlsTrust.js";
 
 const BLOCKED_HOSTNAMES = new Set(["localhost", "ip6-localhost", "ip6-loopback"]);
 const BLOCKED_SUFFIXES = [".internal", ".local", ".localhost"];
@@ -235,8 +238,24 @@ function buildRedirectInit(currentUrl, nextUrl, status, init) {
   return nextInit;
 }
 
-function createPinnedTransport(validation) {
-  if (!validation) return { dispatcher: null, close: () => {} };
+function createPinnedTransport(validation, tls = null) {
+  // The endpoint TLS policy has to ride on the agent we build, because a
+  // caller-supplied dispatcher outranks proxyAwareFetch's own TLS handling
+  // (open-sse/utils/proxyFetch.js). Without this a private-CA node would work for
+  // chat and fail for image/search downloads.
+  const tlsConnect = buildTlsConnectOptions(tls ? {
+    ca: normalizeCaPem(tls.ca),
+    insecure: tls.insecure === true,
+  } : null);
+  if (!validation) {
+    // Literal-IP target: nothing to pin, but a TLS policy still needs a home.
+    if (!Object.keys(tlsConnect).length) return { dispatcher: null, close: () => {} };
+    const tlsAgent = new Agent({ connect: tlsConnect });
+    return {
+      dispatcher: tlsAgent,
+      close: () => { tlsAgent.close().catch(() => {}); },
+    };
+  }
   const lookup = (hostname, options, callback) => {
     if (normalizeHost(hostname) !== validation.hostname) {
       callback(new Error("Blocked URL: unexpected DNS host"));
@@ -254,7 +273,7 @@ function createPinnedTransport(validation) {
     }
     callback(null, candidates[0].address, candidates[0].family);
   };
-  const agent = new Agent({ connect: { lookup } });
+  const agent = new Agent({ connect: { lookup, ...tlsConnect } });
   return {
     dispatcher: agent,
     close: () => { agent.close().catch(() => {}); },
@@ -304,12 +323,22 @@ function withTransportCleanup(response, close) {
 // re-validated through assertPublicUrlResolved before being followed, and direct
 // connections pin the validated DNS answer so a second lookup cannot rebind to
 // an internal address. Bounded to maxRedirects hops.
-export async function fetchPublic(url, init = {}, { maxRedirects = 5, fetchImpl = fetch } = {}) {
+// `tls` carries the endpoint's per-node TLS policy ({ ca, insecure }) so the
+// pinned transport keeps honouring it; see createPinnedTransport.
+//
+// fetchImpl must come from the SAME undici copy as the pinned Agent above: mixing
+// an npm-undici dispatcher with Node's built-in fetch is unsupported and fails
+// hard on undici 8 (UND_ERR_INVALID_ARG / "invalid onRequestStart method"). The
+// lanes that can carry a policy (search, image downloads, suggested models) pass
+// proxyAwareFetch explicitly for this reason; the default stays the ambient fetch
+// because every no-policy caller relies on the patched global (env proxies) and
+// because the suite exercises the redirect/SSRF logic through it.
+export async function fetchPublic(url, init = {}, { maxRedirects = 5, fetchImpl = fetch, tls = null } = {}) {
   let validation = await assertPublicUrlResolved(url);
   let currentUrl = url;
   let currentInit = init;
   for (let hop = 0; ; hop++) {
-    const transport = createPinnedTransport(validation);
+    const transport = createPinnedTransport(validation, tls);
     let res;
     try {
       res = await fetchImpl(currentUrl, {

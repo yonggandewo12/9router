@@ -26,8 +26,14 @@ export function getDataDir() {
     fs.mkdirSync(configured, { recursive: true });
     return configured;
   } catch (e) {
-    if (e?.code === "EACCES" || e?.code === "EPERM") {
-      console.warn(`[DATA_DIR] '${configured}' not writable → fallback ~/.${APP_NAME}`);
+    // EACCES/EPERM are the classic permission cases. Windows adds a family of
+    // "the path itself is not usable" errors (EINVAL for reserved names like
+    // `nul` or illegal characters, ENOTDIR when a file sits mid-path, ENAMETOOLONG
+    // past 260 chars, EROFS on a read-only volume) — a bad DATA_DIR in .env must
+    // degrade to the default directory, not crash the service on boot.
+    const UNUSABLE = ["EACCES", "EPERM", "EINVAL", "ENOTDIR", "ENAMETOOLONG", "EROFS", "ENOTSUP", "EBADF"];
+    if (UNUSABLE.includes(e?.code)) {
+      console.warn(`[DATA_DIR] '${configured}' not usable (${e?.code}) → fallback ${defaultDir()}`);
       return defaultDir();
     }
     throw e;

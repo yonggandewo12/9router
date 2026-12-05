@@ -71,6 +71,13 @@ export async function resolveConnectionProxyConfig(
       providerSpecificData?.proxyPoolId
     );
 
+    // TLS policy travels with the proxy config so every caller that spreads the
+    // resolved object into proxyAwareFetch gets it without extra wiring.
+    const tlsOptions = {
+      tlsCa: normalizeString(providerSpecificData?.tlsCa),
+      tlsInsecure: providerSpecificData?.tlsInsecure === true,
+    };
+
     // "__none__" means explicitly disabled
     const proxyPoolId =
       proxyPoolIdRaw === "__none__" ? "" : proxyPoolIdRaw;
@@ -120,6 +127,8 @@ export async function resolveConnectionProxyConfig(
             strictProxy: proxyPool.strictProxy === true,
 
             vercelRelayUrl: proxyUrl, // Still mapped to vercelRelayUrl in the unified payload since they use the exact same header spec
+
+            ...tlsOptions,
           };
         }
 
@@ -137,6 +146,8 @@ export async function resolveConnectionProxyConfig(
           connectionNoProxy: noProxy,
 
           strictProxy: proxyPool.strictProxy === true,
+
+          ...tlsOptions,
         };
       }
     }
@@ -159,6 +170,8 @@ export async function resolveConnectionProxyConfig(
         strictProxy: poolStrictProxy,
 
         ...legacy,
+
+        ...tlsOptions,
       };
     }
 
@@ -176,6 +189,8 @@ export async function resolveConnectionProxyConfig(
       strictProxy: poolStrictProxy,
 
       ...legacy,
+
+      ...tlsOptions,
     };
   } catch (error) {
     console.error(
@@ -194,6 +209,9 @@ export async function resolveConnectionProxyConfig(
       connectionNoProxy: "",
 
       strictProxy: false,
+
+      tlsCa: "",
+      tlsInsecure: false,
     };
   }
 }

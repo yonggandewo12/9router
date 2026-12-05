@@ -215,6 +215,8 @@ const LIVE_MODEL_RESOLVERS = {
         connectionProxyUrl: proxy.connectionProxyUrl || "",
         connectionNoProxy: proxy.connectionNoProxy || "",
         vercelRelayUrl: proxy.vercelRelayUrl || "",
+        tlsCa: proxy.tlsCa || "",
+        tlsInsecure: proxy.tlsInsecure === true,
         strictProxy: proxy.strictProxy === true,
       },
       onCredentialsRefreshed: async (refreshed) => {
@@ -269,6 +271,8 @@ const LIVE_MODEL_RESOLVERS = {
         connectionProxyUrl: proxy.connectionProxyUrl || "",
         connectionNoProxy: proxy.connectionNoProxy || "",
         vercelRelayUrl: proxy.vercelRelayUrl || "",
+        tlsCa: proxy.tlsCa || "",
+        tlsInsecure: proxy.tlsInsecure === true,
         strictProxy: proxy.strictProxy === true,
       },
       onCredentialsRefreshed: async (refreshed) => {
@@ -350,11 +354,26 @@ async function fetchCompatibleModelIds(connection) {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
-    const response = await fetch(url, {
+    // Carry the node's TLS policy AND its connection proxy: a strict-proxy or
+    // private-CA endpoint must be listed the same way the sibling
+    // /api/providers/[id]/models route reaches it, or the model list silently
+    // leaves over the direct interface.
+    const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+    const { resolveConnectionProxyConfig } = await import("@/lib/network/connectionProxy");
+    const proxy = await resolveConnectionProxyConfig(connection?.providerSpecificData || {});
+    const response = await proxyAwareFetch(url, {
       method: "GET",
       headers: { ...headers, [INTERNAL_MODELS_FETCH_HEADER]: "1" },
       cache: "no-store",
       signal: controller.signal,
+    }, {
+      connectionProxyEnabled: proxy.connectionProxyEnabled === true,
+      connectionProxyUrl: proxy.connectionProxyUrl || "",
+      connectionNoProxy: proxy.connectionNoProxy || "",
+      vercelRelayUrl: proxy.vercelRelayUrl || "",
+      strictProxy: proxy.strictProxy === true,
+      tlsCa: proxy.tlsCa || "",
+      tlsInsecure: proxy.tlsInsecure === true,
     });
     clearTimeout(timeoutId);
 

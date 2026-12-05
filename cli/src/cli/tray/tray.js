@@ -1,4 +1,4 @@
-const { exec, execFileSync } = require("child_process");
+const { exec, execFileSync, spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
@@ -408,17 +408,20 @@ function killTray(instance = trayInstance, { isAlive = defaultTrayProcessAlive }
  */
 function openBrowser(url) {
   const platform = process.platform;
-  let cmd;
-
-  if (platform === "darwin") {
-    cmd = `open "${url}"`;
-  } else if (platform === "win32") {
-    cmd = `start "" "${url}"`;
-  } else {
-    cmd = `xdg-open "${url}"`;
+  // Same shape as cli.js openBrowser: argv array (no shell re-interpretation of
+  // quotes/& in the URL) and windowsHide so no console window flashes on Windows.
+  const [cmd, args] = platform === "darwin"
+    ? ["open", [url]]
+    : platform === "win32"
+      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+      : ["xdg-open", [url]];
+  try {
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // Caller prints the URL when the tray cannot open it.
   }
-
-  exec(cmd);
 }
 
 module.exports = {

@@ -1,0 +1,23 @@
+# Windows checkouts with core.autocrlf=true would rewrite the POSIX scripts and
+# the packaged server sources to CRLF. Everything tracked here is LF today, so
+# this only pins that state against future commits.
+* text=auto eol=lf
+
+# Never touch binaries
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.wasm binary
+*.node binary
+*.gz binary
+*.tgz binary
+*.zip binary
+
+# PowerShell accepts LF, but keep it explicit for anyone editing on Windows
+*.ps1 text eol=lf

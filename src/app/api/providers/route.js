@@ -9,6 +9,7 @@ import {
 import { APIKEY_PROVIDERS } from "@/shared/constants/config";
 import { AI_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, isCustomEmbeddingProvider } from "@/shared/constants/providers";
 import { normalizeProviderId, normalizeProviderSpecificData } from "@/lib/providerNormalization";
+import { normalizeTlsPatch } from "@/lib/network/tlsConfig";
 import { toProviderConnectionResponse } from "@/lib/providerConnectionResponse";
 
 export const dynamic = "force-dynamic";
@@ -140,6 +141,8 @@ export async function POST(request) {
         apiType: node.apiType,
         baseUrl: node.baseUrl,
         nodeName: node.name,
+        tlsCa: node.tlsCa || "",
+        tlsInsecure: node.tlsInsecure === true,
       };
     } else if (isAnthropicCompatibleProvider(provider)) {
       const node = await getProviderNodeById(provider);
@@ -150,6 +153,8 @@ export async function POST(request) {
         prefix: node.prefix,
         baseUrl: node.baseUrl,
         nodeName: node.name,
+        tlsCa: node.tlsCa || "",
+        tlsInsecure: node.tlsInsecure === true,
       };
     } else if (isCustomEmbeddingProvider(provider)) {
       const node = await getProviderNodeById(provider);
@@ -160,6 +165,8 @@ export async function POST(request) {
         prefix: node.prefix,
         baseUrl: node.baseUrl,
         nodeName: node.name,
+        tlsCa: node.tlsCa || "",
+        tlsInsecure: node.tlsInsecure === true,
       };
     }
 
@@ -172,6 +179,14 @@ export async function POST(request) {
 
     if (proxyPoolId !== null) {
       mergedProviderSpecificData.proxyPoolId = proxyPoolId;
+    }
+
+    // TLS fields can arrive through providerSpecificData on non-node providers
+    // (API clients). Reject a broken CA at the boundary instead of at request time.
+    try {
+      Object.assign(mergedProviderSpecificData, normalizeTlsPatch(mergedProviderSpecificData) || {});
+    } catch (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
     const newConnection = await createProviderConnection({

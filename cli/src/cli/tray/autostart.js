@@ -6,6 +6,15 @@ const { execSync } = require("child_process");
 const APP_NAME = "9router";
 const APP_LABEL = "com.9router.autostart";
 
+// launchd parses this file as XML. A node path containing & or < (a home
+// directory like /Users/a&b, or a symlinked nvm path) used to be interpolated
+// raw, producing a plist launchd rejects — autostart then silently never ran.
+const xmlEscape = (value) => String(value ?? "")
+  .replace(/&/g, "&amp;")
+  .replace(/</g, "&lt;")
+  .replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;");
+
 /**
  * Resolve the absolute path to this package's cli.js.
  *
@@ -23,6 +32,7 @@ const APP_LABEL = "com.9router.autostart";
  * Returns null if no candidate exists — callers should not write an autostart
  * entry pointing at a non-existent script.
  */
+
 function getCliJsPath(cliPath) {
   if (cliPath) {
     const resolved = path.resolve(cliPath);
@@ -164,18 +174,18 @@ function enableMacOS(cliPath) {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>${APP_LABEL}</string>
+    <string>${xmlEscape(APP_LABEL)}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>${nodePath}</string>
-        <string>${routerScript}</string>
+        <string>${xmlEscape(nodePath)}</string>
+        <string>${xmlEscape(routerScript)}</string>
         <string>--tray</string>
         <string>--skip-update</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>${launchPath}</string>
+        <string>${xmlEscape(launchPath)}</string>
     </dict>
     <key>RunAtLoad</key>
     <true/>
@@ -282,7 +292,7 @@ function enableLinux(cliPath) {
 Type=Application
 Name=9Router
 Comment=9Router API Proxy
-Exec=${nodePath} ${routerScript} --tray --skip-update
+Exec="${nodePath}" "${routerScript}" --tray --skip-update
 Hidden=false
 NoDisplay=false
 X-GNOME-Autostart-enabled=true

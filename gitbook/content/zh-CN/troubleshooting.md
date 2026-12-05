@@ -344,6 +344,27 @@
 
 ---
 
+## 自定义节点的 SSL / 证书错误
+
+**问题：** 兼容节点（或自定义向量节点）报 `DEPTH_ZERO_SELF_SIGNED_CERT`、`UNABLE_TO_GET_ISSUER_CERT_LOCALLY`、`CERT_HAS_EXPIRED` 或 `ERR_TLS_CERT_ALTNAME_INVALID`，但同一个 URL 在浏览器里可以打开。
+
+**原因：**
+- 端点使用了操作系统不信任的私有 CA
+- 服务端下发的证书链不完整（只有叶子证书，缺中间证书）
+- 证书没有覆盖你 Base URL 里的主机名（SAN 不匹配）
+
+**解决办法：**
+
+1. **为该节点添加端点 CA**——在仪表盘打开该节点，展开「TLS / 证书」，粘贴签发 CA（或拖入 `.pem` / `.crt` / `.der` 文件）。一次粘贴多张证书也可以，证书链同样有效。
+   CA 是追加到系统信任库，证书链与域名仍会完整校验，其他端点不受影响。
+2. **确认主机名**——`ERR_TLS_CERT_ALTNAME_INVALID` 表示证书没有覆盖 Base URL 中的主机名。请修正 Base URL 或重新签发证书；添加 CA 无法解决域名不匹配。
+3. **最后手段：只对该节点跳过验证**——开启「跳过证书验证」。开启后链路上的任何人都可能冒充该端点，因此优先使用 CA。已保存的 CA 会被保留，只是在开关打开期间不使用。
+4. 节点对话框里的「检查」按钮会使用你正在编辑的同一套 TLS 设置，所以尚未保存的 CA 也能在那里验证。
+
+注意：这些设置不会作用于 Vercel 中转通道，该通道在自己的边缘结束 TLS。
+
+---
+
 ## 需要更多帮助?
 
 - **GitHub Issues:** [github.com/decolua/9router/issues](https://github.com/decolua/9router/issues)

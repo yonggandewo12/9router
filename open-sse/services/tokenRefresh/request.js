@@ -1,5 +1,5 @@
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
-import { connectTimeoutGuard, hasConfiguredProxy } from "../../utils/fetchTimeout.js";
+import { connectTimeoutGuard, needsProxyAwareFetch } from "../../utils/fetchTimeout.js";
 import { TOKEN_REFRESH_CONNECT_TIMEOUT_MS, TOKEN_REFRESH_TOTAL_TIMEOUT_MS } from "./constants.js";
 
 /**
@@ -22,7 +22,7 @@ export async function fetchTokenRefresh(url, init = {}, proxyOptions = null) {
   let headerTimer;
   try {
     return await Promise.race([
-      (hasConfiguredProxy(proxyOptions) ? proxyAwareFetch(url, { ...init, signal }, proxyOptions) : fetch(url, { ...init, signal })),
+      (needsProxyAwareFetch(proxyOptions) ? proxyAwareFetch(url, { ...init, signal }, proxyOptions) : fetch(url, { ...init, signal })),
       new Promise((_, reject) => {
         headerTimer = setTimeout(() => reject(new Error("token refresh connect timeout")), TOKEN_REFRESH_CONNECT_TIMEOUT_MS);
         headerTimer.unref?.();

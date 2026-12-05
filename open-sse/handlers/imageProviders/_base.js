@@ -1,7 +1,8 @@
 // Shared helpers for image provider adapters
 import { FETCH_CONNECT_TIMEOUT_MS, MEDIA_DOWNLOAD_MAX_BYTES } from "../../config/runtimeConfig.js";
 import { fetchPublic } from "../../../src/shared/utils/ssrfGuard.js";
-import { hasConfiguredProxy } from "../../utils/fetchTimeout.js";
+import { needsProxyAwareFetch } from "../../utils/fetchTimeout.js";
+import { tlsPolicyFromProxyOptions } from "../../utils/tlsTrust.js";
 
 export const POLL_INTERVAL_MS = 1500;
 export const POLL_TIMEOUT_MS = 120000;
@@ -91,11 +92,17 @@ export async function urlToBase64(url, proxyOptions = null, signal = null) {
     ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS)])
     : AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
   let fetchImpl;
-  if (hasConfiguredProxy(proxyOptions)) {
+  if (needsProxyAwareFetch(proxyOptions)) {
     const { proxyAwareFetch } = await import("../../utils/proxyFetch.js");
     fetchImpl = (target, init) => proxyAwareFetch(target, init, proxyOptions);
   }
-  const res = await fetchPublic(url, { signal: downloadSignal }, { fetchImpl });
+  // fetchPublic builds the DNS-pinned transport, and that dispatcher outranks
+  // proxyAwareFetch's TLS handling — so the node's CA rides on this call, not only
+  // on proxyOptions.
+  const res = await fetchPublic(url, { signal: downloadSignal }, {
+    fetchImpl,
+    tls: tlsPolicyFromProxyOptions(proxyOptions),
+  });
   if (!res.ok) {
     await cancelBody(res.body);
     throw new Error(`Failed to fetch image: ${res.status}`);

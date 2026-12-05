@@ -25,6 +25,9 @@ const PLATFORM_MAPPINGS = {
   win32: {
     x64: "cloudflared-windows-amd64.exe",
     ia32: "cloudflared-windows-386.exe",
+    // Not a typo and not a stale entry: Cloudflare publishes no
+    // cloudflared-windows-arm64.exe (checked against release 2026.12.0, which ships
+    // only windows-386 and windows-amd64). Windows on ARM runs the 386 build.
     arm64: "cloudflared-windows-386.exe"
   },
   linux: {
@@ -170,6 +173,8 @@ async function _ensureCloudflared() {
   await downloadFile(url, downloadDest);
 
   if (isArchive) {
+    // Windows 10 1803+ ships bsdtar in System32; older hosts fail here with a clear
+    // spawn error rather than leaving a half-installed binary behind.
     execSync(`tar -xzf "${downloadDest}" -C "${BIN_DIR}"`, { stdio: "pipe", windowsHide: true });
     fs.unlinkSync(downloadDest);
   } else {
@@ -412,7 +417,33 @@ function killCloudflaredByPort(port) {
       const psCmd = `Get-CimInstance Win32_Process -Filter \\"Name='cloudflared.exe'\\" | Where-Object { $_.CommandLine -match ':${port}(\\D|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
       execSync(`${POWERSHELL_HIDDEN_COMMAND} "${psCmd}"`, { stdio: "ignore", windowsHide: true });
     } else {
-      execSync(`pkill -f "cloudflared.*:${port}([^0-9]|$)" 2>/dev/null || true`, { stdio: "ignore", windowsHide: true });
+      // `pkill -f` matches the whole command line, and this process's own argv
+      // contains both "cloudflared" and ":<port>" — so a plain pkill could signal
+      // the 9Router daemon itself (same class of accident as pkill -f next-server
+      // killing the packaged standalone server). Enumerate candidates first and
+      // only signal processes whose executable is actually cloudflared.
+      const out = execSync(
+        `pgrep -f "cloudflared.*:${port}([^0-9]|$)" 2>/dev/null || true`,
+        { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, encoding: "utf8" }
+      );
+      const self = process.pid;
+      for (const raw of out.split("\n")) {
+        const pid = Number(raw.trim());
+        if (!Number.isSafeInteger(pid) || pid <= 0 || pid === self || pid === process.ppid) continue;
+        let comm = "";
+        try {
+          comm = path.basename(fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim());
+        } catch {
+          try {
+            comm = path.basename(
+              execSync(`ps -p ${pid} -o comm=`, { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }).trim()
+            );
+          } catch { /* process already gone */ }
+        }
+        if (comm === "cloudflared") {
+          try { process.kill(pid, "SIGTERM"); } catch { /* raced away */ }
+        }
+      }
     }
   } catch (e) { /* ignore */ }
 }

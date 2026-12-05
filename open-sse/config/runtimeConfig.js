@@ -33,7 +33,13 @@ export const MEMORY_CONFIG = {
   dnsCacheTtlMs: 5 * 60 * 1000,
   dnsCacheMaxSize: 128,
   dnsResolveTimeoutMs: 2000,
-  proxyDispatchersMaxSize: 20,
+  // 20 was sized for (proxy × insecure × fresh). The cache key now also carries a
+  // per-endpoint CA hash, so a deployment with N CA-configured nodes needs N slots:
+  // below the working set, round-robin traffic evicts every entry on every pass and
+  // each request pays a fresh TCP+TLS handshake (measured 88% miss at 21–25 CAs).
+  // Agents connect lazily and their idle sockets close at keepAliveTimeout, so 64
+  // slots cost nothing when unused.
+  proxyDispatchersMaxSize: 64,
 };
 
 // Parse a positive integer env override, falling back to a default.

@@ -701,6 +701,15 @@ Seamless translation between formats:
 > Think of it as a "savings tracker" showing how much you're saving by using free models or
 > routing through 9Router!
 
+### 🔒 Per-Endpoint TLS (private CA)
+
+- Point a compatible node at an internal gateway that uses a **private CA** or a self-signed certificate: paste (or pick) the CA in the node's *TLS / Certificate* block
+- The CA is **added to** your system trust store, so the certificate chain and hostname stay verified — public endpoints on the same node keep working
+- Need a broken endpoint now, fix it later? Turn on **Skip certificate verification** for that endpoint only (the stored CA is kept, just unused while the switch is on)
+- Applies to every lane for that node: chat/streaming, embeddings, image/video/audio, model lists, the "Check" button, token refresh, quota polling
+- Certificate text is stored as pasted text (never a file path), so Windows/macOS/Linux behave identically; PEM with CRLF, a UTF-8 BOM, PowerShell's UTF-16 export and DER `.cer` files are all normalized on the way in
+- Not carried through the Vercel relay: that lane terminates TLS at its own edge, and the log says so instead of failing cryptically
+
 ### 🌐 Deploy Anywhere
 
 - 💻 **Localhost** - Default, works offline

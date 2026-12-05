@@ -7,6 +7,7 @@
 
 import crypto from "crypto";
 import { v5 as uuidv5 } from "uuid";
+import { cursorArchName, cursorPlatformName } from "./cursorProtobuf.js";
 
 /**
  * Generate SHA-256 hash like generateHashed64Hex
@@ -106,18 +107,10 @@ export function buildCursorHeaders(accessToken, machineId = null, ghostMode = tr
   const clientKey = generateHashed64Hex(cleanToken);
   const checksum = generateCursorChecksum(effectiveMachineId);
 
-  // Detect OS
-  let os = "linux";
-  if (typeof process !== "undefined") {
-    if (process.platform === "win32") os = "windows";
-    else if (process.platform === "darwin") os = "macos";
-  }
-
-  // Detect architecture
-  let arch = "x64";
-  if (typeof process !== "undefined") {
-    if (process.arch === "arm64") arch = "aarch64";
-  }
+  // Single source of truth: the protobuf metadata in the same request must use
+  // the same vocabulary (cursorProtobuf.js).
+  const os = cursorPlatformName();
+  const arch = cursorArchName();
 
   return {
     "authorization": `Bearer ${cleanToken}`,

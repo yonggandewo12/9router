@@ -1,5 +1,6 @@
 import { Readable } from "stream";
 import https from "https";
+import { createHash } from "node:crypto";
 import {
   MEMORY_CONFIG,
   FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
@@ -11,6 +12,11 @@ import {
 } from "../config/runtimeConfig.js";
 import { dbg } from "./debugLog.js";
 import { ensureClaudeCliVersion, applyClaudeCliVersion } from "./claudeCliVersion.js";
+import {
+  buildTlsConnectOptions,
+  normalizeCaPem,
+  tlsPolicyFromProxyOptions,
+} from "./tlsTrust.js";
 
 const CLAUDE_UA_PROBE = /claude-cli\/\d/;
 function hasClaudeCliHeader(headers) {
@@ -21,6 +27,16 @@ function hasClaudeCliHeader(headers) {
 
 const proxyDispatchers = new Map();
 const directDispatchers = new Map();
+
+// Captured before the patch at the bottom of this module replaces globalThis.fetch.
+// Bun's native fetch ignores undici dispatchers but honours a `tls` option, so the
+// runtime-specific branch below needs the untouched implementation.
+const ORIGINAL_FETCH = globalThis.fetch;
+
+/** Bun ignores undici dispatchers; its fetch takes TLS options directly. */
+export function isBunRuntime() {
+  return typeof Bun !== "undefined" || Boolean(process.versions?.bun);
+}
 
 export function resetDirectDispatchersForTests() {
   directDispatchers.clear();
@@ -335,23 +351,46 @@ const TLS_ECDH_CURVE = process.env.NINEROUTER_TLS_ECDH_CURVE || "X25519";
 // one broken-family network by breaking the other (see claude-code#20240).
 // requestTls must stay TLS-options-only (connect-level options belong in `connect`).
 const EYEBALLS_CONNECT = { autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 };
-function buildConnectOptions(insecure) {
-  return { ...EYEBALLS_CONNECT, ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) };
+function buildConnectOptions(insecure, tlsCa) {
+  return {
+    ...EYEBALLS_CONNECT,
+    ecdhCurve: TLS_ECDH_CURVE,
+    ...buildTlsConnectOptions({ ca: tlsCa, insecure }),
+  };
+}
+
+// Dispatcher cache key fragment. The full PEM is too large for a Map key that is
+// also logged/compared often, so hash it; collisions are irrelevant here.
+function tlsCacheKey(tlsCa) {
+  if (!tlsCa) return "none";
+  return createHash("sha256").update(tlsCa).digest("hex").slice(0, 16);
 }
 
 function evictOldest(cacheMap) {
-  if (cacheMap.size >= MEMORY_CONFIG.proxyDispatchersMaxSize) {
-    cacheMap.delete(cacheMap.keys().next().value);
-  }
+  if (cacheMap.size < MEMORY_CONFIG.proxyDispatchersMaxSize) return;
+  const oldestKey = cacheMap.keys().next().value;
+  const oldest = cacheMap.get(oldestKey);
+  cacheMap.delete(oldestKey);
+  // Deleting the reference is not enough. An undici Agent keeps its pooled
+  // sockets until close() runs, so without this each eviction (now more
+  // frequent, since the cache key carries the endpoint CA) leaks a live pool.
+  Promise.resolve(oldest?.close?.()).catch(() => {});
 }
 
-async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout) {
+async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout, tlsCa) {
   const cached = directDispatchers.get(key);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh insertion order. Eviction is FIFO, and once the cache key carries a
+    // per-endpoint CA (>20 CA keys in rotation) a hot key would be dropped on the
+    // next insert and the connection re-handshaked every request.
+    directDispatchers.delete(key);
+    directDispatchers.set(key, cached);
+    return cached;
+  }
   const { Agent } = await import("undici");
   evictOldest(directDispatchers);
   const agent = new Agent({
-    connect: buildConnectOptions(insecure),
+    connect: buildConnectOptions(insecure, tlsCa),
     keepAliveTimeout,
     keepAliveMaxTimeout,
   });
@@ -362,25 +401,27 @@ async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAlive
 /**
  * Shared direct dispatcher with capped keep-alive TTL. Prevents undici from
  * reusing idle sockets that upstream edges (NVIDIA NIM, Cloudflare) silently
- * dropped without sending a TCP RST.
+ * dropped without sending a TCP RST. `tlsCa` trusts a per-endpoint CA on top of
+ * the system store; it never disables chain or hostname verification.
  */
-export function getDirectDispatcher(insecure = false) {
+export function getDirectDispatcher(insecure = false, tlsCa = null) {
   const { keepAliveTimeout, keepAliveMaxTimeout } = resolveKeepAliveTimeouts();
-  const key = `direct::${insecure ? "insecure" : "secure"}::${keepAliveTimeout}::${keepAliveMaxTimeout}`;
-  return getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout);
+  const key = `direct::${insecure ? "insecure" : "secure"}::${keepAliveTimeout}::${keepAliveMaxTimeout}::ca=${tlsCacheKey(tlsCa)}`;
+  return getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout, tlsCa);
 }
 
 /**
  * No-keep-alive retry dispatcher (`keepAliveTimeout: 1ms`) — guarantees a fresh
  * TCP/TLS connection after a poisoned pooled socket or a connect timeout.
  */
-export function getFreshRetryDispatcher(insecure = false) {
-  const key = `fresh::${insecure ? "insecure" : "secure"}`;
+export function getFreshRetryDispatcher(insecure = false, tlsCa = null) {
+  const key = `fresh::${insecure ? "insecure" : "secure"}::ca=${tlsCacheKey(tlsCa)}`;
   return getOrCreateDirectAgent(
     key,
     insecure,
     FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
-    FRESH_RETRY_KEEPALIVE_TIMEOUT_MS
+    FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+    tlsCa
   );
 }
 
@@ -389,10 +430,10 @@ export function getFreshRetryDispatcher(insecure = false) {
  * Always returns a dispatcher — the direct path needs the custom Agent too,
  * otherwise the default global agent's ClientHello gets RST-ed by DPI.
  */
-async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = false) {
+async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = false, tlsCa = null) {
   const normalized = normalizeProxyUrl(proxyUrl);
   if (!normalized) {
-    return forceFreshSocket ? getFreshRetryDispatcher(insecure) : getDirectDispatcher(insecure);
+    return forceFreshSocket ? getFreshRetryDispatcher(insecure, tlsCa) : getDirectDispatcher(insecure, tlsCa);
   }
 
   // A fresh-socket retry must not reuse the pooled proxy agent: the dead socket it
@@ -400,7 +441,7 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
   // own cache entry and the no-keep-alive TTL, mirroring the direct path's
   // getFreshRetryDispatcher — without this, forceFreshSocket is a no-op behind a
   // proxy and the retry reuses the very connection that just died.
-  const key = `${normalized}::${insecure ? "insecure" : "secure"}::${forceFreshSocket ? "fresh" : "pooled"}`;
+  const key = `${normalized}::${insecure ? "insecure" : "secure"}::${forceFreshSocket ? "fresh" : "pooled"}::ca=${tlsCacheKey(tlsCa)}`;
   if (!proxyDispatchers.has(key)) {
     // Evict oldest entry if max size reached — and actually close it, or its
     // pooled sockets stay open for the life of the process.
@@ -416,9 +457,16 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
         ? { keepAliveTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS, keepAliveMaxTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS }
         : resolveKeepAliveTimeouts()),
       connect: EYEBALLS_CONNECT,
-      requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) },
+      // ecdhCurve belongs here: inside a CONNECT tunnel this is the only TLS
+      // handshake that gets a ClientHello we control (see note above).
+      requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...buildTlsConnectOptions({ ca: tlsCa, insecure }) },
     });
     proxyDispatchers.set(key, dispatcher);
+  } else {
+    // Same LRU touch as the direct cache: keep hot proxy+CA keys alive.
+    const cached = proxyDispatchers.get(key);
+    proxyDispatchers.delete(key);
+    proxyDispatchers.set(key, cached);
   }
 
   return proxyDispatchers.get(key);
@@ -437,7 +485,59 @@ function isReplaySafeRequest(options) {
   );
 }
 
-async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = false) {
+const relayTlsWarnedHosts = new Set();
+function warnRelayTlsOnce(hostname, insecure) {
+  if (relayTlsWarnedHosts.has(hostname)) return;
+  if (relayTlsWarnedHosts.size > 64) relayTlsWarnedHosts.clear();
+  relayTlsWarnedHosts.add(hostname);
+  console.warn(
+    `[ProxyFetch] ${insecure ? "skip-verify" : "custom CA"} is ignored for ${hostname}: ` +
+    "the Vercel relay terminates TLS at its own edge, so that policy cannot travel with the request"
+  );
+}
+
+function isStrictTls(options, tlsCa, tlsInsecure) {
+  return options.strictTls === true
+    || process.env.STRICT_SSL === "true"
+    || process.env.STRICT_SSL === "1"
+    || Boolean(tlsCa)
+    || tlsInsecure === true;
+}
+
+/**
+ * Bun's fetch is not undici: it ignores `dispatcher` for both the proxy and the
+ * TLS policy, but accepts `proxy` and `tls` directly. Without this branch a Bun
+ * deployment silently loses its CA, its skip-verification flag, AND its proxy —
+ * the request would leave over the direct interface.
+ */
+async function bunFetchWithTlsFallback(url, options, proxyUrl, tlsCa, tlsInsecure) {
+  const init = { ...options };
+  delete init.dispatcher;
+  delete init.directFetch;
+  const tlsConnect = buildTlsConnectOptions({ ca: tlsCa, insecure: tlsInsecure });
+  if (Object.keys(tlsConnect).length) init.tls = tlsConnect;
+  if (proxyUrl) init.proxy = proxyUrl;
+  try {
+    return await ORIGINAL_FETCH(url, init);
+  } catch (err) {
+    const isStrictSsl = isStrictTls(options, tlsCa, tlsInsecure);
+    if (!isStrictSsl && isTlsCertError(err) && isBodyReplaySafe(options.body)) {
+      console.warn(`[ProxyFetch] TLS cert verification failed (${err.cause?.code || err.code}), retrying with insecure TLS: ${safeTargetHost(url)}`);
+      return await ORIGINAL_FETCH(url, { ...init, tls: { rejectUnauthorized: false } });
+    }
+    throw err;
+  }
+}
+
+async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = false, tls = null) {
+  const tlsCa = normalizeCaPem(tls?.ca);
+  const tlsInsecure = tls?.insecure === true;
+  // Bun ignores undici dispatchers entirely (proxy and TLS alike), so hand both
+  // to its own fetch. Kept outside the try on purpose: its fallback is complete,
+  // and re-entering the Node catch would retry a third time through undici.
+  if (isBunRuntime() && !options.directFetch) {
+    return await bunFetchWithTlsFallback(url, options, proxyUrl, tlsCa, tlsInsecure);
+  }
   try {
     // Protocol adapters may need Node's HTTP/1 transport on the direct path.
     // Keep proxy/no-proxy resolution and strict-proxy enforcement here.
@@ -447,19 +547,29 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
     // dispatcher (the pinned-IP image fetch) is only a transport detail, and
     // letting it win silently routes that request around the proxy. With no
     // proxy the caller's dispatcher is kept, else we attach the shared agent.
+    // A caller dispatcher also outranks the endpoint TLS policy, so anything that
+    // builds one has to attach that policy itself — fetchPublic does it through
+    // its `tls` option (ssrfGuard.js), which is how search/image downloads keep
+    // their DNS pinning AND honour a node's CA.
+    if (!proxyUrl && options.dispatcher && (tlsCa || tlsInsecure)) {
+      dbg("TLS", "caller dispatcher wins over the endpoint TLS policy — it must carry the policy itself");
+    }
     const dispatcher = (proxyUrl || !options.dispatcher)
-      ? await getDispatcher(proxyUrl, false, forceFreshSocket)
+      ? await getDispatcher(proxyUrl, tlsInsecure, forceFreshSocket, tlsCa)
       : options.dispatcher;
     return await rawFetch(url, { ...options, dispatcher });
   } catch (err) {
-    const isStrictSsl = options.strictTls === true || process.env.STRICT_SSL === "true" || process.env.STRICT_SSL === "1";
+    // An explicit CA means the caller asked for verification; never trade it for
+    // the insecure retry below (that would silently ignore a bad/hostname-only
+    // mismatch). tlsInsecure already never verifies, so it needs no retry either.
+    const isStrictSsl = isStrictTls(options, tlsCa, tlsInsecure);
     if (!isStrictSsl && isTlsCertError(err)) {
       if (!isBodyReplaySafe(options.body)) {
         throw err;
       }
       // ponytail: in-memory insecure agent fallback for self-signed MITM corporate/antivirus certs
       console.warn(`[ProxyFetch] TLS cert verification failed (${err.cause?.code || err.code}), retrying with insecure TLS: ${safeTargetHost(url)}`);
-      const insecureDispatcher = await getDispatcher(proxyUrl, true, forceFreshSocket);
+      const insecureDispatcher = await getDispatcher(proxyUrl, true, forceFreshSocket, tlsCa);
       return await rawFetch(url, { ...options, dispatcher: insecureDispatcher });
     }
 
@@ -480,7 +590,7 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
       && isStaleSocketError(err)
     ) {
       dbg("FETCH", `stale keep-alive socket (${err.cause?.code || err.code || err.message}), retrying on fresh socket: ${safeTargetHost(url)}`);
-      return await fetchWithTlsFallback(url, options, proxyUrl, true);
+      return await fetchWithTlsFallback(url, options, proxyUrl, true, tls);
     }
     throw err;
   }
@@ -582,6 +692,12 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   }
   const targetUrl = typeof url === "string" ? url : url.toString();
 
+  // Per-endpoint TLS policy set from the connection/node UI: `tlsCa` adds a
+  // private CA on top of the system store (chain and hostname still verified),
+  // `tlsInsecure` skips verification for this endpoint only. Both stay scoped to
+  // this request.
+  const tlsOptions = tlsPolicyFromProxyOptions(proxyOptions);
+
   // Connection-level NO_PROXY is an explicit direct route. Resolve it before
   // relay/env handling so a bypass cannot accidentally leave through either.
   const connectionProxy = resolveConnectionProxy(targetUrl, proxyOptions);
@@ -600,6 +716,12 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       "x-relay-target": `${parsed.protocol}//${parsed.host}`,
       "x-relay-path": `${parsed.pathname}${parsed.search}`,
     };
+    // The relay terminates TLS on its own edge, so neither an endpoint CA nor
+    // skip-verification can travel with the request. Say so once per host instead
+    // of letting a private-CA node fail with an unrelated-looking relay error.
+    if (tlsOptions.ca || tlsOptions.insecure) {
+      warnRelayTlsOnce(parsed.hostname, Boolean(tlsOptions.insecure));
+    }
     return await rawFetch(vercelRelayUrl, { ...options, headers: relayHeaders });
   }
 
@@ -632,7 +754,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     if (proxyUrl) {
       // Proxy resolves DNS externally (not affected by /etc/hosts) — use proxy directly
       try {
-        return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
+        return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket, tlsOptions);
       } catch (proxyError) {
         if (proxyOptions?.strictProxy === true) {
           throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${proxyError.message}`);
@@ -653,14 +775,14 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
 
   if (proxyUrl) {
     try {
-      return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
+      return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket, tlsOptions);
     } catch (proxyError) {
       // If strictProxy is enabled, fail hard instead of falling back to direct
       if (proxyOptions?.strictProxy === true) {
         throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${proxyError.message}`);
       }
       console.warn(`[ProxyFetch] Proxy failed, falling back to direct: ${proxyError.message}`);
-      return fetchWithTlsFallback(url, options, null, forceFreshSocket);
+      return fetchWithTlsFallback(url, options, null, forceFreshSocket, tlsOptions);
     }
   }
 
@@ -684,7 +806,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
 
   // got-scraping disabled — use native fetch directly
   // (Re-enable per-host by wrapping with tryGotScrapingFetch when needed)
-  return fetchWithTlsFallback(url, options, null, forceFreshSocket);
+  return fetchWithTlsFallback(url, options, null, forceFreshSocket, tlsOptions);
 }
 
 /**

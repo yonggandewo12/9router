@@ -14,6 +14,35 @@ const path = require("path");
 const os = require("os");
 
 const home = () => os.homedir();
+
+// Every tool below resolves its own config location, in this order:
+//   1. the tool's documented env override (CODEX_HOME, CLAUDE_CONFIG_DIR, …)
+//   2. XDG_CONFIG_HOME / XDG_DATA_HOME when set
+//   3. `~/.config/<tool>` or `~/.local/share/<tool>`
+//
+// Windows is NOT special-cased to %APPDATA% on purpose: these CLIs call
+// os.homedir()/dirs::home_dir() (=%USERPROFILE%) or emulate XDG themselves, so
+// `%USERPROFILE%\.config\opencode` is the real location there. Rewriting these to
+// AppData would make `connect` write files the tools never read.
+const expandHome = (value) => {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (raw === "~") return home();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(home(), raw.slice(2));
+  return path.resolve(raw);
+};
+
+const envDir = (...names) => {
+  for (const name of names) {
+    const value = expandHome(process.env[name]);
+    if (value) return value;
+  }
+  return "";
+};
+
+const xdgConfigHome = () => envDir("XDG_CONFIG_HOME") || path.join(home(), ".config");
+const xdgDataHome = () => envDir("XDG_DATA_HOME") || path.join(home(), ".local", "share");
+
 const v1 = (baseUrl) => (baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`);
 const isStr = (v) => typeof v === "string" && v.length > 0;
 
@@ -66,7 +95,8 @@ const CLAUDE_MODELS = [
   { flag: "haiku", envKey: "ANTHROPIC_DEFAULT_HAIKU_MODEL" },
 ];
 const CLAUDE_RESET_KEYS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", ...CLAUDE_MODELS.map((m) => m.envKey)];
-const claudePath = () => path.join(home(), ".claude", "settings.json");
+const claudeDir = () => envDir("CLAUDE_CONFIG_DIR") || path.join(home(), ".claude");
+const claudePath = () => path.join(claudeDir(), "settings.json");
 
 const claude = {
   id: "claude",
@@ -107,7 +137,8 @@ const claude = {
 };
 
 // ── OpenAI Codex CLI ────────────────────────────────────────────────────────
-const codexPath = () => path.join(home(), ".codex", "config.toml");
+const codexDir = () => envDir("CODEX_HOME") || path.join(home(), ".codex");
+const codexPath = () => path.join(codexDir(), "config.toml");
 
 const codex = {
   id: "codex",
@@ -181,7 +212,8 @@ const codex = {
 };
 
 // ── OpenCode ────────────────────────────────────────────────────────────────
-const opencodePath = () => path.join(home(), ".config", "opencode", "opencode.json");
+const opencodeDir = () => envDir("OPENCODE_CONFIG_DIR") || path.join(xdgConfigHome(), "opencode");
+const opencodePath = () => path.join(opencodeDir(), "opencode.json");
 
 const opencode = {
   id: "opencode",
@@ -293,7 +325,10 @@ const droid = {
 };
 
 // ── Crush ───────────────────────────────────────────────────────────────────
-const crushPath = () => path.join(process.env.XDG_CONFIG_HOME || path.join(home(), ".config"), "crush", "crush.json");
+// CRUSH_GLOBAL_CONFIG is deliberately NOT honoured here: it points at the newer
+// Bash-style `crushrc` file, not this JSON, so treating it as crush.json would
+// write to the wrong artifact. XDG_CONFIG_HOME is the safe override.
+const crushPath = () => path.join(xdgConfigHome(), "crush", "crush.json");
 
 const crush = {
   id: "crush",
@@ -334,7 +369,7 @@ const crush = {
 };
 
 // ── Kilo Code (CLI auth only; VS Code settings left to the dashboard) ───────
-const kiloPath = () => path.join(home(), ".local", "share", "kilo", "auth.json");
+const kiloPath = () => path.join(xdgDataHome(), "kilo", "auth.json");
 
 const kilo = {
   id: "kilo",
@@ -365,7 +400,7 @@ const kilo = {
 };
 
 // ── Cline CLI ───────────────────────────────────────────────────────────────
-const clineDir = () => path.join(home(), ".cline", "data");
+const clineDir = () => envDir("CLINE_DATA_DIR") || (envDir("CLINE_DIR") ? path.join(envDir("CLINE_DIR"), "data") : path.join(home(), ".cline", "data"));
 const clineState = () => path.join(clineDir(), "globalState.json");
 const clineSecrets = () => path.join(clineDir(), "secrets.json");
 
@@ -428,7 +463,8 @@ const cline = {
 // ── Pi (pi-coding-agent) ────────────────────────────────────────────────────
 // Prefers ~/.pi/agent/models.json; an existing legacy ~/.pi/models.json is used instead.
 const piPath = () => {
-  const agent = path.join(home(), ".pi", "agent", "models.json");
+  const agentDir = envDir("PI_CODING_AGENT_DIR") || path.join(home(), ".pi", "agent");
+  const agent = path.join(agentDir, "models.json");
   const root = path.join(home(), ".pi", "models.json");
   return !fs.existsSync(agent) && fs.existsSync(root) ? root : agent;
 };
@@ -481,7 +517,7 @@ const pi = {
 // Proxy discovery lists every server model under /model, so no model is written.
 // The dashboard also mirrors the key into agent.db; models.yml is the primary
 // source, so that best-effort sqlite write is skipped here.
-const ompPath = () => path.join(home(), ".omp", "agent", "models.yml");
+const ompPath = () => path.join(envDir("PI_CONFIG_DIR", "OMP_CONFIG_DIR") || path.join(home(), ".omp", "agent"), "models.yml");
 
 async function readYaml(file) {
   let text;

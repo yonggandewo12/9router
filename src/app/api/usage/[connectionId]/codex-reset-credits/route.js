@@ -69,6 +69,8 @@ async function getCodexConnection(connectionId) {
     connectionProxyUrl: proxyConfig.connectionProxyUrl || "",
     connectionNoProxy: proxyConfig.connectionNoProxy || "",
     vercelRelayUrl: proxyConfig.vercelRelayUrl || "",
+    tlsCa: proxyConfig.tlsCa || "",
+    tlsInsecure: proxyConfig.tlsInsecure === true,
     strictProxy: false,
   };
 

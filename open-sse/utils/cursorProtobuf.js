@@ -412,6 +412,9 @@ export function encodeCursorSetting() {
   );
 
   return concatArrays(
+    // Not a filesystem path: this is the literal settings key Cursor's client
+    // sends on the wire, captured from live IDE traffic. It keeps the Windows
+    // separator on every OS — do not "fix" it into path.join().
     encodeField(FIELD.SETTING_PATH, WIRE_TYPE.LEN, "cursor\\aisettings"),
     encodeField(FIELD.SETTING_UNKNOWN_3, WIRE_TYPE.LEN, new Uint8Array(0)),
     encodeField(FIELD.SETTING_UNKNOWN_6, WIRE_TYPE.LEN, unknown6),
@@ -420,10 +423,35 @@ export function encodeCursorSetting() {
   );
 }
 
+// Cursor's own vocabulary differs per field, and only one direction is backed by
+// evidence:
+//   - "win32" -> "windows" is what every public reverse-engineering project uses
+//     (nobody sends win32), so we normalise it.
+//   - "darwin" is left as-is on purpose. The old value has been in the wire format
+//     for months of working macOS traffic, no test pins it, and no capture proves
+//     the protobuf field wants "macos" — the header (x-cursor-client-os) and the
+//     protobuf are separate fields that upstream evidently does not cross-check.
+//     Changing a proven value for an unproven one is the riskier direction.
+const CURSOR_PLATFORM = { win32: "windows" };
+const CURSOR_ARCH = { arm64: "aarch64", x64: "x64" };
+
+// Guarded like the original header builder: these utils were written to survive
+// being imported where `process` is absent.
+const currentPlatform = () => (typeof process !== "undefined" ? process.platform : undefined);
+const currentArch = () => (typeof process !== "undefined" ? process.arch : undefined);
+
+export function cursorPlatformName(platform = currentPlatform()) {
+  return CURSOR_PLATFORM[platform] || platform || "linux";
+}
+
+export function cursorArchName(arch = currentArch()) {
+  return CURSOR_ARCH[arch] || "x64";
+}
+
 export function encodeMetadata() {
   return concatArrays(
-    encodeField(FIELD.META_PLATFORM, WIRE_TYPE.LEN, process.platform || "linux"),
-    encodeField(FIELD.META_ARCH, WIRE_TYPE.LEN, process.arch || "x64"),
+    encodeField(FIELD.META_PLATFORM, WIRE_TYPE.LEN, cursorPlatformName()),
+    encodeField(FIELD.META_ARCH, WIRE_TYPE.LEN, cursorArchName()),
     encodeField(FIELD.META_VERSION, WIRE_TYPE.LEN, process.version || "v20.0.0"),
     encodeField(FIELD.META_CWD, WIRE_TYPE.LEN, process.cwd?.() || "/"),
     encodeField(FIELD.META_TIMESTAMP, WIRE_TYPE.LEN, new Date().toISOString())

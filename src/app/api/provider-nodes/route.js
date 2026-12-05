@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createProviderNode, getProviderNodes } from "@/models";
 import { OPENAI_COMPATIBLE_PREFIX, ANTHROPIC_COMPATIBLE_PREFIX, CUSTOM_EMBEDDING_PREFIX } from "@/shared/constants/providers";
 import { findPrefixConflict } from "@/lib/providerPrefix";
+import { normalizeTlsPatch } from "@/lib/network/tlsConfig";
 import { generateId } from "@/shared/utils";
 
 export const dynamic = "force-dynamic";
@@ -33,7 +34,7 @@ export async function GET() {
 export async function POST(request) {
   try {
     const body = await request.json();
-    const { name, prefix, apiType, baseUrl, type } = body;
+    const { name, prefix, apiType, baseUrl, type, tlsCa, tlsInsecure } = body;
 
     if (!name?.trim()) {
       return NextResponse.json({ error: "Name is required" }, { status: 400 });
@@ -46,6 +47,20 @@ export async function POST(request) {
     const conflict = await findPrefixConflict(prefix);
     if (conflict) {
       return NextResponse.json({ error: conflict }, { status: 400 });
+    }
+
+    let tlsConfig;
+    try {
+      const rawTls = {};
+      if (tlsCa !== undefined) rawTls.tlsCa = tlsCa;
+      if (tlsInsecure !== undefined) rawTls.tlsInsecure = tlsInsecure;
+      const patch = normalizeTlsPatch(rawTls) || {};
+      tlsConfig = {
+        tlsCa: patch.tlsCa ?? null,
+        tlsInsecure: patch.tlsInsecure === true,
+      };
+    } catch (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
     // Determine type
@@ -63,6 +78,7 @@ export async function POST(request) {
         apiType,
         baseUrl: (baseUrl || OPENAI_COMPATIBLE_DEFAULTS.baseUrl).trim(),
         name: name.trim(),
+        ...tlsConfig,
       });
       return NextResponse.json({ node }, { status: 201 });
     }
@@ -80,6 +96,7 @@ export async function POST(request) {
         prefix: prefix.trim(),
         baseUrl: sanitizedBaseUrl,
         name: name.trim(),
+        ...tlsConfig,
       });
       return NextResponse.json({ node }, { status: 201 });
     }
@@ -98,6 +115,7 @@ export async function POST(request) {
         prefix: prefix.trim(),
         baseUrl: sanitizedBaseUrl,
         name: name.trim(),
+        ...tlsConfig,
       });
       return NextResponse.json({ node }, { status: 201 });
     }

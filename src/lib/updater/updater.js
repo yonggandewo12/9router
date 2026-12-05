@@ -177,10 +177,18 @@ function runInstall() {
 
 function openBrowser(url) {
   const platform = process.platform;
-  const cmd = platform === "darwin" ? `open "${url}"`
-    : platform === "win32" ? `start "" "${url}"`
-    : `xdg-open "${url}"`;
-  try { spawn(cmd, { shell: true, detached: true, stdio: "ignore" }).unref(); } catch { /* ignore */ }
+  // argv array, no shell: a url built from a configured host must not be
+  // re-parsed by cmd.exe/sh, and windowsHide keeps the console window away.
+  const [cmd, args] = platform === "darwin"
+    ? ["open", [url]]
+    : platform === "win32"
+      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+      : ["xdg-open", [url]];
+  try {
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true });
+    child.on("error", () => {});
+    child.unref();
+  } catch { /* ignore */ }
 }
 
 // Wait until app port is listening (server alive again), then open dashboard

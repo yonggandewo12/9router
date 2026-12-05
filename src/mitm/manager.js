@@ -131,7 +131,11 @@ function isProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err.code === "EACCES";
+    // EPERM is what "the process exists but belongs to another user" returns;
+    // process.kill never yields EACCES. Reading only EACCES here declared a
+    // root-owned MITM server dead, so the manager reused its lock, skipped
+    // cleanup and started a second listener on 443.
+    return !!err && (err.code === "EPERM" || err.code === "EACCES");
   }
 }
 

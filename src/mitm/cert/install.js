@@ -183,7 +183,7 @@ async function updateNssDatabases(certPath, action = 'add') {
   const certName = "9Router MITM Root CA";
   
   const script = `
-    if ! command -v certutil &> /dev/null; then
+    if ! command -v certutil >/dev/null 2>&1; then
       exit 0
     fi
     
@@ -219,7 +219,13 @@ async function updateNssDatabases(certPath, action = 'add') {
   `;
   
   return new Promise((resolve) => {
-    exec(script, { shell: "/bin/bash" }, () => resolve());
+    // /bin/sh, not /bin/bash: the script is plain POSIX, and Alpine/distroless
+    // and NixOS images have no /bin/bash — the callback swallowed that error, so
+    // the install reported success while the NSS databases stayed untouched.
+    exec(script, { shell: "/bin/sh", encoding: "utf8" }, (err, stdout, stderr) => {
+      if (err) log(`⚠️ Cert: could not update user NSS databases (${stderr || err.message}) — trust ${certPath} manually`);
+      resolve();
+    });
   });
 }
 

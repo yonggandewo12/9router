@@ -6,6 +6,12 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("next/server", () => ({ NextResponse: { json: (body, init = {}) => Response.json(body, init) } }));
 vi.mock("@/models", () => ({ getProviderNodeById: mocks.getProviderNodeById }));
+// The route probes compatible nodes through proxyAwareFetch so per-node TLS
+// settings apply. These tests assert routing/status handling, so delegate the
+// transport to the stubbed global fetch.
+vi.mock("open-sse/utils/proxyFetch.js", () => ({
+  proxyAwareFetch: (url, options) => fetch(url, options),
+}));
 vi.mock("open-sse/services/webIdentity.js", () => ({
   hasWebIdentityProbe: (provider) => provider === "muse-web",
   fetchWebIdentity: mocks.fetchWebIdentity,

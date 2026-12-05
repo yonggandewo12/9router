@@ -344,6 +344,27 @@ Common issues and solutions when using 9Router.
 
 ---
 
+## SSL / Certificate Errors on a Custom Node
+
+**Problem:** A compatible node (or a custom embedding node) fails with `DEPTH_ZERO_SELF_SIGNED_CERT`, `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, `CERT_HAS_EXPIRED` or `ERR_TLS_CERT_ALTNAME_INVALID`, while the same URL works in a browser.
+
+**Causes:**
+- The endpoint uses a private CA that the operating system does not trust
+- The server sends an incomplete chain (leaf only, intermediate missing)
+- The certificate does not cover the hostname in your Base URL (SAN mismatch)
+
+**Solutions:**
+
+1. **Add the endpoint's CA to that node** — open the node in the dashboard, expand **TLS / Certificate**, and paste the issuing CA (or drop a `.pem` / `.crt` / `.der` file). Several certificates in one paste are fine; a chain works.
+   The CA is appended to the system trust store, so chain and hostname verification stay on and other endpoints are unaffected.
+2. **Check the hostname** — `ERR_TLS_CERT_ALTNAME_INVALID` means the certificate does not cover the host in your Base URL. Fix the Base URL or reissue the certificate; a CA cannot repair a hostname mismatch.
+3. **Last resort: skip verification for that node only** — turn on **Skip certificate verification**. Anyone on the network path can then impersonate that endpoint, so prefer the CA. The stored CA is kept and simply unused while the switch is on.
+4. The **Check** button in the node dialog uses the same TLS settings you are editing, so an unsaved CA still verifies there.
+
+Note: these settings do not travel through the Vercel relay, which terminates TLS at its own edge.
+
+---
+
 ## Need More Help?
 
 - **GitHub Issues:** [github.com/decolua/9router/issues](https://github.com/decolua/9router/issues)

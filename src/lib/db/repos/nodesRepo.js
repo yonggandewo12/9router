@@ -62,6 +62,8 @@ export async function createProviderNode(data) {
     prefix: data.prefix,
     apiType: data.apiType,
     baseUrl: data.baseUrl,
+    tlsCa: data.tlsCa || null,
+    tlsInsecure: data.tlsInsecure === true,
     createdAt: now,
     updatedAt: now,
   };

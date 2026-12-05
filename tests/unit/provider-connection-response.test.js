@@ -217,3 +217,29 @@ describe("provider connection response sanitization", () => {
     expect(JSON.stringify(safe)).not.toContain(SECRET);
   });
 });
+
+describe("per-endpoint TLS in connection responses", () => {
+  const PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+
+  it("never ships the CA PEM and replaces it with a summary", () => {
+    const safe = toProviderConnectionResponse({
+      id: "connection-tls",
+      provider: "compat-node",
+      providerSpecificData: { baseUrl: "https://internal.test/v1", tlsCa: PEM, tlsInsecure: false },
+    });
+    expect(JSON.stringify(safe)).not.toContain("BEGIN CERTIFICATE");
+    expect(safe.providerSpecificData.tlsCa).toBeUndefined();
+    expect(safe.providerSpecificData.tlsInsecure).toBe(false);
+    expect(safe.providerSpecificData.tlsCaSummary).toMatchObject({ certs: 1, bytes: PEM.length });
+    expect(safe.providerSpecificData.tlsCaSummary.fingerprint).toMatch(/^sha256:[0-9a-f]{12}$/);
+  });
+
+  it("omits the summary when no CA is configured", () => {
+    const safe = toProviderConnectionResponse({
+      id: "connection-plain",
+      provider: "compat-node",
+      providerSpecificData: { baseUrl: "https://internal.test/v1" },
+    });
+    expect(safe.providerSpecificData.tlsCaSummary).toBeUndefined();
+  });
+});

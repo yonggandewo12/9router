@@ -1,11 +1,17 @@
 import { NextResponse } from "next/server";
 import { assertPublicUrl } from "@/shared/utils/ssrfGuard.js";
 import { isLocalRequest } from "@/dashboardGuard";
+import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
+import { normalizeTlsCaInput } from "@/lib/network/tlsConfig";
 
-// Fetch with timeout wrapper
-const fetchWithTimeout = (url, options, timeout = 10000) => {
+// Fetch with timeout wrapper. `tls` carries the node's unsaved CA/skip-verification
+// choice so "Check" behaves the same as the saved node will.
+const fetchWithTimeout = (url, options, timeout = 10000, tls = null) => {
+  const proxyOptions = tls && (tls.tlsCa || tls.tlsInsecure === true)
+    ? { tlsCa: tls.tlsCa || "", tlsInsecure: tls.tlsInsecure === true }
+    : null;
   return Promise.race([
-    fetch(url, options),
+    proxyAwareFetch(url, options, proxyOptions),
     new Promise((_, reject) => 
       setTimeout(() => reject(new Error("Request timeout")), timeout)
     )
@@ -30,6 +36,15 @@ const getErrorMessage = (error) => {
   if (error.message.includes("timeout")) return "Request timeout (>10s) - provider node not responding";
   if (error.cause?.code === "CERT_HAS_EXPIRED") return "SSL certificate expired";
   if (error.cause?.code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE") return "SSL certificate verification failed";
+  if (error.cause?.code === "DEPTH_ZERO_SELF_SIGNED_CERT" || error.cause?.code === "SELF_SIGNED_CERT_IN_CHAIN") {
+    return "Self-signed certificate — add its CA in this node's TLS settings";
+  }
+  if (error.cause?.code === "UNABLE_TO_GET_ISSUER_CERT_LOCALLY") {
+    return "Untrusted certificate chain — add the issuing CA in this node's TLS settings";
+  }
+  if (error.cause?.code === "ERR_TLS_CERT_ALTNAME_INVALID") {
+    return "Certificate hostname mismatch — the certificate must cover this Base URL host";
+  }
   if (error.cause?.code) return `Network error: ${error.cause.code}`;
   return "Network connection failed - check URL and network connectivity";
 };
@@ -55,7 +70,14 @@ const getChatErrorMessage = (status) => {
 export async function POST(request) {
   try {
     const body = await request.json();
-    const { baseUrl, apiKey, type, modelId } = body;
+    const { baseUrl, apiKey, type, modelId, tlsCa, tlsInsecure } = body;
+    let normalizedCa;
+    try {
+      normalizedCa = tlsInsecure === true ? null : normalizeTlsCaInput(tlsCa);
+    } catch (error) {
+      return NextResponse.json({ valid: false, error: error.message }, { status: 400 });
+    }
+    const tls = { tlsCa: normalizedCa, tlsInsecure };
 
     if (!baseUrl || !apiKey) {
       return NextResponse.json({ error: "Base URL and API key required" }, { status: 400 });
@@ -88,7 +110,7 @@ export async function POST(request) {
           "Content-Type": "application/json"
         },
         body: JSON.stringify({ model: modelId.trim(), input: "ping" })
-      });
+      }, 10000, tls);
       if (embedRes.ok) {
         const data = await embedRes.json().catch(() => null);
         const dims = Array.isArray(data?.data?.[0]?.embedding) ? data.data[0].embedding.length : null;
@@ -120,7 +142,7 @@ export async function POST(request) {
           "anthropic-version": "2023-06-01",
           "Authorization": `Bearer ${apiKey}`
         }
-      });
+      }, 10000, tls);
 
       if (res.ok) return NextResponse.json({ valid: true });
 
@@ -144,7 +166,7 @@ export async function POST(request) {
             messages: [{ role: "user", content: "ping" }],
             max_tokens: 1
           })
-        });
+        }, 10000, tls);
         if (chatRes.ok) {
           return NextResponse.json({ valid: true, method: "chat" });
         }
@@ -162,7 +184,7 @@ export async function POST(request) {
     const modelsUrl = `${baseUrl.replace(/\/$/, "")}/models`;
     const res = await fetchWithTimeout(modelsUrl, {
       headers: { "Authorization": `Bearer ${apiKey}` },
-    });
+    }, 10000, tls);
 
     if (res.ok) return NextResponse.json({ valid: true });
 
@@ -184,7 +206,7 @@ export async function POST(request) {
           messages: [{ role: "user", content: "ping" }],
           max_tokens: 1
         })
-      });
+      }, 10000, tls);
       if (chatRes.ok) {
         return NextResponse.json({ valid: true, method: "chat" });
       }

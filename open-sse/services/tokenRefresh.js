@@ -153,6 +153,11 @@ function connectionProxyOptions(c) {
     vercelRelayUrl: c?.providerSpecificData?.vercelRelayUrl || "",
     proxyPoolId: c?.providerSpecificData?.connectionProxyPoolId || c?.providerSpecificData?.proxyPoolId || null,
     strictProxy: c?.providerSpecificData?.strictProxy === true,
+    // Same reason as the four fields above: a token minted over a connection that
+    // the operator configured to need a private CA must not be verified against
+    // the system store only, or the refresh fails while chat works.
+    tlsCa: c?.providerSpecificData?.tlsCa || "",
+    tlsInsecure: c?.providerSpecificData?.tlsInsecure === true,
   };
 }
 
@@ -229,6 +234,8 @@ function credentialsWithProxyOptions(credentials, proxyOptions) {
     connectionProxyPoolId: proxyOptions.connectionProxyPoolId ?? proxyOptions.proxyPoolId,
     vercelRelayUrl: proxyOptions.vercelRelayUrl,
     strictProxy: proxyOptions.strictProxy,
+    tlsCa: proxyOptions.tlsCa,
+    tlsInsecure: proxyOptions.tlsInsecure,
   };
   for (const [key, value] of Object.entries(fields)) {
     if (value !== undefined) providerSpecificData[key] = value;

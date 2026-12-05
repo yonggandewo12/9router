@@ -105,6 +105,8 @@ function buildProxyOptions(cfg) {
     connectionProxyUrl: cfg.connectionProxyUrl || "",
     connectionNoProxy: cfg.connectionNoProxy || "",
     vercelRelayUrl: cfg.vercelRelayUrl || "",
+    tlsCa: cfg.tlsCa || "",
+    tlsInsecure: cfg.tlsInsecure === true,
     strictProxy: false,
   };
 }

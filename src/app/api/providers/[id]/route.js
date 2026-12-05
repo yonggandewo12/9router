@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { normalizeTlsPatch } from "@/lib/network/tlsConfig";
 import {
   getProviderConnectionById,
   getProxyPoolById,
@@ -211,6 +212,15 @@ export async function PUT(request, { params }) {
       return NextResponse.json({ error: proxyConfig.error }, { status: 400 });
     }
 
+    let tlsProviderSpecificData = providerSpecificData;
+    if (providerSpecificData && typeof providerSpecificData === "object") {
+      try {
+        tlsProviderSpecificData = normalizeTlsPatch(providerSpecificData);
+      } catch (error) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
+    }
+
     const proxyPoolResult = await normalizeProxyPoolUpdate(body.proxyPoolId);
     if (proxyPoolResult.error) {
       return NextResponse.json({ error: proxyPoolResult.error }, { status: 400 });
@@ -232,12 +242,12 @@ export async function PUT(request, { params }) {
     if (
       shouldMergeProviderSpecificData(
         existing.providerSpecificData,
-        providerSpecificData,
+        tlsProviderSpecificData,
         proxyConfig.hasAnyProxyField,
         proxyPoolResult.hasProxyPoolField
       )
     ) {
-      const providerSpecificDataPatch = { ...(providerSpecificData || {}) };
+      const providerSpecificDataPatch = { ...(tlsProviderSpecificData || {}) };
       deleteProviderSpecificData = [];
       const isAwsCredential = usesAwsCredentialForm(existing.provider);
       // The edit form cannot read the stored token back. An empty password field means

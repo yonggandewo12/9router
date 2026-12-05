@@ -2,13 +2,14 @@ import { NextResponse } from "next/server";
 import { deleteCustomModelsByProvider, deleteModelAliasesForProvider, deleteProviderConnectionsByProvider, deleteProviderNode, enableModels, getProviderConnections, getProviderNodeById, getProviderNodes, updateProviderConnection, updateProviderNode } from "@/models";
 import { findPrefixConflict } from "@/lib/providerPrefix";
 import { isReservedProviderName } from "@/shared/constants/providers";
+import { normalizeTlsPatch } from "@/lib/network/tlsConfig";
 
 // PUT /api/provider-nodes/[id] - Update provider node
 export async function PUT(request, { params }) {
   try {
     const { id } = await params;
     const body = await request.json();
-    const { name, prefix, apiType, baseUrl } = body;
+    const { name, prefix, apiType, baseUrl, tlsCa, tlsInsecure } = body;
     const node = await getProviderNodeById(id);
 
     if (!node) {
@@ -70,6 +71,20 @@ export async function PUT(request, { params }) {
       updates.apiType = apiType;
     }
 
+    // Endpoint-level TLS policy. undefined keeps the stored value; null/"" clears
+    // the CA. Validation happens before the node row changes so a bad PEM cannot
+    // leave the node half-updated.
+    let tlsPatch = {};
+    try {
+      const rawTls = {};
+      if (tlsCa !== undefined) rawTls.tlsCa = tlsCa;
+      if (tlsInsecure !== undefined) rawTls.tlsInsecure = tlsInsecure;
+      tlsPatch = normalizeTlsPatch(rawTls) || {};
+    } catch (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+    Object.assign(updates, tlsPatch);
+
     const updated = await updateProviderNode(id, updates);
 
     const connections = await getProviderConnections({ provider: id });
@@ -80,6 +95,13 @@ export async function PUT(request, { params }) {
           ...(node.type === "openai-compatible" ? { apiType } : {}),
           baseUrl: sanitizedBaseUrl,
           nodeName: updated.name,
+          // Reader treats "" / undefined as "no private CA", so clearing the node
+          // field also clears it on every connection under the node.
+          // Presence is read off the validated patch: when the paste was unusable
+          // normalizeTlsPatch drops the key, and the stored CA must survive on the
+          // connections exactly as it does on the node row.
+          ...(Object.prototype.hasOwnProperty.call(tlsPatch, "tlsCa") ? { tlsCa: tlsPatch.tlsCa || "" } : {}),
+          ...(Object.prototype.hasOwnProperty.call(tlsPatch, "tlsInsecure") ? { tlsInsecure: tlsPatch.tlsInsecure === true } : {}),
         },
       })
     )));

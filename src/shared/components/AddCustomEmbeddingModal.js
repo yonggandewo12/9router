@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
-import { Modal, Input, Button, Badge } from "@/shared/components";
+import { Modal, Input, Button, Badge, TlsEndpointSection } from "@/shared/components";
 
 const DEFAULT_BASE_URL = "https://api.openai.com/v1";
 
@@ -20,6 +20,8 @@ export default function AddCustomEmbeddingModal({ isOpen, onClose, onCreated, on
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
   const [submitError, setSubmitError] = useState(null);
+  const [tlsCa, setTlsCa] = useState("");
+  const [tlsInsecure, setTlsInsecure] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -33,8 +35,12 @@ export default function AddCustomEmbeddingModal({ isOpen, onClose, onCreated, on
         prefix: node.prefix || "",
         baseUrl: node.baseUrl || DEFAULT_BASE_URL,
       });
+      setTlsCa(node.tlsCa || "");
+      setTlsInsecure(node.tlsInsecure === true);
     } else {
       setFormData({ name: "", prefix: "", baseUrl: DEFAULT_BASE_URL });
+      setTlsCa("");
+      setTlsInsecure(false);
     }
   }, [isOpen, isEdit, node]);
 
@@ -48,6 +54,8 @@ export default function AddCustomEmbeddingModal({ isOpen, onClose, onCreated, on
         name: formData.name,
         prefix: formData.prefix,
         baseUrl: formData.baseUrl,
+        tlsCa,
+        tlsInsecure,
       };
       if (!isEdit) payload.type = "custom-embedding";
 
@@ -82,6 +90,8 @@ export default function AddCustomEmbeddingModal({ isOpen, onClose, onCreated, on
           apiKey: checkKey,
           type: "custom-embedding",
           modelId: checkModelId.trim() || undefined,
+          tlsCa,
+          tlsInsecure,
         }),
       });
       const data = await res.json();
@@ -112,6 +122,8 @@ export default function AddCustomEmbeddingModal({ isOpen, onClose, onCreated, on
     );
   };
 
+  const isHttps = formData.baseUrl.trim().toLowerCase().startsWith("https://");
+
   return (
     <Modal isOpen={isOpen} title={isEdit ? "Edit Custom Embedding" : "Add Custom Embedding"} onClose={onClose}>
       <div className="flex flex-col gap-4">
@@ -136,6 +148,15 @@ export default function AddCustomEmbeddingModal({ isOpen, onClose, onCreated, on
           placeholder="https://api.voyageai.com/v1"
           hint="Most embedding APIs are OpenAI-compatible: Voyage, Cohere, Jina, Mistral, Together..."
         />
+        {isHttps && (
+          <TlsEndpointSection
+            id="embed-tls-ca"
+            ca={tlsCa}
+            insecure={tlsInsecure}
+            onCaChange={setTlsCa}
+            onInsecureChange={setTlsInsecure}
+          />
+        )}
         <Input
           label="API Key (for Check)"
           type="password"
@@ -185,5 +206,7 @@ AddCustomEmbeddingModal.propTypes = {
     name: PropTypes.string,
     prefix: PropTypes.string,
     baseUrl: PropTypes.string,
+    tlsCa: PropTypes.string,
+    tlsInsecure: PropTypes.bool,
   }),
 };

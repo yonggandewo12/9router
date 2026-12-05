@@ -1,3 +1,5 @@
+const fs = require("fs");
+const path = require("path");
 const api = require("../api/client");
 const { prompt, confirm, pause } = require("../utils/input");
 const { clearScreen, showStatus, showHeader } = require("../utils/display");
@@ -813,6 +815,76 @@ async function handleAddCustomNodeConnection(node) {
 /**
  * Handle adding a new custom provider node
  */
+
+// ── Per-endpoint TLS policy (compatible nodes) ──────────────────────────────
+// The dashboard pastes PEM text; a terminal user has a file on disk instead, so
+// the CLI accepts a path (PEM or DER, converted here) and sends the same PEM text
+// the API validates server-side.
+const looksLikePath = (value) =>
+  /[\\/]/.test(value) || /\.(pem|crt|cer|der|txt)$/i.test(value);
+
+function readCaFromDisk(file) {
+  const resolved = path.resolve(file.replace(/^~(?=[/\\]|$)/, require("os").homedir()));
+  const buf = fs.readFileSync(resolved);
+  const text = buf.toString("utf8");
+  if (text.includes("-----BEGIN")) return text;
+  // PowerShell 5.1 redirections (`certutil ... > ca.pem`, Export-Certificate) are
+  // UTF-16LE; decoding them as UTF-8 yields mojibake, so check the BOM before
+  // falling through to the DER branch (the dashboard reader already does this).
+  if (buf.length > 4 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))) {
+    const decoded = new TextDecoder(buf[0] === 0xff ? "utf-16le" : "utf-16be").decode(buf.subarray(2));
+    if (decoded.includes("-----BEGIN")) return decoded;
+  }
+  // DER: wrap as base64 PEM (same conversion the dashboard does in the browser).
+  if (buf.length > 3 && buf[0] === 0x30) {
+    const body = buf.toString("base64").match(/.{1,64}/g).join("\n");
+    return `-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`;
+  }
+  throw new Error("not a PEM or DER certificate");
+}
+
+/**
+ * @returns {{tlsCa?: string|null, tlsInsecure?: boolean}} — keys omitted when the
+ * caller must leave the stored value untouched.
+ */
+async function promptTls({ baseUrl, currentCa = "", currentInsecure = false, edit = false }) {
+  const out = {};
+  if (!String(baseUrl || "").toLowerCase().startsWith("https://")) return out;
+
+  if (edit) {
+    console.log(`\n${COLORS.dim}TLS: CA ${currentCa ? "set" : "none"}, skip-verify ${currentInsecure ? "on" : "off"}. Blank keeps the current value, "-" clears the CA.${COLORS.reset}`);
+  } else {
+    console.log(`\n${COLORS.dim}Private CA or self-signed endpoint? Leave blank unless your node uses one.${COLORS.reset}`);
+  }
+
+  const caInput = await prompt(edit ? "Trusted CA file path (blank = keep, - = clear): " : "Trusted CA file path (blank = none): ");
+  if (caInput) {
+    if (caInput.trim() === "-") {
+      out.tlsCa = null;
+    } else {
+      if (!looksLikePath(caInput)) {
+        showStatus("Expected a certificate file path (or - to clear)", "warning");
+        out.tlsCa = currentCa || null;
+      } else {
+        try {
+          out.tlsCa = readCaFromDisk(caInput.trim());
+        } catch (e) {
+          showStatus(`Could not read certificate: ${e.message}`, "error");
+          return out;
+        }
+      }
+    }
+  } else if (!edit) {
+    out.tlsCa = null;
+  }
+
+  const insecure = await prompt(`Skip certificate verification? (y/N)${currentInsecure ? " [current: y]" : ""}: `);
+  if (insecure) out.tlsInsecure = /^y(es)?$/i.test(insecure.trim());
+  else if (!edit) out.tlsInsecure = false;
+  // edit + blank: omit the key so the stored flag survives.
+  return out;
+}
+
 async function handleAddCustomNode() {
   clearScreen();
   console.log("\n➕ Add Custom Provider\n");
@@ -847,8 +919,10 @@ async function handleAddCustomNode() {
     apiType = OPENAI_API_TYPES[apiTypeIdx] || "chat";
   }
 
+  const tls = await promptTls({ baseUrl });
+
   showStatus("Creating provider node...", "info");
-  const body = { name, prefix, baseUrl, type, ...(apiType && { apiType }) };
+  const body = { name, prefix, baseUrl, type, ...(apiType && { apiType }), ...tls };
   const res = await api.createProviderNode(body);
 
   showStatus(res.success ? "✓ Provider created!" : `✗ Failed: ${res.error}`, res.success ? "success" : "error");
@@ -871,6 +945,15 @@ async function handleEditCustomNode(node) {
   if (name && name.trim()) updates.name = name.trim();
   if (baseUrl && baseUrl.trim()) updates.baseUrl = baseUrl.trim();
   if (prefix && prefix.trim()) updates.prefix = prefix.trim();
+
+  // TLS is asked after the basics so the HTTPS gate uses the URL being saved.
+  const tls = await promptTls({
+    baseUrl: (baseUrl && baseUrl.trim()) || node.baseUrl,
+    currentCa: node.tlsCa || "",
+    currentInsecure: node.tlsInsecure === true,
+    edit: true,
+  });
+  Object.assign(updates, tls);
 
   if (!Object.keys(updates).length) {
     showStatus("No changes", "warning"); await pause(); return;

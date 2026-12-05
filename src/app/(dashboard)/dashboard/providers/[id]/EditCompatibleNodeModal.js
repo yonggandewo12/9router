@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
-import { Button, Badge, Input, Modal, Select } from "@/shared/components";
+import { Button, Badge, Input, Modal, Select, TlsEndpointSection } from "@/shared/components";
 
 export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose, isAnthropic }) {
   const [formData, setFormData] = useState({
@@ -17,6 +17,8 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
   const [saveError, setSaveError] = useState(null);
+  const [tlsCa, setTlsCa] = useState("");
+  const [tlsInsecure, setTlsInsecure] = useState(false);
 
   useEffect(() => {
     setSaveError(null);
@@ -27,6 +29,8 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
         apiType: node.apiType || "chat",
         baseUrl: node.baseUrl || (isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"),
       });
+      setTlsCa(node.tlsCa || "");
+      setTlsInsecure(node.tlsInsecure === true);
     }
   }, [isOpen, node, isAnthropic]);
 
@@ -44,6 +48,8 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
         name: formData.name,
         prefix: formData.prefix,
         baseUrl: formData.baseUrl,
+        tlsCa,
+        tlsInsecure,
       };
       if (!isAnthropic) {
         payload.apiType = formData.apiType;
@@ -66,7 +72,9 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
           baseUrl: formData.baseUrl,
           apiKey: checkKey,
           type: isAnthropic ? "anthropic-compatible" : "openai-compatible",
-          modelId: checkModelId.trim() || undefined
+          modelId: checkModelId.trim() || undefined,
+          tlsCa,
+          tlsInsecure,
         }),
       });
       const data = await res.json();
@@ -79,6 +87,8 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
   };
 
   if (!node) return null;
+
+  const isHttps = formData.baseUrl.trim().toLowerCase().startsWith("https://");
 
   return (
     <Modal isOpen={isOpen} title={`Edit ${isAnthropic ? "Anthropic" : "OpenAI"} Compatible`} onClose={onClose}>
@@ -112,6 +122,15 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
           placeholder={isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"}
           hint={`Use the base URL (ending in /v1) for your ${isAnthropic ? "Anthropic" : "OpenAI"}-compatible API.`}
         />
+        {isHttps && (
+          <TlsEndpointSection
+            id="node-tls-ca"
+            ca={tlsCa}
+            insecure={tlsInsecure}
+            onCaChange={setTlsCa}
+            onInsecureChange={setTlsInsecure}
+          />
+        )}
         <div className="flex gap-2">
           <Input
             label="API Key (for Check)"
@@ -160,6 +179,8 @@ EditCompatibleNodeModal.propTypes = {
     prefix: PropTypes.string,
     apiType: PropTypes.string,
     baseUrl: PropTypes.string,
+    tlsCa: PropTypes.string,
+    tlsInsecure: PropTypes.bool,
   }),
   onSave: PropTypes.func.isRequired,
   onClose: PropTypes.func.isRequired,

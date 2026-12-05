@@ -1,7 +1,7 @@
 // Web Fetch handler — dispatches to firecrawl, jina-reader, tavily, exa, ollama, tinyfish
 // Returns normalized shape across all providers
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
-import { hasConfiguredProxy } from "../../utils/fetchTimeout.js";
+import { needsProxyAwareFetch } from "../../utils/fetchTimeout.js";
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_FORMAT = "markdown";
@@ -113,7 +113,7 @@ export async function handleFetchCore({ url, format, maxCharacters, provider, pr
   const fetchImpl = async (target, init = {}) => {
     const requestSignal = signal && init.signal ? AbortSignal.any([signal, init.signal]) : signal || init.signal;
     const requestInit = { ...init, signal: requestSignal };
-    if (hasConfiguredProxy(proxyOptions)) {
+    if (needsProxyAwareFetch(proxyOptions)) {
       const { proxyAwareFetch } = await import("../../utils/proxyFetch.js");
       return proxyAwareFetch(target, requestInit, proxyOptions);
     }

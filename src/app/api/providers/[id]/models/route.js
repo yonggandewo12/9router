@@ -197,6 +197,8 @@ const buildCodeBuddyResolver = (providerId, refreshFn) => async (connection) => 
     connectionProxyUrl: proxy.connectionProxyUrl || "",
     connectionNoProxy: proxy.connectionNoProxy || "",
     vercelRelayUrl: proxy.vercelRelayUrl || "",
+    tlsCa: proxy.tlsCa || "",
+    tlsInsecure: proxy.tlsInsecure === true,
     strictProxy: proxy.strictProxy === true,
   };
   const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
@@ -580,6 +582,8 @@ export const PROVIDER_MODELS_CONFIG = {
         connectionProxyUrl: proxy.connectionProxyUrl || "",
         connectionNoProxy: proxy.connectionNoProxy || "",
         vercelRelayUrl: proxy.vercelRelayUrl || "",
+        tlsCa: proxy.tlsCa || "",
+        tlsInsecure: proxy.tlsInsecure === true,
         strictProxy: proxy.strictProxy === true,
       };
       let warning;
@@ -659,6 +663,8 @@ export const PROVIDER_MODELS_CONFIG = {
             connectionProxyUrl: proxy.connectionProxyUrl || "",
             connectionNoProxy: proxy.connectionNoProxy || "",
             vercelRelayUrl: proxy.vercelRelayUrl || "",
+            tlsCa: proxy.tlsCa || "",
+            tlsInsecure: proxy.tlsInsecure === true,
             strictProxy: proxy.strictProxy === true,
           },
           onCredentialsRefreshed: async (refreshed) => {
@@ -709,6 +715,8 @@ export const PROVIDER_MODELS_CONFIG = {
           connectionProxyUrl: proxy.connectionProxyUrl || "",
           connectionNoProxy: proxy.connectionNoProxy || "",
           vercelRelayUrl: proxy.vercelRelayUrl || "",
+          tlsCa: proxy.tlsCa || "",
+          tlsInsecure: proxy.tlsInsecure === true,
           strictProxy: proxy.strictProxy === true,
         },
         onCredentialsRefreshed: async (refreshed) => {
@@ -762,12 +770,25 @@ export async function GET(request, { params }) {
         return NextResponse.json({ error: "No base URL configured for OpenAI compatible provider" }, { status: 400 });
       }
       const url = `${baseUrl.replace(/\/$/, "")}/models`;
-      const response = await fetch(url, {
+      // Route through the connection's proxy/TLS policy: a private-CA endpoint
+      // must be verified with its CA here too, not silently downgraded.
+      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+      const response = await proxyAwareFetch(url, {
         method: "GET",
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${connection.apiKey}`,
         },
+      }, {
+        connectionProxyEnabled: proxy.connectionProxyEnabled === true,
+        connectionProxyUrl: proxy.connectionProxyUrl || "",
+        connectionNoProxy: proxy.connectionNoProxy || "",
+        vercelRelayUrl: proxy.vercelRelayUrl || "",
+        // Listing models is best-effort: enforcing a strict proxy here turns a
+        // configured-but-inactive pool into "Proxy required but none resolved".
+        tlsCa: proxy.tlsCa || "",
+        tlsInsecure: proxy.tlsInsecure === true,
       });
 
       if (!response.ok) {
@@ -801,7 +822,9 @@ export async function GET(request, { params }) {
       }
 
       const url = `${baseUrl}/models`;
-      const response = await fetch(url, {
+      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+      const response = await proxyAwareFetch(url, {
         method: "GET",
         headers: {
           "Content-Type": "application/json",
@@ -809,6 +832,15 @@ export async function GET(request, { params }) {
           "anthropic-version": "2023-06-01",
           "Authorization": `Bearer ${connection.apiKey}`
         },
+      }, {
+        connectionProxyEnabled: proxy.connectionProxyEnabled === true,
+        connectionProxyUrl: proxy.connectionProxyUrl || "",
+        connectionNoProxy: proxy.connectionNoProxy || "",
+        vercelRelayUrl: proxy.vercelRelayUrl || "",
+        // Listing models is best-effort: enforcing a strict proxy here turns a
+        // configured-but-inactive pool into "Proxy required but none resolved".
+        tlsCa: proxy.tlsCa || "",
+        tlsInsecure: proxy.tlsInsecure === true,
       });
 
       if (!response.ok) {

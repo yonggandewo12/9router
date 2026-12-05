@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
-import { Badge, Button, Input, Modal, Select } from "@/shared/components";
+import { Badge, Button, Input, Modal, Select, TlsEndpointSection } from "@/shared/components";
 
 const VARIANT_CONFIG = {
   openai: {
@@ -50,6 +50,8 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
   const [createError, setCreateError] = useState(null);
+  const [tlsCa, setTlsCa] = useState("");
+  const [tlsInsecure, setTlsInsecure] = useState(false);
 
   // openai: reset baseUrl when apiType changes; anthropic: reset checks when opened
   useEffect(() => {
@@ -77,6 +79,8 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           ...(config.hasApiType ? { apiType: formData.apiType } : {}),
           baseUrl: formData.baseUrl,
           type: config.type,
+          tlsCa,
+          tlsInsecure,
         }),
       });
       const data = await res.json();
@@ -84,6 +88,8 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
         onCreated(data.node);
         setFormData(initialFormData());
         setCheckKey("");
+        setTlsCa("");
+        setTlsInsecure(false);
         setValidationResult(null);
       } else {
         setCreateError(data.error || "Failed to create node");
@@ -107,6 +113,8 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           apiKey: checkKey,
           type: config.type,
           modelId: checkModelId.trim() || undefined,
+          tlsCa,
+          tlsInsecure,
         }),
       });
       const data = await res.json();
@@ -138,6 +146,8 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
       </div>
     );
   };
+
+  const isHttps = formData.baseUrl.trim().toLowerCase().startsWith("https://");
 
   return (
     <Modal isOpen={isOpen} title={config.title} onClose={onClose}>
@@ -171,6 +181,15 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           placeholder={config.defaultBaseUrl}
           hint={config.baseUrlHint}
         />
+        {isHttps && (
+          <TlsEndpointSection
+            id="compat-tls-ca"
+            ca={tlsCa}
+            insecure={tlsInsecure}
+            onCaChange={setTlsCa}
+            onInsecureChange={setTlsInsecure}
+          />
+        )}
         <Input
           label="API Key (for Check)"
           type="password"

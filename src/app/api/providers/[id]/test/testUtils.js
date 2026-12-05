@@ -597,6 +597,13 @@ async function fetchWithConnectionProxy(url, options = {}, effectiveProxy = null
   }
 
   if (!effectiveProxy?.connectionProxyEnabled || !effectiveProxy?.connectionProxyUrl) {
+    if (effectiveProxy?.tlsCa || effectiveProxy?.tlsInsecure === true) {
+      const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+      return proxyAwareFetch(url, options, {
+        tlsCa: effectiveProxy.tlsCa || "",
+        tlsInsecure: effectiveProxy.tlsInsecure === true,
+      });
+    }
     return fetch(url, options);
   }
 
@@ -605,6 +612,8 @@ async function fetchWithConnectionProxy(url, options = {}, effectiveProxy = null
     connectionProxyEnabled: true,
     connectionProxyUrl: effectiveProxy.connectionProxyUrl,
     connectionNoProxy: effectiveProxy.connectionNoProxy || "",
+    tlsCa: effectiveProxy.tlsCa || "",
+    tlsInsecure: effectiveProxy.tlsInsecure === true,
   });
 }
 
@@ -650,6 +659,27 @@ async function testOpencodeCliTurn(proxyOptions = null) {
   }
 }
 
+
+// undici surfaces TLS failures as "fetch failed" with the real code buried in
+// cause. Map the common ones so the dashboard explains what to fix (add a CA,
+// fix the hostname, or turn on skip-verification for this endpoint).
+function describeFetchError(err) {
+  const code = err?.cause?.code || err?.code;
+  const base = err?.message || String(err);
+  if (!code) return base;
+  const hints = {
+    DEPTH_ZERO_SELF_SIGNED_CERT: "self-signed certificate — add its CA in this node's TLS settings",
+    SELF_SIGNED_CERT_IN_CHAIN: "self-signed certificate in chain — add its CA in this node's TLS settings",
+    UNABLE_TO_GET_ISSUER_CERT_LOCALLY: "untrusted certificate chain — add the issuing CA in this node's TLS settings",
+    UNABLE_TO_VERIFY_LEAF_SIGNATURE: "certificate signature could not be verified — add the issuing CA in this node's TLS settings",
+    CERT_HAS_EXPIRED: "certificate has expired",
+    ERR_TLS_CERT_ALTNAME_INVALID: "certificate hostname mismatch — the certificate must cover this Base URL host",
+    ERR_SSL_TLSV1_ALERT_UNKNOWN_CA: "the endpoint rejected our client certificate (mTLS may be required)",
+  };
+  const hint = hints[code];
+  return hint ? `${base} (${code}: ${hint})` : `${base} (${code})`;
+}
+
 async function testApiKeyConnection(connection, effectiveProxy = null) {
   if (isOpenAICompatibleProvider(connection.provider)) {
     const modelsBase = connection.providerSpecificData?.baseUrl;
@@ -660,7 +690,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
       }, effectiveProxy);
       return { valid: res.ok, error: res.ok ? null : "Invalid API key or base URL" };
     } catch (err) {
-      return { valid: false, error: err.message };
+      return { valid: false, error: describeFetchError(err) };
     }
   }
 
@@ -690,7 +720,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
       const valid = res.status !== 401 && res.status !== 403;
       return { valid, error: valid ? null : "Invalid API key or base URL" };
     } catch (err) {
-      return { valid: false, error: err.message };
+      return { valid: false, error: describeFetchError(err) };
     }
   }
 

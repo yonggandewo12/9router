@@ -1,6 +1,7 @@
 import { getProviderConnections, updateProviderConnection } from "@/lib/localDb.js";
 import { getExecutor } from "open-sse/index.js";
-import { isRoutableProvider } from "open-sse/handlers/chatCore.js";
+import { isRoutableProvider, buildChatProxyOptions } from "open-sse/handlers/chatCore.js";
+import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 
 async function persistRefreshedCredentials(connection, newCredentials) {
   const updateData = {};
@@ -70,7 +71,14 @@ export async function POST(request) {
     const executor = getExecutor(provider);
     const stream = body.stream !== false;
 
-    let { response } = await executor.execute({ model, body, stream, credentials });
+    // Same egress + TLS policy as the chat path: a private-CA or strict-proxy
+    // connection must not have its debug forward leave over the system store.
+    const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+    const proxyOptions = buildChatProxyOptions({
+      providerSpecificData: { ...(connection.providerSpecificData || {}), ...resolvedProxy },
+    });
+
+    let { response } = await executor.execute({ model, body, stream, credentials, proxyOptions });
 
     // Auto-refresh token on 401/403 and retry (same as chatCore.js)
     if (response.status === 401 || response.status === 403) {
@@ -78,7 +86,7 @@ export async function POST(request) {
       if (newCredentials?.accessToken || newCredentials?.copilotToken) {
         Object.assign(credentials, newCredentials);
         await persistRefreshedCredentials(connection, newCredentials);
-        ({ response } = await executor.execute({ model, body, stream, credentials }));
+        ({ response } = await executor.execute({ model, body, stream, credentials, proxyOptions }));
       }
     }
 

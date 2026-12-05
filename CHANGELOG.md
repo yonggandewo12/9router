@@ -1,3 +1,66 @@
+# Unreleased
+
+Per-endpoint TLS policy for compatible nodes, plus a cross-platform review pass over the CLI, the MITM manager and the outbound proxy.
+
+## Features
+
+### Per-endpoint TLS (private CA / skip verification)
+
+- **A compatible node can now carry its own trust policy.** `tlsCa` (pasted PEM, picked file, or dropped DER) trusts a private CA for that endpoint only; `tlsInsecure` skips verification for that endpoint only. Available in the OpenAI-compatible, Anthropic-compatible and custom-embedding dialogs, in the node "Check" button, and in the CLI (providers menu → add / edit a custom node, which reads a `.pem` / `.der` path). (`src/lib/network/tlsConfig.js`, `src/shared/components/TlsEndpointSection.js`, `open-sse/utils/tlsTrust.js`)
+- The policy rides every lane that touches the node: chat/streaming, embeddings, image/video/STT/TTS, search and image downloads, model lists (`/v1/models`, `/api/providers/[id]/models`, `/api/v1/models`), token refresh, quota polling and the connection test.
+
+## Fixes
+
+### TLS trust semantics (found in review, verified with live handshakes)
+
+- **A per-endpoint CA replaced the whole system trust store instead of extending it.** Node's `ca` connect option is exclusive, so pasting an internal CA broke every public endpoint on that node with `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, and dropped `NODE_EXTRA_CA_CERTS` as well. The bundle is now `[...system roots, ...NODE_EXTRA_CA_CERTS, endpoint CA]` on all three transports (undici direct, proxy `requestTls`, Bun `tls`). Bun's own `tls.ca` is additive, so before this fix the same configuration behaved differently per runtime. (`open-sse/utils/tlsTrust.js`, `open-sse/utils/proxyFetch.js`)
+- **A caller-supplied dispatcher silently swallowed the endpoint TLS policy.** `fetchPublic` always attaches a DNS-pinned agent (the SSRF fix from v0.6.41), and that dispatcher outranks proxyFetch's TLS handling — so search and image downloads lost the CA that chat requests honoured. `fetchPublic` takes a `tls` option now and builds the policy into its pinned transport, keeping DNS pinning and CA trust together. (`src/shared/utils/ssrfGuard.js`, `open-sse/handlers/search/index.js`, `open-sse/handlers/imageProviders/_base.js`)
+- **Turning on skip-verification destroyed the stored CA.** The patch nulled `tlsCa`, the textarea was disabled while the flag was on, and every modal sends both fields — so one toggle lost a certificate the user could not re-enter. The CA is stored and simply unused while verification is off. (`src/lib/network/tlsConfig.js`)
+- **A dispatcher evicted from the cache was dropped without `close()`**, leaving its pooled sockets alive; the endpoint CA is part of the cache key now, which multiplies entries and made the leak routine. (`open-sse/utils/proxyFetch.js`)
+- Token refresh read proxy fields off the connection but not the TLS fields, so a refresh could be rejected by an endpoint whose chat requests verified fine. (`open-sse/services/tokenRefresh.js`)
+- `/api/v1/models` fetched compatible nodes with the TLS policy but without the connection proxy, so a strict-proxy connection listed models over the direct interface. (`src/app/api/v1/models/route.js`)
+- Gemini Live STT reported "does not support a configured proxy" for an endpoint that only had a TLS policy configured. (`open-sse/handlers/sttCore.js`)
+- The Vercel relay now says once per host that a CA or skip-verification cannot travel through it, instead of failing with an unrelated relay error. (`open-sse/utils/proxyFetch.js`)
+- `GET /api/providers` returned up to 32KB of PEM per connection; it now returns `tlsCaSummary` (certificate count, size, fingerprint). (`src/lib/providerConnectionResponse.js`)
+
+### Cross-platform (macOS / Windows / Linux)
+
+- **A root-owned MITM process was judged dead.** `src/mitm/manager.js` tested `err.code === "EACCES"` after `process.kill(pid, 0)`; that call yields `EPERM`, so the manager reused the lock, skipped cleanup and started a second listener on 443. (`src/mitm/manager.js`)
+- **NSS certificate import silently did nothing without bash.** The script is plain POSIX but was launched with `shell: "/bin/bash"`, and its callback swallowed the error — Alpine, distroless and NixOS hosts reported a trusted CA that no browser ever saw. It now runs under `/bin/sh` and logs a failure. (`src/mitm/cert/install.js`)
+- **Two different data directories on Windows.** The CLI used `%APPDATA%\9router` while the server fell back to `C:\Users\<user>\.9router`, so the lazy runtime reinstalled playwright-core/wreq-js on every start and web-login profiles were lost. Candidates now include the AppData location, preferring whichever directory already exists. (`open-sse/utils/writableDataDir.js`)
+- **Turning the outbound proxy off left lowercase env vars behind.** POSIX env names are case-sensitive and readers consult both spellings; only the uppercase names were written and deleted. (`src/lib/network/outboundProxy.js`)
+- **A bad `DATA_DIR` could crash boot on Windows.** Only `EACCES`/`EPERM` fell back to the default directory; reserved names, mid-path files, over-long paths and read-only volumes (`EINVAL`, `ENOTDIR`, `ENAMETOOLONG`, `EROFS`) threw instead. (`src/lib/dataDir.js`)
+- **Console windows flashed on Windows** for npm runtime installs, the updater and browser launch; those `spawn`/`spawnSync` calls now pass `windowsHide`. (`cli/hooks/sqliteRuntime.js`, `open-sse/services/lazyRuntime.js`, `src/lib/updater/updater.js`, `src/lib/tunnel/tailscale/tailscale.js`)
+- **`openBrowser` ran a shell string**, so a configured host containing a quote or `&` was re-interpreted by `cmd.exe`/`sh`. All three copies now spawn argv arrays (`cmd.exe /c start` on Windows) with `windowsHide`. (`cli/cli.js`, `cli/src/cli/tray/tray.js`, `src/lib/updater/updater.js`)
+- **`pkill -f cloudflared.*:PORT` could match this daemon's own command line**, which contains both words. Candidates are enumerated first and only signalled when the executable really is `cloudflared`. (`src/lib/tunnel/cloudflare/cloudflared.js`)
+- **Cursor's protobuf metadata and headers disagreed on the platform spelling.** Only `win32` → `windows` is normalised: every public reverse-engineering project uses `windows`, so that direction is evidenced. `darwin` is deliberately left alone — months of working macOS traffic sent it, no test or capture proves the protobuf field wants `macos`, and upstream evidently does not cross-check the two fields. (`open-sse/utils/cursorProtobuf.js`, `open-sse/utils/cursorChecksum.js`)
+- **Autostart entries broke on paths with spaces or XML metacharacters**: plist values are now escaped and the `.desktop` `Exec=` line is quoted. (`cli/src/cli/tray/autostart.js`)
+- **Clipboard writes were garbled on non-English Windows.** `clip` decodes stdin as the OEM codepage, so anything outside ASCII (zh-CN consoles) arrived mangled; a UTF-8 temp file through PowerShell `Set-Clipboard` is used now, with `clip` kept as the fallback. (`cli/src/cli/utils/clipboard.js`)
+- **`connect` now honours each tool's own config override** (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `OPENCODE_CONFIG_DIR`, `CLINE_DIR`/`CLINE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `XDG_CONFIG_HOME`/`XDG_DATA_HOME`). Paths were verified against upstream sources: these CLIs resolve `os.homedir()` on Windows, so `%USERPROFILE%\.config\...` is correct there and was deliberately not rewritten to AppData. (`cli/src/cli/commands/connectTools.js`)
+- TLS input accepts PowerShell-style UTF-16LE/BE PEM exports, and the server-side PEM check now matches the client-side one, so a certificate the file picker loads is never rejected with "must be a PEM certificate". (`src/shared/utils/tlsCertificate.js`, `src/lib/network/tlsConfig.js`)
+
+### Release hardening (final review round)
+
+- **Known constraint, deliberately unchanged:** the DNS-pinned transport in `fetchPublic` is an npm-undici `Agent`, so it must be dispatched through the same undici copy. Every lane that can carry a proxy or TLS policy already passes `proxyAwareFetch`; the paths that do not pass one are policy-free today. Installing undici 8 makes the mixed case fail hard (`UND_ERR_INVALID_ARG`, "invalid onRequestStart method") — a fresh install resolves `undici@^7`, where it is benign. Do not raise that range without moving the default `fetchImpl` to the same copy and updating the SSRF tests, which mock the ambient fetch. (`src/shared/utils/ssrfGuard.js`)
+- **The dispatcher cache no longer thrashes with several CA nodes.** The key gained a per-endpoint CA hash while the cap stayed at 20, so 21+ CA keys in rotation evicted on every pass and each request paid a fresh TCP+TLS handshake (measured 88% miss at 25 CAs). Cap is 64 (agents connect lazily; idle sockets close at keep-alive timeout) and hits refresh insertion order — 0% miss up to 63 keys. (`open-sse/config/runtimeConfig.js`, `open-sse/utils/proxyFetch.js`)
+- **The NSS certificate import silently died on Debian/Ubuntu.** `command -v certutil &> /dev/null` is a bashism; under dash the test is always satisfied, the script exits 0 immediately and Firefox/Chrome trust stores are never updated — with no error to report. Now `>/dev/null 2>&1`. (`src/mitm/cert/install.js`)
+- **`openBrowser` still let a shell re-read the URL on Windows.** `cmd.exe` is itself a shell, so an `&` in the URL split the command even with argv-style spawn. Windows now uses `rundll32.exe url.dll,FileProtocolHandler`. (`cli/cli.js`, `cli/src/cli/tray/tray.js`, `src/lib/updater/updater.js`)
+- **The managed outbound proxy destroyed the user's own proxy env.** Enabling overwrote lowercase `http_proxy`/`no_proxy` and disabling deleted them, so one toggle lost a user's own configuration for good. The pre-existing values are snapshotted and restored. (`src/lib/network/outboundProxy.js`)
+- **Windows installs could abandon their own browser profiles.** Preferring `%APPDATA%\9router` by mere existence meant that as soon as the CLI created it, a legacy `~/.9router` holding logins and the lazy runtime lost. Selection now prefers whichever directory actually contains data. (`open-sse/utils/writableDataDir.js`)
+- **The CLI could not read the most common Windows certificate export.** PowerShell 5.1 redirections are UTF-16LE; the reader now recognises the BOM, matching the dashboard picker. (`cli/src/cli/menus/providers.js`)
+- **Listing models enforced a strict proxy.** A connection with its proxy enabled but no URL resolved turned "list models" into `Proxy required but none resolved`; the fetch still honours the proxy and the TLS policy, just not the fail-hard rule. (`src/app/api/providers/[id]/models/route.js`)
+- **An unusable CA paste wiped the stored certificate.** With skip-verification on, an oversized or non-PEM paste wrote `null` over the CA on the node and every connection. The patch now drops the field so the stored value survives. (`src/lib/network/tlsConfig.js`, `src/app/api/provider-nodes/[id]/route.js`)
+- **An echoed `tlsCaSummary` was persisted.** The summary was stripped only when the patch also carried TLS fields; any other patch stored it. (`src/lib/network/tlsConfig.js`)
+- **The debug forward and the OpenAI-compatible `/chat/completions` probe ignored the connection's egress and TLS policy.** Both now carry it, like the chat path. (`src/app/api/translator/send/route.js`, `src/app/api/provider-nodes/validate/route.js`)
+
+### Tests
+
+- `tests/unit/tls-trust-live.test.js` completes real TLS handshakes against locally generated certificates (openssl, skipped where absent): a private CA verifies, an untrusted endpoint is refused under strict SSL, `NODE_EXTRA_CA_CERTS` survives an explicit CA, a hostname mismatch stays rejected, and skip-verification only applies when asked. The mocked transport tests were passing while the handshake was broken, which is exactly what these now cover.
+- Transport, SSRF-pinned transport and normalization assertions updated; i18n literals added for `zh-CN`/`zh-TW`.
+- `tests/unit/chat-proxy-options-wiring.test.js` covers the connection → request options bridge (`buildChatProxyOptions`), the one link that mutation testing proved was unguarded: deleting the TLS fields from `chatCore` used to leave every test green. `provider-connection-response.test.js` now pins that the CA PEM never leaves the server and is replaced by `tlsCaSummary`.
+
+---
+
 # v0.6.41 (2026-12-01)
 
 Two review rounds over the v0.6.40 tree, across five domains: SSE teardown and usage accounting, proxy/SSRF edges, credential redaction and refresh, provider catalog consistency, and CLI process ownership. 32 new regression files (584 files total) guard the confirmed failure modes.

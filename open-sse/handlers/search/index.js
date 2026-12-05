@@ -11,7 +11,8 @@ import { buildSearchRequest } from "./callers.js";
 import { normalizeSearchResponse } from "./normalizers.js";
 import { handleChatSearch } from "./chatSearch.js";
 import { fetchPublic } from "../../../src/shared/utils/ssrfGuard.js";
-import { hasConfiguredProxy, readResponseTextLimited } from "../../utils/fetchTimeout.js";
+import { needsProxyAwareFetch, readResponseTextLimited } from "../../utils/fetchTimeout.js";
+import { tlsPolicyFromProxyOptions } from "../../utils/tlsTrust.js";
 
 const GLOBAL_TIMEOUT_MS = 15000;
 const NON_RETRIABLE = new Set([400, 401, 403, 404]);
@@ -159,13 +160,16 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
   const fetchImpl = async (target, init = {}) => {
     const requestSignal = signal && init.signal ? AbortSignal.any([signal, init.signal]) : signal || init.signal;
     const requestInit = { ...init, signal: requestSignal };
-    if (hasConfiguredProxy(proxyOptions)) {
+    if (needsProxyAwareFetch(proxyOptions)) {
       const { proxyAwareFetch } = await import("../../utils/proxyFetch.js");
       return fetchPublic(target, requestInit, {
+        // The pinned transport outranks proxyAwareFetch's own TLS handling, so the
+        // node's CA/skip-verify has to be handed to fetchPublic directly.
+        tls: tlsPolicyFromProxyOptions(proxyOptions),
         fetchImpl: (url, init) => proxyAwareFetch(url, init, proxyOptions),
       });
     }
-    return fetchPublic(target, requestInit);
+    return fetchPublic(target, requestInit, { tls: tlsPolicyFromProxyOptions(proxyOptions) });
   };
 
   // 1. Sanitize query

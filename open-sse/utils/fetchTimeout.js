@@ -51,6 +51,15 @@ export function hasConfiguredProxy(proxyOptions) {
   );
 }
 
+// True when the request cannot go through the bare global fetch: either a proxy
+// is configured, or the connection carries a per-endpoint TLS policy (a CA or
+// skip-verification). Both are applied only by proxyAwareFetch.
+export function needsProxyAwareFetch(proxyOptions) {
+  return hasConfiguredProxy(proxyOptions)
+    || Boolean(proxyOptions?.tlsCa)
+    || proxyOptions?.tlsInsecure === true;
+}
+
 export async function readResponseTextLimited(response, maxBytes = UPSTREAM_ERROR_BODY_MAX_BYTES) {
   if (!response?.body || typeof response.body.getReader !== "function") {
     return String((await response?.text?.()) || "");
@@ -92,7 +101,7 @@ export async function fetchWithConnectTimeout(url, init = {}, timeoutMs = FETCH_
   const guard = connectTimeoutGuard(init.signal, timeoutMs);
   const requestInit = { ...init, signal: guard.signal };
   try {
-    if (hasConfiguredProxy(proxyOptions)) {
+    if (needsProxyAwareFetch(proxyOptions)) {
       const { proxyAwareFetch } = await import("../utils/proxyFetch.js");
       return await proxyAwareFetch(url, requestInit, proxyOptions);
     }

@@ -398,7 +398,17 @@ function sleepSync(ms) {
 function waitForExit(pid, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try { process.kill(pid, 0); } catch { return true; }
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      // EPERM means the process is alive but owned by another user (an elevated
+      // or root-started child; common on Windows where kill(2) is OpenProcess).
+      // Returning true there declared the daemon exited, so a restart bound the
+      // port while the old process was still running. launcherTargetAlive below
+      // already treats it correctly.
+      if (err && err.code === "EPERM") continue;
+      return true;
+    }
     sleepSync(100);
   }
   return false;
@@ -584,21 +594,21 @@ function checkForUpdate() {
 // Open browser
 function openBrowser(url) {
   const platform = process.platform;
-  let cmd;
-
-  if (platform === "darwin") {
-    cmd = `open "${url}"`;
-  } else if (platform === "win32") {
-    cmd = `start "" "${url}"`;
-  } else {
-    cmd = `xdg-open "${url}"`;
+  // Argument array instead of a shell string: with `shell` semantics a host or
+  // port value carrying a quote or "&" gets re-interpreted by cmd.exe / sh, and
+  // `start` is a cmd builtin rather than an executable.
+  const [cmd, args] = platform === "darwin"
+    ? ["open", [url]]
+    : platform === "win32"
+      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+      : ["xdg-open", [url]];
+  try {
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true });
+    child.on("error", () => console.log(`Open browser manually: ${url}`));
+    child.unref();
+  } catch {
+    console.log(`Open browser manually: ${url}`);
   }
-
-  exec(cmd, { windowsHide: true }, (err) => {
-    if (err) {
-      console.log(`Open browser manually: ${url}`);
-    }
-  });
 }
 
 // Find standalone server (bundled in bin/app for published package).

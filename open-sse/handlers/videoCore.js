@@ -3,7 +3,7 @@ import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshTokenByProvider } from "../services/tokenRefresh.js";
 import { PROVIDER_MEDIA } from "../providers/index.js";
 import { getVideoAdapter } from "./videoProviders/index.js";
-import { hasConfiguredProxy, readResponseTextLimited } from "../utils/fetchTimeout.js";
+import { needsProxyAwareFetch, readResponseTextLimited } from "../utils/fetchTimeout.js";
 
 // Upstream fetch deadline for video job submission/polling (the job itself is
 // async upstream — this only bounds the HTTP round-trip, not video rendering).
@@ -217,7 +217,7 @@ export async function handleVideoProxyCore({
       body: plan.body,
       signal: fetchSignal,
     };
-    const response = hasConfiguredProxy(proxyOptions)
+    const response = needsProxyAwareFetch(proxyOptions)
       ? await (await import("../utils/proxyFetch.js")).proxyAwareFetch(plan.url, init, proxyOptions)
       : await fetch(plan.url, init);
     return { response };

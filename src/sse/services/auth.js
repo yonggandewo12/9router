@@ -57,6 +57,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         connectionNoProxy: resolvedProxy.connectionNoProxy,
         connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
         vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+        tlsCa: resolvedProxy.tlsCa || "",
+        tlsInsecure: resolvedProxy.tlsInsecure === true,
         strictProxy: resolvedProxy.strictProxy === true,
       },
     };
@@ -207,6 +209,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       connectionNoProxy: resolvedProxy.connectionNoProxy,
       connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
       vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+      tlsCa: resolvedProxy.tlsCa || "",
+      tlsInsecure: resolvedProxy.tlsInsecure === true,
       strictProxy: resolvedProxy.strictProxy === true,
     },
     connectionId: connection.id,

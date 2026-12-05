@@ -595,6 +595,7 @@ export async function startDaemonWithPassword(sudoPassword) {
     const child = spawn("sudo", ["-S", tailscaledBin, ...daemonArgs], {
       detached: true,
       stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
       cwd: os.tmpdir(),
       env: { ...process.env, PATH: EXTENDED_PATH },
     });
@@ -605,6 +606,7 @@ export async function startDaemonWithPassword(sudoPassword) {
     const child = spawn(tailscaledBin, daemonArgs, {
       detached: true,
       stdio: "ignore",
+      windowsHide: true,
       cwd: os.tmpdir(),
       env: { ...process.env, PATH: EXTENDED_PATH },
     });

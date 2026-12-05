@@ -16,7 +16,14 @@ import {
 } from "open-sse/services/nous.js";
 import { normalizeProviderId } from "@/lib/providerNormalization";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { hasWebIdentityProbe, fetchWebIdentity } from "open-sse/services/webIdentity.js";
+
+// Endpoint-level TLS policy stored on compatible nodes: trust their CA (still
+// full verification) or skip verification for that node only.
+function nodeTlsOptions(node) {
+  return { tlsCa: node?.tlsCa || "", tlsInsecure: node?.tlsInsecure === true };
+}
 
 function authProbeResult(status, { acceptedStatuses = [], credential = "API key" } = {}) {
   if (status === 401 || status === 403) {
@@ -170,9 +177,9 @@ export async function POST(request) {
           return NextResponse.json({ error: "OpenAI Compatible node not found" }, { status: 404 });
         }
         const modelsUrl = `${node.baseUrl?.replace(/\/$/, "")}/models`;
-        const res = await fetch(modelsUrl, {
+        const res = await proxyAwareFetch(modelsUrl, {
           headers: { "Authorization": `Bearer ${apiKey}` },
-        });
+        }, nodeTlsOptions(node));
         return NextResponse.json(authProbeResult(res.status));
       }
 
@@ -183,9 +190,9 @@ export async function POST(request) {
           return NextResponse.json({ error: "Custom Embedding node not found" }, { status: 404 });
         }
         const baseUrl = node.baseUrl?.replace(/\/$/, "");
-        const modelsRes = await fetch(`${baseUrl}/models`, {
+        const modelsRes = await proxyAwareFetch(`${baseUrl}/models`, {
           headers: { "Authorization": `Bearer ${apiKey}` },
-        });
+        }, nodeTlsOptions(node));
         if (modelsRes.ok) {
           return NextResponse.json({ valid: true, error: null });
         }
@@ -195,11 +202,11 @@ export async function POST(request) {
           return NextResponse.json(authProbeResult(modelsRes.status));
         }
         // Fallback: probe /embeddings with a common test model — many providers lack /models
-        const embedRes = await fetch(`${baseUrl}/embeddings`, {
+        const embedRes = await proxyAwareFetch(`${baseUrl}/embeddings`, {
           method: "POST",
           headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({ model: "test", input: "ping" }),
-        });
+        }, nodeTlsOptions(node));
         // A provider-documented 400 ("model not found") proves the request passed
         // auth; 429/5xx and unknown statuses remain inconclusive.
         return NextResponse.json(authProbeResult(embedRes.status, { acceptedStatuses: [400] }));
@@ -219,7 +226,7 @@ export async function POST(request) {
         const messagesUrl = `${normalizedBase}/v1/messages`;
         const model = node.defaultModel || "claude-3-haiku-20240307";
 
-        const res = await fetch(messagesUrl, {
+        const res = await proxyAwareFetch(messagesUrl, {
           method: "POST",
           headers: {
             "x-api-key": apiKey,
@@ -232,7 +239,7 @@ export async function POST(request) {
             max_tokens: 1,
             messages: [{ role: "user", content: "test" }],
           }),
-        });
+        }, nodeTlsOptions(node));
 
         // A 400 can be a model/request rejection after authentication. A 529 is
         // upstream overload, not proof that the key works.

@@ -374,6 +374,8 @@ export async function handleSttCore({ provider, model, formData, credentials, st
       case "gemini-live": {
         // The global WebSocket transport has no proxy dispatcher. Never silently
         // bypass a configured egress policy, even when strictProxy is false.
+        // Gate on the proxy alone: an endpoint TLS policy needs no proxy and must
+        // not be reported as one.
         if (hasConfiguredProxy(proxyOptions)) {
           return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Gemini Live STT does not support a configured proxy");
         }

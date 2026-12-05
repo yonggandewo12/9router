@@ -97,6 +97,9 @@ function runNpmInstall({ cwd, pkgs, extraArgs = [], timeout = 180000 }) {
     stdio: ["ignore", "pipe", "pipe"],
     timeout,
     shell: process.platform === "win32",
+    // Without this Windows shows a console window for every npm call the
+    // postinstall/runtime check makes.
+    windowsHide: true,
     encoding: "utf8",
   });
   return { ok: res.status === 0, code: res.status, stderr: res.stderr || "", stdout: res.stdout || "" };

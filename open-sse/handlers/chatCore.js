@@ -75,6 +75,29 @@ export function isRoutableProvider(provider) {
   return Boolean(PROVIDERS[provider]) || hasSpecializedExecutor(provider) || isCompatibleProvider(provider);
 }
 
+/**
+ * Proxy + endpoint-TLS options for one connection. Exported so the wiring can be
+ * asserted without driving a chat turn — until this was extracted, deleting the
+ * TLS fields here left the whole suite green.
+ */
+export function buildChatProxyOptions(credentials) {
+  const psd = credentials?.providerSpecificData || {};
+  return {
+    connectionProxyEnabled: psd.connectionProxyEnabled === true,
+    connectionProxyUrl: psd.connectionProxyUrl || "",
+    connectionNoProxy: psd.connectionNoProxy || "",
+    vercelRelayUrl: psd.vercelRelayUrl || "",
+    // Strict pools must never silently fall back to a direct connection —
+    // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
+    proxyPoolId: psd.connectionProxyPoolId || null,
+    strictProxy: psd.strictProxy === true,
+    // Endpoint-level TLS policy (generic/compatible nodes). CA keeps full
+    // verification; the insecure flag skips it for this endpoint only.
+    tlsCa: psd.tlsCa || "",
+    tlsInsecure: psd.tlsInsecure === true,
+  };
+}
+
 export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, signal = null }) {
   const { provider, model } = modelInfo;
   // Backstop for callers that reach chatCore without the handler's pre-loop check.
@@ -399,16 +422,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     log, provider, model, reqTag, signal
   });
 
-  const proxyOptions = {
-    connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
-    connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
-    connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
-    vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
-    // Strict pools must never silently fall back to a direct connection —
-    // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
-    proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
-    strictProxy: credentials?.providerSpecificData?.strictProxy === true,
-  };
+  const proxyOptions = buildChatProxyOptions(credentials);
 
   if (proxyOptions.vercelRelayUrl) {
     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";

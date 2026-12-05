@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 
 export function usesAwsCredentialForm(provider) {
@@ -24,6 +25,8 @@ const SAFE_PROVIDER_DATA_FIELDS = new Set([
   "region", "projectId", "location", "resourceUrl", "proxyPoolId",
   "connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy",
   "connectionProxyPoolId", "strictProxy", "vercelRelayUrl",
+  // tlsCa itself is summarized below (tlsCaSummary) instead of shipping the PEM.
+  "tlsInsecure",
   "githubLogin", "githubName", "githubEmail", "githubUserId",
   "username", "firstName", "lastName", "authMethod", "authKind",
   "profileArn", "profile", "accessKeyId", "organization",
@@ -37,6 +40,26 @@ const SAFE_PROVIDER_DATA_FIELDS = new Set([
 ]);
 
 const REDACTED = "[REDACTED]";
+
+/**
+ * A per-node CA is up to 32KB of PEM, and every connection under that node carries
+ * a copy — /api/providers would ship megabytes on a dashboard that only needs to
+ * know whether an endpoint has a private trust anchor. Emit a summary instead; the
+ * editor reads the PEM from /api/provider-nodes, which is one row per node.
+ */
+function summarizeTlsCa(pem) {
+  const text = String(pem || "");
+  if (!text.trim()) return null;
+  const certs = (text.match(/-----BEGIN [A-Z0-9 ]*CERTIFICATE-----/g) || []).length;
+  const bytes = Buffer.byteLength(text, "utf8");
+  let fingerprint = "";
+  try {
+    fingerprint = createHash("sha256").update(text).digest("hex").slice(0, 12);
+  } catch {
+    fingerprint = "";
+  }
+  return { certs: certs || 1, bytes, fingerprint: fingerprint ? `sha256:${fingerprint}` : "" };
+}
 const SENSITIVE_QUERY_KEY = /(api[_-]?key|access[_-]?key|token|secret|password|passwd|credential|authorization|signature|sig|session|^auth$|^key$)/i;
 
 function sanitizeUrlString(value) {
@@ -97,10 +120,12 @@ export function toProviderConnectionResponse(connection) {
   if (connection?.providerSpecificData && typeof connection.providerSpecificData === "object") {
     const providerSpecificData = {};
     for (const [field, value] of Object.entries(connection.providerSpecificData)) {
-      if (SAFE_PROVIDER_DATA_FIELDS.has(field)) {
-        providerSpecificData[field] = sanitizeProviderDataField(field, value);
-      }
+      if (!SAFE_PROVIDER_DATA_FIELDS.has(field)) continue;
+      if (field === "tlsCa") continue;
+      providerSpecificData[field] = sanitizeProviderDataField(field, value);
     }
+    const tlsCaSummary = summarizeTlsCa(connection.providerSpecificData.tlsCa);
+    if (tlsCaSummary) providerSpecificData.tlsCaSummary = tlsCaSummary;
     safe.providerSpecificData = providerSpecificData;
   }
 
