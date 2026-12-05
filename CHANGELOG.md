@@ -1,4 +1,4 @@
-# Unreleased
+# v0.6.43 (2026-12-05)
 
 Endpoint TLS hardening: the policy is now scoped to compatible nodes, and only certificates are ever stored.
 
