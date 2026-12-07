@@ -133,8 +133,32 @@ describe("per-endpoint TLS options", () => {
     expect(trustsEndpointCa(mocks.proxyAgentOptions.at(-1)?.requestTls)).toBe(true);
     expect(keepsSystemRoots(mocks.proxyAgentOptions.at(-1)?.requestTls)).toBe(true);
     // The CONNECT tunnel to the proxy is a separate handshake: the endpoint CA must
-    // not leak into it, and the DPI curve workaround must survive.
-    expect(mocks.proxyAgentOptions.at(-1)?.requestTls?.ecdhCurve).toBeTruthy();
+    // not leak into it.
+    expect(mocks.proxyAgentOptions.at(-1)?.requestTls?.rejectUnauthorized).toBeUndefined();
+  });
+
+  it("keeps the narrow DPI curve set on the host it was measured for", async () => {
+    mocks.rawFetch.mockResolvedValue(new Response("ok", { status: 200 }));
+    const { proxyAwareFetch, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
+    resetDirectDispatchersForTests();
+
+    await proxyAwareFetch("https://api.anthropic.com/v1/messages", { body: "{}" });
+
+    // The VN ISP resets the default ClientHello to this host; a single curve
+    // rewrites the fingerprint enough to pass.
+    expect(mocks.agentOptions.at(-1)?.connect?.ecdhCurve).toBe("X25519");
+  });
+
+  it("offers the platform default curve set to every other host", async () => {
+    mocks.rawFetch.mockResolvedValue(new Response("ok", { status: 200 }));
+    const { proxyAwareFetch, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
+    resetDirectDispatchersForTests();
+
+    // A gateway that only supports P-256 has nothing in common with a client
+    // that offers a single group, and answers with a fatal alert 40.
+    await proxyAwareFetch("https://llm.harness.internal/v1/chat/completions", { body: "{}" });
+
+    expect(mocks.agentOptions.at(-1)?.connect?.ecdhCurve).toBeUndefined();
   });
 
   it("never falls back to insecure TLS when the caller supplied a CA", async () => {

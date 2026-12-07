@@ -516,6 +516,7 @@ PORT=20128 HOSTNAME=0.0.0.0 NEXT_PUBLIC_BASE_URL=http://localhost:20128 npm run 
 - 对该节点的所有通道生效：对话/流式、向量、图像/视频/音频、模型列表、「检查」按钮、令牌刷新、配额轮询
 - 证书以粘贴文本保存（不是文件路径），因此 Windows/macOS/Linux 行为完全一致；CRLF、UTF-8 BOM、PowerShell 的 UTF-16 导出以及 DER `.cer` 都会在写入前归一化
 - Vercel 中转通道不支持：该通道在自己的边缘结束 TLS，日志会明确说明而不是无声失败
+- 报 `ERR_SSL_TLS_ALERT_HANDSHAKE_FAILURE`（alert 40）说明是**服务端拒绝了 TLS 协商**（双方没有共同的曲线组/套件），发生在证书校验之前，所以「跳过证书验证」对它无效；出站曲线组已按主机区分（仅 `anthropic.com` 保留窄曲线组），并只在握手阶段被拒时自动换另一组重试一次（按主机记住、10 分钟后失效、两端都被拒时冷却 60 秒）
 
 ### 🌐 任意部署
 

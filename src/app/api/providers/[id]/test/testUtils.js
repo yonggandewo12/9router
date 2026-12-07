@@ -664,10 +664,17 @@ async function testOpencodeCliTurn(proxyOptions = null) {
 // undici surfaces TLS failures as "fetch failed" with the real code buried in
 // cause. Map the common ones so the dashboard explains what to fix (add a CA,
 // fix the hostname, or turn on skip-verification for this endpoint).
-function describeFetchError(err) {
+export function describeFetchError(err) {
   const code = err?.cause?.code || err?.code;
   const base = err?.message || String(err);
   if (!code) return base;
+  // A fatal alert 40 is not a trust problem: the server refused the handshake
+  // because the client and the server had no TLS parameter in common (curve
+  // group, cipher or protocol version). It arrives before any certificate is
+  // exchanged, so skip-verification cannot change it.
+  if (/ALERT_HANDSHAKE_FAILURE/i.test(code)) {
+    return `${base} (${code}: the endpoint refused the TLS handshake — no shared TLS parameters (curve/cipher/version); the router retries once with the other curve set)`;
+  }
   const hints = {
     DEPTH_ZERO_SELF_SIGNED_CERT: "self-signed certificate — add its CA in this node's TLS settings",
     SELF_SIGNED_CERT_IN_CHAIN: "self-signed certificate in chain — add its CA in this node's TLS settings",

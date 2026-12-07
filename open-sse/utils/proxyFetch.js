@@ -7,6 +7,8 @@ import {
   STALE_SOCKET_ERROR_CODES,
   NON_STALE_SOCKET_ERROR_CODES,
   STALE_SOCKET_ERROR_SUBSTRINGS,
+  TLS_CURVE_ALTERNATE_COOLDOWN_MS,
+  TLS_CURVE_LEARNED_TTL_MS,
   resolveKeepAliveTimeouts,
   isFreshSocketReplayEnabled,
 } from "../config/runtimeConfig.js";
@@ -41,12 +43,18 @@ export function isBunRuntime() {
 export function resetDirectDispatchersForTests() {
   directDispatchers.clear();
   proxyDispatchers.clear();
+  derivedCurveByHost.clear();
+  learnedCurveByLane.clear();
+  curveCooldownByLane.clear();
   DNS_CACHE.clear();
   DNS_INFLIGHT.clear();
 }
 
 export function isStaleSocketError(error) {
   if (!error || error.name === "AbortError" || isTlsCertError(error)) return false;
+  // A refused handshake is a connect-phase refusal, not a dead pooled socket:
+  // replaying it on a fresh socket would only repeat the same refusal.
+  if (isTlsHandshakeRefusal(error)) return false;
   const code = error?.cause?.code || error?.code || "";
   if (NON_STALE_SOCKET_ERROR_CODES.has(code)) return false;
   if (STALE_SOCKET_ERROR_CODES.has(code)) return true;
@@ -344,17 +352,158 @@ function resolveConnectionProxy(targetUrl, proxyOptions) {
 // ISP DPI (VN → api.anthropic.com) RSTs Node's default TLS ClientHello curve
 // list; a single curve rewrites the fingerprint enough to pass. Empirically:
 // default agent = ECONNRESET 100%, X25519 = through 100%.
-const TLS_ECDH_CURVE = process.env.NINEROUTER_TLS_ECDH_CURVE || "X25519";
+//
+// That narrow curve set was applied to EVERY outbound host, which also meant
+// every ClientHello offered exactly one group. A gateway that only supports
+// P-256 (common on corporate TLS inspection appliances) then has nothing in
+// common with the client and answers with a fatal alert 40
+// (handshake_failure) — before any certificate is looked at, so no amount of
+// "skip certificate verification" can help.
+//
+// The narrow set is therefore scoped to the host it was measured for; every
+// other host keeps Node's default group list. NINEROUTER_TLS_ECDH_CURVE
+// overrides both (operator escape hatch, applied to every host).
+const DPI_CURVE_HOSTS = ["anthropic.com"];
+const NARROW_ECDH_CURVE = "X25519";
+
+// Read once at module load. This module patches globalThis.fetch, so EVERY
+// outbound request in the app runs through it; a per-request env read plus a
+// URL parse was measurable on that path (see the hot-path note on
+// targetHostname). Restart the process to change it.
+const PINNED_ECDH_CURVE = process.env.NINEROUTER_TLS_ECDH_CURVE || null;
+
+// curve === null means "do not set ecdhCurve", i.e. Node's default group list.
+function isDpiCurveHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return DPI_CURVE_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+// Host policy (derived from the hostname) and handshake-learned sets live in
+// separate stores:
+//   derivedCurveByHost — memoised policy, one Map lookup per request.
+//   learnedCurveByLane — a set learned from a refused handshake, scoped to the
+//     egress lane as well as the host: the same hostname reached directly and
+//     through a proxy that terminates TLS differently must not share one value,
+//     or the lanes would keep overwriting each other's choice and pay a failed
+//     handshake on every flip. It expires after TLS_CURVE_LEARNED_TTL_MS so a
+//     transient blip cannot disable the host policy for the life of the process.
+//   curveCooldownByLane — after both sets were refused on a lane, the second
+//     handshake is skipped for a while.
+const derivedCurveByHost = new Map();
+const learnedCurveByLane = new Map();
+const curveCooldownByLane = new Map();
+
+// The egress lane for a request: the host plus the proxy it leaves through.
+// Uses the resolved proxy string as-is (normalising it would cost a URL parse
+// on the universal fetch path); two spellings of one proxy only cost an extra
+// handshake, never a wrong policy.
+function curveLane(hostname, proxyUrl) {
+  return proxyUrl ? `${hostname}|${proxyUrl}` : hostname;
+}
+
+// Refresh FIFO order on rewrite; evict the oldest entry instead of clearing the
+// whole map, so one burst of new keys cannot drop every other entry.
+function setBounded(cache, key, value) {
+  if (cache.has(key)) cache.delete(key);
+  else if (cache.size >= MEMORY_CONFIG.curveHostCacheMaxSize) {
+    cache.delete(cache.keys().next().value);
+  }
+  cache.set(key, value);
+}
+
+function rememberLearnedCurve(lane, curve) {
+  if (!lane) return;
+  setBounded(learnedCurveByLane, lane, { curve, expiresAt: Date.now() + TLS_CURVE_LEARNED_TTL_MS });
+}
+
+function resolveCurve(hostname, lane) {
+  if (PINNED_ECDH_CURVE) return PINNED_ECDH_CURVE;
+  const learned = learnedCurveByLane.get(lane);
+  if (learned !== undefined) {
+    // Only a learned value carries a clock read.
+    if (learned.expiresAt > Date.now()) return learned.curve;
+    learnedCurveByLane.delete(lane);
+  }
+  let derived = derivedCurveByHost.get(hostname);
+  if (derived === undefined) {
+    derived = { curve: isDpiCurveHost(hostname) ? NARROW_ECDH_CURVE : null };
+    setBounded(derivedCurveByHost, hostname, derived);
+  }
+  return derived.curve;
+}
+
+// The set to try when the server refused the handshake. Only meaningful when
+// the operator has not pinned a curve explicitly.
+function alternateCurve(current) {
+  if (PINNED_ECDH_CURVE) return current;
+  return current === NARROW_ECDH_CURVE ? null : NARROW_ECDH_CURVE;
+}
+
+// Both curve sets were refused: stop paying the second handshake for this lane
+// until the cooldown expires, so a permanently broken endpoint costs one
+// handshake per request instead of two.
+function isCurveAlternationCoolingDown(lane) {
+  const until = curveCooldownByLane.get(lane);
+  if (until === undefined) return false;
+  if (Date.now() < until) return true;
+  curveCooldownByLane.delete(lane);
+  return false;
+}
+
+function coolDownCurveAlternation(lane) {
+  if (!lane) return;
+  setBounded(curveCooldownByLane, lane, Date.now() + TLS_CURVE_ALTERNATE_COOLDOWN_MS);
+}
+
+// Hostname without constructing a URL. Runs on every request of the universal
+// fetch path; `new URL()` parses the whole URL (scheme, path, query) and
+// allocates, which showed up as pure overhead in the per-request measurement.
+// Only the authority is needed here, and only to decide the curve set — an IDN
+// host that a URL would punycode-encode cannot end in "anthropic.com" either
+// way, so the fast path cannot hand the narrow set to a host that does not own
+// that domain.
+function targetHostname(url) {
+  if (url instanceof URL) return url.hostname.toLowerCase();
+  if (typeof url !== "string") {
+    try {
+      return new URL(url.toString()).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+  const schemeEnd = url.indexOf("://");
+  if (schemeEnd < 0) return "";
+  const start = schemeEnd + 3;
+  let end = url.length;
+  for (let i = start; i < url.length; i++) {
+    const code = url.charCodeAt(i);
+    // '/', '?', '#'
+    if (code === 47 || code === 63 || code === 35) {
+      end = i;
+      break;
+    }
+  }
+  let authority = url.slice(start, end);
+  const userinfoEnd = authority.lastIndexOf("@");
+  if (userinfoEnd >= 0) authority = authority.slice(userinfoEnd + 1);
+  // IPv6 literal: keep the brackets, exactly as URL.hostname reports them.
+  if (authority.charCodeAt(0) === 91) {
+    const close = authority.indexOf("]");
+    return close > 0 ? authority.slice(0, close + 1).toLowerCase() : "";
+  }
+  const portStart = authority.indexOf(":");
+  return (portStart >= 0 ? authority.slice(0, portStart) : authority).toLowerCase();
+}
 
 // autoSelectFamilyAttemptTimeout = happy eyeballs (RFC 8305): race both address
 // families, fall over in 250ms — replaces the old global ipv4first flag, which fixed
 // one broken-family network by breaking the other (see claude-code#20240).
 // requestTls must stay TLS-options-only (connect-level options belong in `connect`).
 const EYEBALLS_CONNECT = { autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 };
-function buildConnectOptions(insecure, tlsCa) {
+function buildConnectOptions(insecure, tlsCa, curve) {
   return {
     ...EYEBALLS_CONNECT,
-    ecdhCurve: TLS_ECDH_CURVE,
+    ...(curve ? { ecdhCurve: curve } : {}),
     ...buildTlsConnectOptions({ ca: tlsCa, insecure }),
   };
 }
@@ -364,6 +513,13 @@ function buildConnectOptions(insecure, tlsCa) {
 function tlsCacheKey(tlsCa) {
   if (!tlsCa) return "none";
   return createHash("sha256").update(tlsCa).digest("hex").slice(0, 16);
+}
+
+// The curve set is part of the agent's identity: two agents with different
+// ecdhCurve options cannot share a cache entry. The unset case gets its own
+// sentinel that cannot collide with a pinned value the operator typed.
+function curveCacheKey(curve) {
+  return curve ? `set:${curve}` : "unset";
 }
 
 function evictOldest(cacheMap) {
@@ -377,7 +533,7 @@ function evictOldest(cacheMap) {
   Promise.resolve(oldest?.close?.()).catch(() => {});
 }
 
-async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout, tlsCa) {
+async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout, tlsCa, curve) {
   const cached = directDispatchers.get(key);
   if (cached) {
     // Refresh insertion order. Eviction is FIFO, and once the cache key carries a
@@ -390,7 +546,7 @@ async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAlive
   const { Agent } = await import("undici");
   evictOldest(directDispatchers);
   const agent = new Agent({
-    connect: buildConnectOptions(insecure, tlsCa),
+    connect: buildConnectOptions(insecure, tlsCa, curve),
     keepAliveTimeout,
     keepAliveMaxTimeout,
   });
@@ -404,24 +560,25 @@ async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAlive
  * dropped without sending a TCP RST. `tlsCa` trusts a per-endpoint CA on top of
  * the system store; it never disables chain or hostname verification.
  */
-export function getDirectDispatcher(insecure = false, tlsCa = null) {
+export function getDirectDispatcher(insecure = false, tlsCa = null, curve = null) {
   const { keepAliveTimeout, keepAliveMaxTimeout } = resolveKeepAliveTimeouts();
-  const key = `direct::${insecure ? "insecure" : "secure"}::${keepAliveTimeout}::${keepAliveMaxTimeout}::ca=${tlsCacheKey(tlsCa)}`;
-  return getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout, tlsCa);
+  const key = `direct::${insecure ? "insecure" : "secure"}::${keepAliveTimeout}::${keepAliveMaxTimeout}::ca=${tlsCacheKey(tlsCa)}::curve=${curveCacheKey(curve)}`;
+  return getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout, tlsCa, curve);
 }
 
 /**
  * No-keep-alive retry dispatcher (`keepAliveTimeout: 1ms`) — guarantees a fresh
  * TCP/TLS connection after a poisoned pooled socket or a connect timeout.
  */
-export function getFreshRetryDispatcher(insecure = false, tlsCa = null) {
-  const key = `fresh::${insecure ? "insecure" : "secure"}::ca=${tlsCacheKey(tlsCa)}`;
+export function getFreshRetryDispatcher(insecure = false, tlsCa = null, curve = null) {
+  const key = `fresh::${insecure ? "insecure" : "secure"}::ca=${tlsCacheKey(tlsCa)}::curve=${curveCacheKey(curve)}`;
   return getOrCreateDirectAgent(
     key,
     insecure,
     FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
     FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
-    tlsCa
+    tlsCa,
+    curve
   );
 }
 
@@ -430,10 +587,12 @@ export function getFreshRetryDispatcher(insecure = false, tlsCa = null) {
  * Always returns a dispatcher — the direct path needs the custom Agent too,
  * otherwise the default global agent's ClientHello gets RST-ed by DPI.
  */
-async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = false, tlsCa = null) {
+async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = false, tlsCa = null, curve = null) {
   const normalized = normalizeProxyUrl(proxyUrl);
   if (!normalized) {
-    return forceFreshSocket ? getFreshRetryDispatcher(insecure, tlsCa) : getDirectDispatcher(insecure, tlsCa);
+    return forceFreshSocket
+      ? getFreshRetryDispatcher(insecure, tlsCa, curve)
+      : getDirectDispatcher(insecure, tlsCa, curve);
   }
 
   // A fresh-socket retry must not reuse the pooled proxy agent: the dead socket it
@@ -441,7 +600,7 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
   // own cache entry and the no-keep-alive TTL, mirroring the direct path's
   // getFreshRetryDispatcher — without this, forceFreshSocket is a no-op behind a
   // proxy and the retry reuses the very connection that just died.
-  const key = `${normalized}::${insecure ? "insecure" : "secure"}::${forceFreshSocket ? "fresh" : "pooled"}::ca=${tlsCacheKey(tlsCa)}`;
+  const key = `${normalized}::${insecure ? "insecure" : "secure"}::${forceFreshSocket ? "fresh" : "pooled"}::ca=${tlsCacheKey(tlsCa)}::curve=${curveCacheKey(curve)}`;
   if (!proxyDispatchers.has(key)) {
     // Evict oldest entry if max size reached — and actually close it, or its
     // pooled sockets stay open for the life of the process.
@@ -459,7 +618,7 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
       connect: EYEBALLS_CONNECT,
       // ecdhCurve belongs here: inside a CONNECT tunnel this is the only TLS
       // handshake that gets a ClientHello we control (see note above).
-      requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...buildTlsConnectOptions({ ca: tlsCa, insecure }) },
+      requestTls: { ...(curve ? { ecdhCurve: curve } : {}), ...buildTlsConnectOptions({ ca: tlsCa, insecure }) },
     });
     proxyDispatchers.set(key, dispatcher);
   } else {
@@ -504,6 +663,42 @@ function isStrictTls(options, tlsCa, tlsInsecure) {
     || tlsInsecure === true;
 }
 
+// A fatal alert 40 (handshake_failure) means the server refused the negotiation:
+// there was no common TLS parameter (curve group, cipher or protocol version).
+// It happens during the handshake, before any certificate is exchanged, so it is
+// not a trust problem and "skip certificate verification" cannot influence it.
+// Node spells it ERR_SSL_TLS_ALERT_HANDSHAKE_FAILURE (older builds:
+// ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE), Bun ERR_SSL_SSL/TLS_ALERT_...
+//
+// Only a refusal raised by the connect phase counts. A TLS alert that arrives
+// after the request was written surfaces through undici's socket-error path, and
+// replaying that request could deliver (and bill) it twice — so those are
+// excluded here even when the alert text matches.
+function isTlsHandshakeRefusal(err) {
+  if (err?.name === "SocketError" || err?.code === "UND_ERR_SOCKET") return false;
+  const code = String(err?.cause?.code || err?.code || "");
+  if (/ALERT_HANDSHAKE_FAILURE/i.test(code)) return true;
+  const message = `${err?.cause?.message || ""} ${err?.message || ""}`;
+  return /alert handshake failure/i.test(message);
+}
+
+/**
+ * Whether a refused handshake may be retried with the other curve set.
+ *
+ * The retry replays the request, so it is only allowed when nothing can have
+ * reached the upstream:
+ * - a caller that owns its transport (pinned dispatcher / protocol adapter) is
+ *   never swapped out — the alternate attempt would lose its DNS pinning;
+ * - a stream body is never replayed: undici may already have drained part of it;
+ * - an aborted caller must not have a second request issued on its behalf.
+ */
+function canRetryWithAlternateCurve(options) {
+  if (options.dispatcher || options.directFetch) return false;
+  if (options.signal?.aborted) return false;
+  if (options.body && typeof options.body.getReader === "function") return false;
+  return true;
+}
+
 /**
  * Bun's fetch is not undici: it ignores `dispatcher` for both the proxy and the
  * TLS policy, but accepts `proxy` and `tls` directly. Without this branch a Bun
@@ -529,15 +724,24 @@ async function bunFetchWithTlsFallback(url, options, proxyUrl, tlsCa, tlsInsecur
   }
 }
 
-async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = false, tls = null) {
+async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = false, tls = null, curveOverride = undefined, alternated = false) {
   const tlsCa = normalizeCaPem(tls?.ca);
   const tlsInsecure = tls?.insecure === true;
   // Bun ignores undici dispatchers entirely (proxy and TLS alike), so hand both
   // to its own fetch. Kept outside the try on purpose: its fallback is complete,
   // and re-entering the Node catch would retry a third time through undici.
+  // Bun's fetch takes no curve option at all, so the host policy is resolved
+  // only on the Node path below — resolving it here would be dead work.
   if (isBunRuntime() && !options.directFetch) {
     return await bunFetchWithTlsFallback(url, options, proxyUrl, tlsCa, tlsInsecure);
   }
+  // The curve set is decided per target host: the narrow single-curve
+  // ClientHello is scoped to the DPI lane it was measured for, every other
+  // host keeps Node's default group list. `curveOverride` carries the alternate
+  // set into the retry, so the retry does not re-resolve (and re-learn) the host.
+  const hostname = targetHostname(url);
+  const lane = curveLane(hostname, proxyUrl);
+  const curve = curveOverride === undefined ? resolveCurve(hostname, lane) : curveOverride;
   try {
     // Protocol adapters may need Node's HTTP/1 transport on the direct path.
     // Keep proxy/no-proxy resolution and strict-proxy enforcement here.
@@ -555,10 +759,40 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
       dbg("TLS", "caller dispatcher wins over the endpoint TLS policy — it must carry the policy itself");
     }
     const dispatcher = (proxyUrl || !options.dispatcher)
-      ? await getDispatcher(proxyUrl, tlsInsecure, forceFreshSocket, tlsCa)
+      ? await getDispatcher(proxyUrl, tlsInsecure, forceFreshSocket, tlsCa, curve)
       : options.dispatcher;
     return await rawFetch(url, { ...options, dispatcher });
   } catch (err) {
+    // The server refused the handshake (fatal alert 40): no common TLS parameter.
+    // Retrying with the other curve set is a transport-level fix and changes
+    // nothing about certificate verification. The retry re-enters this function
+    // so the alternate attempt keeps the rest of the fallback chain (cert
+    // downgrade, stale-socket replay) instead of reporting its own failure.
+    if (!alternated && isTlsHandshakeRefusal(err) && canRetryWithAlternateCurve(options)) {
+      const alternate = alternateCurve(curve);
+      if (alternate !== curve && !isCurveAlternationCoolingDown(lane)) {
+        console.warn(
+          `[ProxyFetch] TLS handshake refused by ${safeTargetHost(url)} (${err?.cause?.code || err?.code}), ` +
+          `retrying with ${alternate ? `curve ${alternate}` : "the platform default curve set"}`
+        );
+        try {
+          const res = await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket, tls, alternate, true);
+          rememberLearnedCurve(lane, alternate);
+          curveCooldownByLane.delete(lane);
+          return res;
+        } catch (retryError) {
+          // A caller abort during the retry is a cancellation, not an upstream
+          // failure: surface it as such instead of the original TLS error, or the
+          // chat lane would cool an account down for a request the client dropped.
+          if (isAbortError(retryError)) throw retryError;
+          // The other curve set did not help either — report the original failure,
+          // it describes the connection the endpoint actually rejected. Stop
+          // paying the second handshake for this host until the cooldown expires.
+          if (isTlsHandshakeRefusal(retryError)) coolDownCurveAlternation(lane);
+          console.warn(`[ProxyFetch] alternate curve set failed too: ${retryError?.cause?.code || retryError?.code || retryError?.message}`);
+        }
+      }
+    }
     // An explicit CA means the caller asked for verification; never trade it for
     // the insecure retry below (that would silently ignore a bad/hostname-only
     // mismatch). tlsInsecure already never verifies, so it needs no retry either.
@@ -569,7 +803,7 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
       }
       // ponytail: in-memory insecure agent fallback for self-signed MITM corporate/antivirus certs
       console.warn(`[ProxyFetch] TLS cert verification failed (${err.cause?.code || err.code}), retrying with insecure TLS: ${safeTargetHost(url)}`);
-      const insecureDispatcher = await getDispatcher(proxyUrl, true, forceFreshSocket, tlsCa);
+      const insecureDispatcher = await getDispatcher(proxyUrl, true, forceFreshSocket, tlsCa, curve);
       return await rawFetch(url, { ...options, dispatcher: insecureDispatcher });
     }
 

@@ -709,6 +709,7 @@ Seamless translation between formats:
 - Applies to every lane for that node: chat/streaming, embeddings, image/video/audio, model lists, the "Check" button, token refresh, quota polling
 - Certificate text is stored as pasted text (never a file path), so Windows/macOS/Linux behave identically; PEM with CRLF, a UTF-8 BOM, PowerShell's UTF-16 export and DER `.cer` files are all normalized on the way in
 - Not carried through the Vercel relay: that lane terminates TLS at its own edge, and the log says so instead of failing cryptically
+- `ERR_SSL_TLS_ALERT_HANDSHAKE_FAILURE` (alert 40) means the **server refused the TLS negotiation** (no shared curve/cipher), which happens before any certificate is checked — skip-verification cannot affect it. The outbound curve set is chosen per host (the narrow set stays on `anthropic.com` only) and a handshake-phase refusal is retried once with the other curve set (remembered per host, expiring after 10 minutes, with a 60-second cooldown once both sets are refused)
 
 ### 🌐 Deploy Anywhere
 

@@ -40,7 +40,22 @@ export const MEMORY_CONFIG = {
   // Agents connect lazily and their idle sockets close at keepAliveTimeout, so 64
   // slots cost nothing when unused.
   proxyDispatchersMaxSize: 64,
+  // Resolved TLS curve sets are memoised per hostname so the universal fetch
+  // path pays one Map lookup instead of re-deriving the host policy per request.
+  curveHostCacheMaxSize: 256,
 };
+
+// After both TLS curve sets were refused by one host, stop paying the extra
+// handshake for a while: the endpoint is unreachable with either set.
+export const TLS_CURVE_ALTERNATE_COOLDOWN_MS = envMs("TLS_CURVE_ALTERNATE_COOLDOWN_MS", 60 * 1000);
+
+// A curve set learned from one refused handshake is not permanent: a transient
+// alert must not disable the host policy it overrode (for api.anthropic.com that
+// policy is the DPI workaround, and its own failure mode is a TCP reset, which
+// never triggers another alternation). After this TTL the host policy applies
+// again and a genuinely needed override is re-learned at the cost of one
+// handshake.
+export const TLS_CURVE_LEARNED_TTL_MS = envMs("TLS_CURVE_LEARNED_TTL_MS", 10 * 60 * 1000);
 
 // Parse a positive integer env override, falling back to a default.
 function envMs(name, def) {
