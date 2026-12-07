@@ -1,3 +1,29 @@
+# v0.6.44 (2026-12-07)
+
+TLS curve negotiation: the single-curve DPI workaround is scoped to the host it was measured for, and a refused handshake is retried once with the other curve set.
+
+## Fixes
+
+### TLS curve negotiation
+
+- **A P-256-only gateway could not be reached at all.** `ecdhCurve: "X25519"` — added for the ISP DPI workaround on `api.anthropic.com` — applied to every outbound host, so every ClientHello offered a single group. A corporate gateway that only supports secp256r1 answered `ERR_SSL_TLS_ALERT_HANDSHAKE_FAILURE` (alert 40) before any certificate was checked, which is why "skip certificate verification" never helped. The narrow set is now scoped to `anthropic.com` hosts; every other host gets Node's default group list, and the dispatcher cache key carries the curve variant. (`open-sse/utils/proxyFetch.js`)
+
+- **One refused handshake is retried with the other curve set.** Only a connect-phase alert 40 qualifies: a matching alert that arrives after the request was written surfaces through undici's socket-error path and is never replayed, and stream bodies, aborted callers and callers that own their transport (DNS-pinned image fetches, protocol adapters) are excluded. The set that worked is remembered per host **and egress lane**, expires after 10 minutes so a transient alert cannot disable the host policy for the life of the process, and after both sets are refused the extra handshake is skipped for 60 seconds. Operator knob: `NINEROUTER_TLS_ECDH_CURVE` pins one set for every host and disables the alternation. (`open-sse/utils/proxyFetch.js`, `open-sse/config/runtimeConfig.js`)
+
+- **The universal fetch path pays for none of it.** This module patches `globalThis.fetch`, so every request in the app runs through the new policy: the hostname is parsed without constructing a URL, the policy is memoised per host (one Map lookup), and the env override is read once at module load. A measured A/B over 20k requests per run kept the per-request cost flat (42.0 → 41.4 µs). (`open-sse/utils/proxyFetch.js`)
+
+- **The dashboard says what the error means.** `describeFetchError` now reports a refused handshake as a negotiation problem (no shared curve/cipher) rather than leaving a bare alert number. (`src/app/api/providers/[id]/test/testUtils.js`)
+
+### Docs
+
+- README (en/zh-CN) and the troubleshooting pages document the alert-40 symptom, the per-host curve policy, the retry/learn/cooldown semantics, and that Bun (no curve option) and the Vercel relay (TLS terminates at its edge) are unaffected.
+
+### Tests
+
+- `tests/unit/tls-curve-negotiation.test.js`: host scoping and look-alike hosts, credentials/port/mixed-case parsing, the proxy `requestTls` lane, retry direction both ways, learned-set TTL and lane isolation, cooldown, FIFO eviction (including a middle entry surviving), and the four no-replay guards. Mutation table: 19/20; the remaining mutation tags an unreachable state (a pinned curve disables alternation, so pinned and unset agents cannot coexist) and the sentinel is kept as defence in depth.
+
+---
+
 # v0.6.43 (2026-12-05)
 
 Endpoint TLS hardening: the policy is now scoped to compatible nodes, and only certificates are ever stored.
