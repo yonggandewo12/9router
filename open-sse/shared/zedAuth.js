@@ -153,7 +153,7 @@ export function decryptZedAccessToken(encryptedAccessToken, privateKeyVerifier) 
   // A real Zed access token is a printable ASCII bearer token, so require that
   // shape from both padding paths.
   const validate = (text, oaepError) => {
-    if (text.includes("\uFFFD") || !/^[\x20-\x7E]{8,}$/.test(text)) fail(oaepError);
+    if (text.includes("\uFFFD") || !/^[\x20-\x7E]{16,}$/.test(text)) fail(oaepError);
     return text;
   };
   try {
@@ -174,10 +174,11 @@ export function decryptZedAccessToken(encryptedAccessToken, privateKeyVerifier) 
           encrypted,
         )
         .toString("utf8");
-      // PKCS#1 v1.5 unpadding is not integrity-checked: a wrong-key decrypt
-      // can "succeed" with garbage bytes instead of throwing. The shape check
-      // above proves the output is a real token — fail loudly rather than
-      // storing garbage as a credential.
+      // PKCS#1 v1.5 unpadding is not integrity-checked: with the wrong key
+      // OpenSSL's implicit rejection returns random bytes instead of throwing,
+      // and ~1% of those decode to a few printable characters. validate()'s
+      // token shape (printable ASCII, 16+) rejects them — fail loudly rather
+      // than storing garbage as a credential.
       return validate(text, oaepError);
     } catch (err) {
       if (err.message.startsWith("Failed to decrypt Zed access token")) throw err;

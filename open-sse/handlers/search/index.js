@@ -60,6 +60,15 @@ function successResult(data) {
   return { success: true, data, response: jsonResponse(data, 200) };
 }
 
+/** Origin of the deployment-configured endpoint, which may legitimately be internal. */
+function configuredOrigin(providerConfig) {
+  try {
+    return [new URL(providerConfig.baseUrl).origin];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Run a single dedicated search provider attempt.
  * @returns {Promise<{success:boolean, status?:number, error?:string, data?:object}>}
@@ -157,6 +166,12 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
  */
 export async function handleSearchCore({ body, provider, providerConfig, credentials, log, proxyOptions = null, signal = null }) {
   const globalStartTime = Date.now();
+  // The provider's own endpoint is admin-configured and may be internal
+  // (self-hosted SearXNG on loopback / a private Docker network). Client
+  // overrides and every redirect target are still checked against this list by
+  // origin, so only the configured endpoint's origin is exempt — an attacker
+  // cannot widen it from the request body.
+  const trustedOrigins = configuredOrigin(providerConfig);
   const fetchImpl = async (target, init = {}) => {
     const requestSignal = signal && init.signal ? AbortSignal.any([signal, init.signal]) : signal || init.signal;
     const requestInit = { ...init, signal: requestSignal };
@@ -166,10 +181,11 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
         // The pinned transport outranks proxyAwareFetch's own TLS handling, so the
         // node's CA/skip-verify has to be handed to fetchPublic directly.
         tls: tlsPolicyFromProxyOptions(proxyOptions),
+        trustedOrigins,
         fetchImpl: (url, init) => proxyAwareFetch(url, init, proxyOptions),
       });
     }
-    return fetchPublic(target, requestInit, { tls: tlsPolicyFromProxyOptions(proxyOptions) });
+    return fetchPublic(target, requestInit, { tls: tlsPolicyFromProxyOptions(proxyOptions), trustedOrigins });
   };
 
   // 1. Sanitize query

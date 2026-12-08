@@ -88,7 +88,39 @@ describe("media lanes honor the connection proxy", () => {
     expect(proxyAwareFetch.mock.calls[0][2]).toBe(proxyOptions);
   });
 
-  it("still blocks private search targets when a connection proxy is configured", async () => {
+  it("fetches the admin-configured internal search endpoint, which is the trust boundary", async () => {
+    proxyAwareFetch.mockResolvedValue(new Response(JSON.stringify({ results: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+
+    // providerConfig comes from the registry's searchConfig only — a request body
+    // cannot steer it — so a loopback endpoint here means the operator pointed the
+    // deployment at a self-hosted SearXNG, which is exactly what must work.
+    const result = await handleSearchCore({
+      body: { query: "hello" },
+      provider: { id: "tavily" },
+      providerConfig: {
+        baseUrl: "http://127.0.0.1/search",
+        authType: "bearer",
+        searchTypes: ["web"],
+        defaultMaxResults: 5,
+        maxMaxResults: 20,
+      },
+      credentials: { apiKey: "test" },
+      proxyOptions,
+    });
+
+    expect(result.success).toBe(true);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("still blocks a private redirect out of the trusted search endpoint", async () => {
+    proxyAwareFetch.mockResolvedValue(new Response(null, {
+      status: 302,
+      headers: { location: "http://169.254.169.254/latest/meta-data/" },
+    }));
+
     const result = await handleSearchCore({
       body: { query: "hello" },
       provider: { id: "tavily" },
@@ -104,7 +136,8 @@ describe("media lanes honor the connection proxy", () => {
     });
 
     expect(result.success).toBe(false);
-    expect(proxyAwareFetch).not.toHaveBeenCalled();
+    // The trusted hop was fetched; the private redirect target was never requested.
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
   });
 
   it("routes dedicated search calls through proxyAwareFetch", async () => {

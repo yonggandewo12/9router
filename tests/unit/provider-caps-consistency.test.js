@@ -44,6 +44,13 @@ const KNOWN_DEAD_ROWS = {
   mistral: ["mistral-large-4", "mistral-large-4-0"],
 };
 
+// Router-mode keys, not stale rows: the gateway accepts them as the `model`
+// value and they need capability rows (without one, image turns are silently
+// stripped), but no provider publishes them in /v1/models.
+const MODE_KEYS = {
+  kiro: ["auto"],
+};
+
 // codebuddy-intl has no per-model table: its limits, vision flags and
 // thinkingCanDisable come from the vendor-name patterns, which describe the
 // model rather than this gateway. Measured against the CN gateway's own
@@ -100,7 +107,7 @@ describe("provider caps tables", () => {
       const entry = BY_ID.get(providerId);
       if (!entry || entry.passthroughModels || PASSTHROUGH_OK.has(providerId)) continue;
       const ids = new Set((entry.models || []).map((m) => m.id));
-      const allowed = new Set(KNOWN_DEAD_ROWS[providerId] || []);
+      const allowed = new Set([...(KNOWN_DEAD_ROWS[providerId] || []), ...(MODE_KEYS[providerId] || [])]);
       const dead = rows.filter((r) => !ids.has(r) && !allowed.has(r));
       if (dead.length) offenders.push(`${providerId}: ${dead.join(", ")}`);
     }

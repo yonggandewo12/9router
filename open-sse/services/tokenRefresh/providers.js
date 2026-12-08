@@ -342,6 +342,7 @@ async function resolveKiroProfileArnPatch(providerSpecificData, accessToken, ref
 export async function refreshKiroToken(refreshToken, providerSpecificData, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh("kiro", refreshToken, async () => {
+  try {
   const authMethod = providerSpecificData?.authMethod;
   const clientId = providerSpecificData?.clientId;
   const clientSecret = providerSpecificData?.clientSecret;
@@ -473,6 +474,12 @@ export async function refreshKiroToken(refreshToken, providerSpecificData, log, 
     expiresIn: tokens.expiresIn,
     ...(await resolveKiroProfileArnPatch(providerSpecificData, tokens.accessToken, tokens.profileArn, proxyOptions)),
   };
+  } catch (error) {
+    // Network and parse failures here used to reject out of the refresh lane and
+    // take the whole request down; they are a failed refresh like any other.
+    log?.error?.("TOKEN_REFRESH", `Error refreshing Kiro token: ${error?.message || error}`);
+    return null;
+  }
   }, log, proxyOptions);
 }
 

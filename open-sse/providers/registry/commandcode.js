@@ -52,6 +52,7 @@ export default {
     { id: "moonshotai/Kimi-K2.7-Code-Highspeed", name: "Kimi K2.7 Code HighSpeed" },
     { id: "moonshotai/Kimi-K2.6", name: "Kimi K2.6" },
     { id: "moonshotai/Kimi-K2.5", name: "Kimi K2.5" },
+    { id: "zai-org/GLM-5.4", name: "GLM-5.4" },
     { id: "z-ai/glm-5.3-flash", name: "GLM-5.3 Flash" },
     { id: "z-ai/glm-5.3-flashx", name: "GLM-5.3 FlashX" },
     { id: "zai-org/GLM-5.3", name: "GLM-5.3" },

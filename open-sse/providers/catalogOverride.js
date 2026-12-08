@@ -13,12 +13,11 @@ export const CATALOG_FILE = path.join(DATA_DIR, "model-catalog.json");
 // Trimmed upstream catalog, read by the add-models skill (not by the router).
 export const CATALOG_RAW_FILE = path.join(DATA_DIR, "model-catalog-raw.json");
 
-// Schema of the file this module reads. The writer stamps it; a file carrying an
-// older value predates provider-scoped modality keys, and its flat keys are not
-// looked up here, so the sync rebuilds it instead of asking upstream for a 304.
-export const CATALOG_VERSION = 2;
+// Older versions are rebuilt even when the upstream ETag is unchanged; v3 also
+// carries the per-provider list prices read by pricingRepo.
+export const CATALOG_VERSION = 3;
 
-const EMPTY = { models: {}, providers: {} };
+const EMPTY = { models: {}, providers: {}, prices: {} };
 const FOREIGN_WRITE_CHECK_MS = 60_000;
 let cache = EMPTY;
 let loaded = false;
@@ -33,8 +32,11 @@ function baseId(model) {
   return withoutVendor.toLowerCase().split(":")[0];
 }
 
+// One normalizer for every read path: a snapshot that lost `prices` here would
+// make getCatalogPricing() throw on `load().prices`, so all three keys are
+// always present.
 function snapshot(parsed) {
-  return { models: parsed?.models || {}, providers: parsed?.providers || {} };
+  return { models: parsed?.models || {}, providers: parsed?.providers || {}, prices: parsed?.prices || {} };
 }
 
 function loadInitialSnapshot() {
@@ -106,6 +108,13 @@ export function getCatalogLimits(provider, model) {
   const byProvider = provider && current.providers[provider];
   if (!byProvider) return null;
   return byProvider[model] || byProvider[baseId(model)] || null;
+}
+
+// List price published upstream for this provider + model, in the same shape as
+// MODEL_PRICING. Server only (pricingRepo); null when the catalog has none.
+export function getCatalogPricing(provider, model) {
+  if (!provider || !model) return null;
+  return loadInitialSnapshot().prices[`${provider}:${baseId(model)}`] || null;
 }
 
 // Force an asynchronous reload (called right after a sync writes the file).

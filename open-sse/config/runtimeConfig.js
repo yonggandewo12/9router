@@ -98,6 +98,12 @@ export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1
 // Maximum bytes accepted when downloading provider-returned media URLs.
 export const MEDIA_DOWNLOAD_MAX_BYTES = envMs("MEDIA_DOWNLOAD_MAX_BYTES", 20 * 1024 * 1024);
 
+// MiniMax Code gateways can delay headers until generation has finished.
+export const MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS = envMs(
+  "MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS",
+  FETCH_CONNECT_TIMEOUT_MS
+);
+
 // AssemblyAI upload/submit/poll share one end-to-end deadline.
 export const ASSEMBLYAI_TIMEOUT_MS = envMs("ASSEMBLYAI_TIMEOUT_MS", 120_000);
 export const ASSEMBLYAI_POLL_INTERVAL_MS = envMs("ASSEMBLYAI_POLL_INTERVAL_MS", 2_000);

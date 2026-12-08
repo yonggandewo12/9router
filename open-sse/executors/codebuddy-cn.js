@@ -1,6 +1,7 @@
 import { DefaultExecutor } from "./default.js";
 import { refreshCodebuddyToken } from "../services/tokenRefresh/providers.js";
 import { applyReasoningFloor, recordRetirement } from "../services/codebuddyModels.js";
+import { normalizeCodeBuddyStream } from "../utils/codebuddyStream.js";
 
 const PROVIDER_ID = "codebuddy-cn";
 const NEUTRAL_PROMPT = "You are a helpful AI assistant that helps with software engineering tasks.";
@@ -94,6 +95,26 @@ function neutralSystemFallback(body) {
 }
 
 /**
+ * CodeBuddy ends some turns without a finish_reason and repeats the [DONE]
+ * sentinel, which leaves the client with an unterminated or double-terminated
+ * stream (#4640). Normalise on the way out; a failed turn is passed through
+ * untouched so an upstream error is never rewritten as a successful finish.
+ */
+function withNormalizedSse(result) {
+  const response = result?.response;
+  if (!response?.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return result;
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  return {
+    ...result,
+    response: new Response(normalizeCodeBuddyStream(response.body), {
+      status: response.status, statusText: response.statusText, headers,
+    }),
+  };
+}
+
+/**
  * CodeBuddyExecutor — talks to https://copilot.tencent.com/v2/chat/completions
  *
  * CodeBuddy is OpenAI-compatible but rejects non-stream chat requests
@@ -120,12 +141,12 @@ export class CodeBuddyExecutor extends DefaultExecutor {
 
   async execute(args) {
     const result = await super.execute(args);
-    if (result?.response?.status !== 400) return result;
-    if (!(await hasIdentityRejection(result.response))) return result;
+    if (result?.response?.status !== 400) return withNormalizedSse(result);
+    if (!(await hasIdentityRejection(result.response))) return withNormalizedSse(result);
     const fallback = neutralSystemFallback(args?.body);
-    if (!fallback.changed) return result;
+    if (!fallback.changed) return withNormalizedSse(result);
     try {
-      return await super.execute({ ...args, body: fallback.body });
+      return withNormalizedSse(await super.execute({ ...args, body: fallback.body }));
     } finally {
       await result.response.body?.cancel?.().catch?.(() => {});
     }

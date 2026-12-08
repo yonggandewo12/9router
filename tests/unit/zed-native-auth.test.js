@@ -102,6 +102,23 @@ describe("criterion 4 — RSA decrypt works", () => {
     );
   });
 
+  // With the wrong key, OpenSSL's implicit rejection can make the PKCS#1 v1.5
+  // fallback return random bytes instead of throwing. Stubbed so it is deterministic.
+  it.each(["", "k7#Q", "fifteen-chars!!", "sixteen chars éé"])(
+    "rejects implausible PKCS#1 v1.5 fallback output %j",
+    (garbage) => {
+      const auth = createZedNativeAuthData({}, { nativeAppPort: 1 });
+      vi.spyOn(crypto, "privateDecrypt")
+        .mockImplementationOnce(() => {
+          throw new Error("oaep decoding error");
+        })
+        .mockImplementationOnce(() => Buffer.from(garbage));
+      expect(() => decryptZedAccessToken("AAAA", auth.privateKeyVerifier)).toThrow(
+        /Failed to decrypt Zed access token/,
+      );
+    },
+  );
+
   it("rejects a missing verifier instead of silently failing", () => {
     const auth = createZedNativeAuthData({}, { nativeAppPort: 1 });
     const encrypted = encryptForCallback(auth.publicKey, "x");
@@ -143,8 +160,8 @@ describe("criterion 4 — RSA decrypt works", () => {
       /decrypt/i,
     );
     // The fallback itself must keep working for a plausible token.
-    expect(decryptZedAccessToken(encryptPkcs1("zed-token-abcdef"), auth.privateKeyVerifier)).toBe(
-      "zed-token-abcdef",
+    expect(decryptZedAccessToken(encryptPkcs1("zed-token-abcdef0123"), auth.privateKeyVerifier)).toBe(
+      "zed-token-abcdef0123",
     );
   });
 });
@@ -240,7 +257,7 @@ describe("criterion 5 — systemId stable authorize → exchange → stored", ()
     // Public key always rides in the authorize URL (mirrors the real flow).
     const pubFromUrl = new URL(auth.authUrl).searchParams.get("native_app_public_key");
     expect(pubFromUrl).toBeTruthy();
-    const enc2 = encryptForCallback(pubFromUrl, "tok2-abcdef");
+    const enc2 = encryptForCallback(pubFromUrl, "tok2-abcdef-000002");
     const tokens = await exchangeTokens(
       "zed",
       `/?user_id=u1&access_token=${encodeURIComponent(enc2)}`,

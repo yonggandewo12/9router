@@ -319,12 +319,30 @@ function withTransportCleanup(response, close) {
   });
 }
 
+// True when the URL's origin is one the caller vouches for (an admin/deployment
+// configured endpoint, e.g. a self-hosted SearXNG on loopback or a private
+// Docker network). Such origins skip the public-only rule; nothing else does.
+function isTrustedOrigin(rawUrl, trustedOrigins) {
+  if (!trustedOrigins.length) return false;
+  try {
+    return trustedOrigins.includes(new URL(rawUrl).origin);
+  } catch {
+    return false;
+  }
+}
+
 // fetch() with SSRF-safe manual redirect handling: each hop's target is
 // re-validated through assertPublicUrlResolved before being followed, and direct
 // connections pin the validated DNS answer so a second lookup cannot rebind to
 // an internal address. Bounded to maxRedirects hops.
 // `tls` carries the endpoint's per-node TLS policy ({ ca, insecure }) so the
 // pinned transport keeps honouring it; see createPinnedTransport.
+//
+// trustedOrigins exempts deployment-configured endpoints (which may be internal)
+// from the public-only rule; every other hop — including a redirect out of a
+// trusted origin — still goes through the full guard. A trusted hop is not
+// DNS-pinned: there is no validated public address to pin, and pinning an
+// internal one would add nothing.
 //
 // fetchImpl must come from the SAME undici copy as the pinned Agent above: mixing
 // an npm-undici dispatcher with Node's built-in fetch is unsupported and fails
@@ -333,8 +351,9 @@ function withTransportCleanup(response, close) {
 // proxyAwareFetch explicitly for this reason; the default stays the ambient fetch
 // because every no-policy caller relies on the patched global (env proxies) and
 // because the suite exercises the redirect/SSRF logic through it.
-export async function fetchPublic(url, init = {}, { maxRedirects = 5, fetchImpl = fetch, tls = null } = {}) {
-  let validation = await assertPublicUrlResolved(url);
+export async function fetchPublic(url, init = {}, { maxRedirects = 5, fetchImpl = fetch, tls = null, trustedOrigins = [] } = {}) {
+  const validateHop = (target) => (isTrustedOrigin(target, trustedOrigins) ? Promise.resolve(null) : assertPublicUrlResolved(target));
+  let validation = await validateHop(url);
   let currentUrl = url;
   let currentInit = init;
   for (let hop = 0; ; hop++) {
@@ -359,7 +378,7 @@ export async function fetchPublic(url, init = {}, { maxRedirects = 5, fetchImpl 
     }
     const nextUrl = new URL(location, currentUrl).toString();
     try {
-      validation = await assertPublicUrlResolved(nextUrl);
+      validation = await validateHop(nextUrl);
     } catch (error) {
       await res.body?.cancel?.().catch(() => {});
       throw error;

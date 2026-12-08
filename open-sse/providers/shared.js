@@ -29,7 +29,13 @@ export function mapStainlessArch() {
 export const ANTHROPIC_API_VERSION = "2023-06-01";
 // Floor version only; the live value comes from npm (utils/claudeCliVersion.js)
 // and outbound claude-cli/x.y.z headers are rewritten in proxyAwareFetch.
-export const CLAUDE_CLI_VERSION = "2.1.322";
+export const CLAUDE_CLI_VERSION = "2.1.337";
+// Entrypoint the gateway presents for every Claude OAuth request (UA + billing).
+// One constant for both, so the two fingerprints cannot diverge for one account.
+// This fork ships "sdk-cli" (upstream uses "cli"); the reset-credit probe keeps its
+// own "(external, cli)" UA in services/usage/claude.js, which is what Anthropic's
+// surface gate actually requires for that endpoint.
+export const CLAUDE_CODE_ENTRYPOINT = "sdk-cli";
 setClaudeCliFallback(CLAUDE_CLI_VERSION);
 
 // Shared Claude-compatible API headers (reused across claude-format providers)
