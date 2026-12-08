@@ -1,3 +1,25 @@
+# v0.6.45 (2026-12-07)
+
+TLS curve policy: every host now gets an explicit classical curve list, so a P-256-only gateway connects without a fallback and no connection offers the PQ-hybrid group some DPI resets.
+
+## Fixes
+
+### TLS curve negotiation
+
+- **Non-anthropic hosts fell back to Node's own group list, which leads with the PQ-hybrid `X25519MLKEM768` on current releases — and some ISP DPI resets that ClientHello.** A reset never reaches the handshake-refusal fallback, so the endpoint simply stopped connecting. Those hosts now get the explicit classical set `X25519:P-256:P-384`: no hybrid group, X25519 still first, and the NIST curves corporate gateways require. `anthropic.com` keeps the single-curve X25519 fingerprint the DPI workaround was measured with. (`open-sse/utils/proxyFetch.js`)
+
+- **The alternate set now follows the new default.** A refused handshake retries narrow → classical (the DPI lane reaching a P-256-only gateway) or classical → Node's own list (which adds P-521 and the hybrid group, for endpoints the two lists do not cover). Learned sets, lane scoping, the 10-minute expiry and the 60-second cooldown are unchanged. (`open-sse/utils/proxyFetch.js`)
+
+- **`curvePolicyForUrl(url, proxyUrl)`** exposes the set a URL would use right now — used by the keep-alive tests so they assert pooled-vs-fresh identity without hardcoding the policy, and available for diagnostics. (`open-sse/utils/proxyFetch.js`)
+
+### Tests
+
+- `tests/unit/tls-curve-negotiation.test.js`: the default lane is asserted to be the classical list and never to carry a PQ-hybrid group; `curvePolicyForUrl` semantics are covered directly.
+- `tests/unit/proxy-keepalive-dead-socket.test.js`: the two dispatcher-identity cases derive the curve variant from the policy instead of relying on the default argument, which the explicit per-host curve made ambiguous.
+- Mutation table 21/22 (one mutation tags an unreachable state — a pinned curve disables alternation — and the sentinel stays as defence in depth). Verified live against three gateway shapes: P-256-only TLS 1.2, P-256-only TLS 1.3 (HelloRetryRequest), and P-521-only (which needs the fallback to Node's list).
+
+---
+
 # v0.6.44 (2026-12-07)
 
 TLS curve negotiation: the single-curve DPI workaround is scoped to the host it was measured for, and a refused handshake is retried once with the other curve set.
