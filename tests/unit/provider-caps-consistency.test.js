@@ -115,7 +115,7 @@ describe("provider caps tables", () => {
   });
 
   it("codebuddy-cn's table is exactly its published list", () => {
-    // 16 models, 16 rows, nothing stale — the state this guard was written to
+    // 17 models, 17 rows, nothing stale — the state this guard was written to
     // restore and keep.
     const ids = BY_ID.get("codebuddy-cn").models.map((m) => m.id);
     expect(Object.keys(PROVIDER_CAPABILITIES["codebuddy-cn"]).sort()).toEqual([...ids].sort());

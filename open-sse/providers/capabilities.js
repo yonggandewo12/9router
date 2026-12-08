@@ -436,6 +436,13 @@ export const PROVIDER_CAPABILITIES = {
   // Overrides the global entry, whose z.ai shape is correct for z.ai itself.
   "opencode-go": {
     "glm-5.3-flash": { vision: true, videoInput: true, pdf: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 131072 },
+    // hy4-flash is not in the registry (users add it as a custom model), so without
+    // this row the 200k floor is published for a 1M window. Measured 2026-12-08:
+    // 960,811 tokens accepted with a needle at the end, ~1.01M refused by the
+    // upstream (400003) — matching the catalog's 1048576. reasoning_effort
+    // low/high/none all answer 200, but "none" still spent 93 reasoning tokens,
+    // so thinking cannot actually be switched off.
+    "hy4-flash": { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 },
     // OpenCode Go's claude-haiku-5-5 rejects `thinking.type.enabled` — the shape the
     // global *claude*haiku* → claude-budget pattern sends — with 400: `"thinking.type.enabled"
     // is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort"`.
@@ -559,6 +566,10 @@ export const PROVIDER_CAPABILITIES = {
     // their thinking is switchable; the hy* models are forced always-on.
     "hy3":                { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 192000, maxOutput: 64000 },
     "hy4-preview":        { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 64000 },
+    // The live catalog publishes this id without the hyphen ("hy4flash-free"),
+    // which the static tables missed: the account listing said 1M while the combo
+    // path fell back to the 200k floor. Mirrors the server product-config row.
+    "hy4flash-free":      { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 64000 },
     "glm-5.3":            { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 131072 },
     "glm-5.3-flash":      { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 131072 },
     "kimi-k3-1":          { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 1048576 },

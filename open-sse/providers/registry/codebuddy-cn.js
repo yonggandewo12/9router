@@ -81,6 +81,9 @@ export default {
     // "-x" suffix = paid tier of the same model (free id rides the promo quota).
     { id: "hy3", name: "Hy3" },
     { id: "hy4-preview", name: "Hy4-Preview" },
+    // Published by the account's product-config listing without the hyphen
+    // (seen live 2026-12-08); the capability table mirrors that exact id.
+    { id: "hy4flash-free", name: "Hy4Flash-Free" },
     { id: "glm-5.3", name: "GLM-5.3" },
     { id: "glm-5.3-flash", name: "GLM-5.3-Flash" },
     { id: "kimi-k3-1", name: "Kimi-K3" },

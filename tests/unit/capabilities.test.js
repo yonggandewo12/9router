@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
+import { getCapabilitiesForModel, aggregateComboCapabilities } from "../../open-sse/providers/capabilities.js";
 
 describe("getCapabilitiesForModel", () => {
 
@@ -419,5 +419,46 @@ describe("OpenCode Free ids newer than the capability tables", () => {
       contextWindow: 1048576,
       maxOutput: 131072,
     });
+  });
+});
+
+describe("custom-model ids that must not fall to the 200k floor", () => {
+  it("resolves opencode-go/hy4-flash at its measured 1M window", () => {
+    // Added to the dashboard as a custom model (absent from the registry), so only
+    // this table can carry its limits. Measured 2026-12-08 on the live gateway:
+    // 960,811 tokens accepted with a needle at the end, ~1.01M refused (400003).
+    // Without the row the 200k default was published, and a combo containing it
+    // advertised 200k to every client.
+    expect(getCapabilitiesForModel("opencode-go", "hy4-flash")).toMatchObject({
+      vision: true,
+      reasoning: true,
+      thinkingFormat: "openai",
+      // "none" was accepted but still spent 93 reasoning tokens: not disableable.
+      thinkingCanDisable: false,
+      contextWindow: 1048576,
+      maxOutput: 65536,
+    });
+  });
+
+  it("resolves codebuddy-cn/hy4flash-free by its live (hyphenless) id", () => {
+    // The account catalog publishes "hy4flash-free"; the static table only had the
+    // hyphenated free-lane id, so the combo path read the 200k floor while the
+    // per-provider listing (live catalog) already said 1M.
+    expect(getCapabilitiesForModel("codebuddy-cn", "hy4flash-free")).toMatchObject({
+      vision: true,
+      reasoning: true,
+      contextWindow: 1000000,
+      maxOutput: 64000,
+    });
+  });
+
+  it("aggregates the reported combo to 1M, not the floor", () => {
+    const alias = { ocg: "opencode-go", cbcn: "codebuddy-cn" };
+    const seat = (s) => {
+      const i = s.indexOf("/");
+      return getCapabilitiesForModel(alias[s.slice(0, i)] || s.slice(0, i), s.slice(i + 1));
+    };
+    const combo = ["ocg/deepseek-v4.1-flash", "ocg/mimo-v2.6-flash", "ocg/hy4-flash", "cbcn/hy4flash-free"];
+    expect(aggregateComboCapabilities(combo, null, seat).contextWindow).toBe(1000000);
   });
 });
