@@ -1,3 +1,36 @@
+# v0.6.46 (2026-12-08)
+
+Upstream sync: 41 commits merged (Claude request fingerprinting, Antigravity 429 guard, Codex usage-reset recovery, Azure deployment pools, Gemini schema rewrite, NIM parameter fixes, OAuth reconnect), followed by a full-tree review that hardened every merged lane. Fork surface kept as-is: pipelines, package identity (`sdk-cli` entrypoint), per-endpoint TLS + curve negotiation, and the provider deletions we made on purpose.
+
+## Upstream
+
+- **Claude requests now carry the full CLI fingerprint**: billing header + `cch` signature over the final body (deterministic — identical requests hash identical, so prompt caching is unaffected; measured ≈8 ms/MB, ~12 ms at a 400k-token prompt), the account's real uuid from the OAuth profile endpoint (cached per connection, 12 h TTL, in-flight dedup), and per-request ids (`x-client-request-id` etc.) passed through. (`open-sse/utils/claudeCloaking.js`, `open-sse/executors/default.js`)
+- **Antigravity 429s are bounded per request** (default budget 2 upstream refusals across all hosts, `ANTIGRAVITY_MAX_429_ATTEMPTS` to tune), and a request that spent its budget is answered locally on re-send instead of hammering Google again. (`open-sse/services/antigravity429Guard.js`, `open-sse/executors/antigravity.js`)
+- **Codex locks recover from out-of-band resets**: before reporting every account as rate-limited, the live usage endpoint is probed (one read per connection per minute, in-flight shared) and stale locks are cleared. (`src/sse/services/codexQuotaRecovery.js`)
+- **Azure deployment pools**: a pool connection advertising several deployments no longer serves a model it does not carry, and `/v1/models` lists the union of the pool. (`open-sse/providers/azureDeployment.js`, `src/sse/services/auth.js`, `src/app/api/v1/models/route.js`)
+- **Gemini translator rewrite** (unknown schema fields filtered per spec table), **NIM** rejects MiniMax's native `thinking` object and string-typed numeric schema constraints (coerced back), **MiniMax Code** gets a longer response-headers ceiling, and OAuth reconnection is wired for supported providers. (`open-sse/translator/formats/gemini.js`, `open-sse/translator/concerns/paramSupport.js`, `open-sse/providers/capabilities.js`, `open-sse/config/runtimeConfig.js`, `src/shared/components/OAuthModal.js`)
+- `claude` registry retry: a 502 is retried once on a fresh socket; Antigravity 504 is never retried same-url (the upstream budget is already spent).
+
+## Post-merge hardening
+
+- **ChatGPT web image downloads no longer trust the API's URL blindly**: https-only, no userinfo, session credentials only on the ChatGPT origin (public CDN URLs download without them), every hop SSRF-checked with the endpoint TLS policy applied, and the body read is size-capped. (`open-sse/executors/chatgpt-web/imageGenHttp.js`)
+- **The relays honour `redirect: manual`** via a forwarded `x-9router-redirect` header, so SSRF-safe manual redirect handling keeps working through Vercel/Deno/Cloudflare functions and the Netlify relay. (`open-sse/utils/proxyFetch.js`, `src/app/api/proxy-pools/*`, `src/lib/network/netlifyRelay.js`)
+- **Claude account identity is credential-scoped** (a re-authorization cannot present the previous account's uuid), LRU-bounded at 256, and invalidated on token refresh, reconnect and connection delete. (`open-sse/utils/claudeCloaking.js`, `src/sse/services/tokenRefresh.js`, `src/app/api/providers/[id]/route.js`, `src/app/api/oauth/[provider]/[action]/route.js`)
+- **Claude 429s classify as shared / overage / model**: an overage-only rejection rotates to the next account without cooling the credential down, and a bare 429 (no unified headers, no entitlement text) now rotates too. (`open-sse/utils/claudeCloaking.js`, `src/sse/handlers/chat.js`)
+- **Antigravity refusal replays are detected by a response header** (`x-9router-antigravity-refusal-replay`) instead of substring-matching the body — model text can never fake or mask the verdict. (`open-sse/services/antigravity429Guard.js`)
+- **Search trust is scoped to what configured it**: a caller-supplied `baseUrl` override never inherits trusted-origin status; an admin-stored override trusts exactly its own origin, not the registry default. (`open-sse/handlers/search/callers.js`, `open-sse/handlers/search/index.js`)
+- **OAuth routes stop echoing raw error strings** — uniform mapped responses (409 lease / 404 reconnect / 500 generic), the mCode data dir is only echoed when the caller supplied it. (`src/app/api/oauth/[provider]/[action]/route.js`, `open-sse/services/minimaxCodeLease.js`)
+- **Aborted image clients get 499 and stop the rotation loop** — no failure usage rows, no further accounts tried for a client that is already gone. (`open-sse/handlers/imageGenerationCore.js`, `src/sse/handlers/imageGeneration.js`)
+- Schema numeric coercion is depth-capped (32) so an adversarial deep tool schema cannot blow the stack; `rtk` read-tool detection also matches MCP-wrapped names (`mcp_server__read`); `git status` output that starts with a warning/error line passes through untouched. (`open-sse/translator/concerns/paramSupport.js`, `open-sse/rtk/index.js`, `open-sse/rtk/filters/gitStatus.js`)
+- Codex usage probes run 4-way concurrent instead of serially, so N locked accounts no longer add N sequential usage reads to one request. (`src/sse/services/codexQuotaRecovery.js`)
+
+### Baseline & tests
+
+- `tests/__baseline__/providers-baseline.json` refreshed to the merged tree: `claude.headers` (new beta flags, `claude-cli/2.1.337`, Stainless v26/0.128), `claude.retry` (502 fresh-socket retry) and `antigravity.retry["504"]` — fork identity (`(external, sdk-cli)`) verified intact. verify-providers / verify-alias / verify-oauth-urls all byte-for-byte green.
+- Suite: 610 files / 6400 assertions, 0 failed; the upstream additions to cloaking, antigravity, oauth-reconnect, search and image lanes each carry new or extended tests. Live boot smoke on a temp data dir: `/v1/models` 1083 entries, 0 duplicates, 0 malformed.
+
+---
+
 # v0.6.45 (2026-12-07)
 
 TLS curve policy: every host now gets an explicit classical curve list, so a P-256-only gateway connects without a fallback and no connection offers the PQ-hybrid group some DPI resets.
