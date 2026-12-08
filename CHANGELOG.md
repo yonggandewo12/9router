@@ -1,3 +1,24 @@
+# v0.6.47 (2026-12-08)
+
+Capability data: two models were published at the 200k default floor instead of their real 1M window, and because a combo advertises the smallest seat, one 200k seat dragged a whole combo down — clients capped a configured 1M to 200k and auto-compacted early.
+
+## Fixes
+
+### Advertised context windows
+
+- **`ocg/hy4-flash`** (added from the dashboard as a custom model, absent from the registry) fell to `DEFAULT_CAPABILITIES` and published `context_length: 200000`, while the model accepts far more. Measured on the live gateway 2026-12-08 with a needle at the end of the prompt: 960,811 tokens accepted, ~1.01M refused (`400003 Input tokens exceed the model context limit`) — the real window is 1,048,576, matching the catalog. A provider-scoped row now states it (`opencode-go`), with `thinkingCanDisable: false` because `reasoning_effort: "none"` is accepted but still spent 93 reasoning tokens.
+
+- **`cbcn/hy4flash-free`** is the id CodeBuddy's account catalog actually publishes (no hyphen). The static table only carried the free-lane `hy4-flash-free`, so the per-provider listing said 1M (live catalog) while the combo path read the 200k floor — the same endpoint advertising two different windows for one model. The row now mirrors the server product-config value (1,000,000 / 64,000) and the id is published in the CN registry, which the caps-table drift guard requires. Measured: 958,811 tokens accepted with the needle found, ~1.05M refused.
+
+- Net effect for the reported combo: `my-model-high-model` (`ocg/deepseek-v4.1-flash`, `ocg/mimo-v2.6-flash`, `ocg/hy4-flash`, `cbcn/hy4flash-free`) now advertises **1,000,000** instead of 200,000; `my-model-xhigh-model` stays at 1,000,000 and `my-model-low-model` stays 200,000 (both seats are published at 200k, not a fallback). Verified end-to-end against a copy of a live database: `/v1/models` returns `context_length: 1000000` for the combo, `1048576` for `ocg/hy4-flash`, `1000000` for `cbcn/hy4flash-free`.
+
+### Tests
+
+- `tests/unit/capabilities.test.js`: both ids must resolve at their measured windows with thinking always-on, and the four-seat combo must aggregate to 1,000,000 rather than the floor.
+- `tests/unit/provider-caps-consistency.test.js`: the CN table/published-list count moves 16 → 17 with the new id.
+
+---
+
 # v0.6.46 (2026-12-08)
 
 Upstream sync: 41 commits merged (Claude request fingerprinting, Antigravity 429 guard, Codex usage-reset recovery, Azure deployment pools, Gemini schema rewrite, NIM parameter fixes, OAuth reconnect), followed by a full-tree review that hardened every merged lane. Fork surface kept as-is: pipelines, package identity (`sdk-cli` entrypoint), per-endpoint TLS + curve negotiation, and the provider deletions we made on purpose.
