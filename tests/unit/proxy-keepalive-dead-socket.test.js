@@ -102,6 +102,7 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
       proxyAwareFetch,
       getDirectDispatcher,
       getFreshRetryDispatcher,
+      curvePolicyForUrl,
       resetDirectDispatchersForTests,
     } = await import("../../open-sse/utils/proxyFetch.js");
     resetDirectDispatchersForTests();
@@ -115,8 +116,11 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
     expect(res.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    const directDispatcher = await getDirectDispatcher(false);
-    const freshDispatcher = await getFreshRetryDispatcher(false);
+    // The curve variant comes from the policy the request itself resolved: this
+    // test is about pooled vs fresh sockets, not about which curve a host gets.
+    const curve = curvePolicyForUrl("https://integrate.api.nvidia.com/v1/chat/completions");
+    const directDispatcher = await getDirectDispatcher(false, null, curve);
+    const freshDispatcher = await getFreshRetryDispatcher(false, null, curve);
 
     expect(fetchMock.mock.calls[0][1].dispatcher).toBe(directDispatcher);
     expect(fetchMock.mock.calls[1][1].dispatcher).toBe(freshDispatcher);
@@ -237,7 +241,7 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
       return { ...actual, fetch: fetchMock };
     });
 
-    const { proxyAwareFetch, getFreshRetryDispatcher, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
+    const { proxyAwareFetch, getFreshRetryDispatcher, curvePolicyForUrl, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
     resetDirectDispatchersForTests();
 
     await proxyAwareFetch(
@@ -246,7 +250,8 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
       { forceFreshSocket: true }
     );
 
-    const freshDispatcher = await getFreshRetryDispatcher(false);
+    const curve = curvePolicyForUrl("https://integrate.api.nvidia.com/v1/chat/completions");
+    const freshDispatcher = await getFreshRetryDispatcher(false, null, curve);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][1].dispatcher).toBe(freshDispatcher);
   });

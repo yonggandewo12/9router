@@ -374,13 +374,14 @@ Note: these settings do not travel through the Vercel relay, which terminates TL
 - Corporate gateways commonly support only P-256 (secp256r1) style groups. 9router used to narrow the outbound curve list down to X25519 alone (a workaround for a network that resets the ClientHello to `api.anthropic.com`), which left a P-256-only gateway with nothing in common — and the server answered with alert 40.
 
 **Solutions:**
-1. That narrow curve set is now scoped to `anthropic.com`; every other endpoint uses Node's default group list, and an alert 40 triggers one automatic retry with the other curve set. Only **handshake-phase** refusals are retried (no request byte has been sent yet); a matching alert that arrives after the handshake does not replay the request. Requests whose caller owns the transport (DNS-pinned image fetches, protocol adapters) and streamed request bodies are never replayed either.
-2. A learned curve set is remembered per host and expires after 10 minutes, so one transient alert cannot change a host's policy for long; when both sets are refused, the extra handshake is skipped for 60 seconds.
-3. If it still fails, pin the curve set with an environment variable and restart 9router (it is read once, at module load):
+1. The curve set is now chosen per host: `anthropic.com` keeps the single-curve X25519 fingerprint, and every other endpoint gets the explicit classical set `X25519:P-256:P-384` — which reaches P-256-only gateways and avoids the PQ-hybrid group that Node's default list carries and some DPI resets. An intranet gateway therefore connects with no extra configuration.
+2. A handshake-phase refusal (alert 40) still triggers one automatic retry with the other set: narrow → classical, classical → Node's own list (which adds P-521 and the hybrid group). Only **handshake-phase** refusals are retried (no request byte has been sent yet); a matching alert that arrives after the handshake does not replay the request. Requests whose caller owns the transport (DNS-pinned image fetches, protocol adapters) and streamed request bodies are never replayed either.
+3. A learned curve set is remembered per host and lane and expires after 10 minutes, so one transient alert cannot change a host's policy for long; when both sets are refused, the extra handshake is skipped for 60 seconds.
+4. If it still fails, pin the curve set with an environment variable and restart 9router (it is read once, at module load):
    ```bash
    NINEROUTER_TLS_ECDH_CURVE="X25519:P-256:P-384"
    ```
-4. If even `curl -k` fails, the gateway itself is the problem (for example it requires an mTLS client certificate, or only speaks TLS 1.0/1.1) and has to be adjusted there.
+5. If even `curl -k` fails, the gateway itself is the problem (for example it requires an mTLS client certificate, or only speaks TLS 1.0/1.1) and has to be adjusted there.
 
 **Note:** curve selection and the automatic switch only apply to the Node transport. Bun's fetch takes no curve option, and the Vercel relay terminates TLS at its own edge, so neither lane is affected.
 

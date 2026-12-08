@@ -149,16 +149,17 @@ describe("per-endpoint TLS options", () => {
     expect(mocks.agentOptions.at(-1)?.connect?.ecdhCurve).toBe("X25519");
   });
 
-  it("offers the platform default curve set to every other host", async () => {
+  it("offers an explicit classical curve set to every other host", async () => {
     mocks.rawFetch.mockResolvedValue(new Response("ok", { status: 200 }));
     const { proxyAwareFetch, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
     resetDirectDispatchersForTests();
 
     // A gateway that only supports P-256 has nothing in common with a client
-    // that offers a single group, and answers with a fatal alert 40.
+    // that offers a single group, and answers with a fatal alert 40 — while
+    // Node's own default list leads with a PQ-hybrid group some DPI resets.
     await proxyAwareFetch("https://llm.harness.internal/v1/chat/completions", { body: "{}" });
 
-    expect(mocks.agentOptions.at(-1)?.connect?.ecdhCurve).toBeUndefined();
+    expect(mocks.agentOptions.at(-1)?.connect?.ecdhCurve).toBe("X25519:P-256:P-384");
   });
 
   it("never falls back to insecure TLS when the caller supplied a CA", async () => {

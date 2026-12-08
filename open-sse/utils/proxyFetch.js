@@ -349,22 +349,29 @@ function resolveConnectionProxy(targetUrl, proxyOptions) {
   return { url: normalizeProxyUrl(proxyUrlRaw), bypassed: false };
 }
 
-// ISP DPI (VN → api.anthropic.com) RSTs Node's default TLS ClientHello curve
-// list; a single curve rewrites the fingerprint enough to pass. Empirically:
-// default agent = ECONNRESET 100%, X25519 = through 100%.
+// Curve policy, per target host:
 //
-// That narrow curve set was applied to EVERY outbound host, which also meant
-// every ClientHello offered exactly one group. A gateway that only supports
-// P-256 (common on corporate TLS inspection appliances) then has nothing in
-// common with the client and answers with a fatal alert 40
-// (handshake_failure) — before any certificate is looked at, so no amount of
-// "skip certificate verification" can help.
+// - anthropic.com keeps the narrow single-curve ClientHello. It was measured for
+//   an ISP DPI that resets Node's default ClientHello to api.anthropic.com
+//   (default agent = ECONNRESET 100%, X25519 = through 100%).
+// - every other host gets an explicit classical list. Node's own default group
+//   list leads with the PQ-hybrid X25519MLKEM768 on current releases, and some
+//   ISP DPI resets that too — a reset never reaches the handshake-refusal
+//   fallback below, so the default must not depend on it. X25519 stays first
+//   for the networks that needed it, and the NIST curves are what corporate
+//   gateways (P-256-only TLS inspection appliances) require.
 //
-// The narrow set is therefore scoped to the host it was measured for; every
-// other host keeps Node's default group list. NINEROUTER_TLS_ECDH_CURVE
-// overrides both (operator escape hatch, applied to every host).
+// The old behaviour applied the narrow set to every host, which meant every
+// ClientHello offered exactly one group: a P-256-only gateway had nothing in
+// common with the client and answered a fatal alert 40 (handshake_failure)
+// before any certificate was looked at — which is why "skip certificate
+// verification" could never help.
+//
+// NINEROUTER_TLS_ECDH_CURVE overrides both (operator escape hatch, applied to
+// every host).
 const DPI_CURVE_HOSTS = ["anthropic.com"];
 const NARROW_ECDH_CURVE = "X25519";
+const CLASSICAL_ECDH_CURVE = "X25519:P-256:P-384";
 
 // Read once at module load. This module patches globalThis.fetch, so EVERY
 // outbound request in the app runs through it; a per-request env read plus a
@@ -426,17 +433,32 @@ function resolveCurve(hostname, lane) {
   }
   let derived = derivedCurveByHost.get(hostname);
   if (derived === undefined) {
-    derived = { curve: isDpiCurveHost(hostname) ? NARROW_ECDH_CURVE : null };
+    derived = { curve: isDpiCurveHost(hostname) ? NARROW_ECDH_CURVE : CLASSICAL_ECDH_CURVE };
     setBounded(derivedCurveByHost, hostname, derived);
   }
   return derived.curve;
 }
 
+/**
+ * The curve set a URL would use right now: the host policy, or the set learned
+ * from a refused handshake on that lane. Exported for diagnostics and for tests
+ * that need the same variant a request would pick without hardcoding the policy.
+ */
+export function curvePolicyForUrl(url, proxyUrl = null) {
+  const hostname = targetHostname(url);
+  return resolveCurve(hostname, curveLane(hostname, proxyUrl));
+}
+
 // The set to try when the server refused the handshake. Only meaningful when
 // the operator has not pinned a curve explicitly.
+//
+// Narrow → classical (the DPI lane reaching a gateway that needs P-256);
+// classical → Node's own list, a superset with P-521 and the hybrid group, for
+// the rare endpoint that needs something the two lists above do not carry.
+// A learned null (Node's list) has nothing further to try, so it returns itself.
 function alternateCurve(current) {
   if (PINNED_ECDH_CURVE) return current;
-  return current === NARROW_ECDH_CURVE ? null : NARROW_ECDH_CURVE;
+  return current === NARROW_ECDH_CURVE ? CLASSICAL_ECDH_CURVE : null;
 }
 
 // Both curve sets were refused: stop paying the second handshake for this lane

@@ -92,7 +92,20 @@ describe("TLS curve scoping", () => {
     expect(requestCurve(0)).toBe("X25519");
     // A gateway that only supports P-256 has nothing in common with a client
     // offering a single group and answers with a fatal alert 40.
-    expect(requestCurve(1)).toBeUndefined();
+    expect(requestCurve(1)).toBe("X25519:P-256:P-384");
+  });
+
+  it("never offers the PQ-hybrid group on a default connection", async () => {
+    mocks.rawFetch.mockResolvedValue(new Response("ok", { status: 200 }));
+    const { proxyAwareFetch } = await loadProxyFetch();
+
+    await proxyAwareFetch("https://llm.harness.internal/v1/chat/completions", { body: "{}" });
+
+    // Node's own default list leads with X25519MLKEM768 on current releases and
+    // some ISP DPI resets that ClientHello; a reset never reaches the
+    // handshake-refusal fallback, so the default must set an explicit list.
+    expect(requestCurve(0)).toBe("X25519:P-256:P-384");
+    expect(requestCurve(0)).not.toMatch(/MLKEM|KYBER/i);
   });
 
   it("reads the hostname out of a URL with credentials, a port and mixed case", async () => {
@@ -113,7 +126,8 @@ describe("TLS curve scoping", () => {
     await proxyAwareFetch("https://anthropic.com.evil.example/v1", { body: "{}" });
     await proxyAwareFetch("https://anthropic.com/v1", { body: "{}" });
 
-    expect([requestCurve(0), requestCurve(1), requestCurve(2)]).toEqual([undefined, undefined, "X25519"]);
+    expect([requestCurve(0), requestCurve(1), requestCurve(2)])
+      .toEqual(["X25519:P-256:P-384", "X25519:P-256:P-384", "X25519"]);
   });
 
   it("applies the same scoping inside a proxy tunnel", async () => {
@@ -125,7 +139,7 @@ describe("TLS curve scoping", () => {
     await proxyAwareFetch("https://llm.harness.internal/v1", { body: "{}" }, proxy);
 
     expect(requestProxyCurve(0)).toBe("X25519");
-    expect(requestProxyCurve(1)).toBeUndefined();
+    expect(requestProxyCurve(1)).toBe("X25519:P-256:P-384");
   });
 });
 
@@ -140,11 +154,13 @@ describe("handshake refusal fallback", () => {
 
     expect(res.status).toBe(200);
     expect(mocks.rawFetch).toHaveBeenCalledTimes(2);
-    expect(requestCurve(0)).toBeUndefined();
-    expect(requestCurve(1)).toBe("X25519");
+    expect(requestCurve(0)).toBe("X25519:P-256:P-384");
+    // The classical list was refused: the fallback is Node's own group list,
+    // which also carries P-521 and the hybrid group.
+    expect(requestCurve(1)).toBeUndefined();
   });
 
-  it("retries towards the platform default curve set for the DPI lane", async () => {
+  it("retries towards the classical set for the DPI lane", async () => {
     mocks.rawFetch
       .mockRejectedValueOnce(handshakeAlertError())
       .mockResolvedValueOnce(new Response("ok", { status: 200 }));
@@ -154,7 +170,7 @@ describe("handshake refusal fallback", () => {
 
     expect(res.status).toBe(200);
     expect(requestCurve(0)).toBe("X25519");
-    expect(requestCurve(1)).toBeUndefined();
+    expect(requestCurve(1)).toBe("X25519:P-256:P-384");
   });
 
   it("remembers the curve set that worked, so the next request does not fail first", async () => {
@@ -169,7 +185,7 @@ describe("handshake refusal fallback", () => {
     // Three calls: the first request fails once and retries, the second request
     // goes straight to the curve set that worked.
     expect(mocks.rawFetch).toHaveBeenCalledTimes(3);
-    expect(requestCurve(2)).toBe("X25519");
+    expect(requestCurve(2)).toBeUndefined();
   });
 
   it("lets a learned curve set expire so a transient blip cannot disable the host policy", async () => {
@@ -180,9 +196,9 @@ describe("handshake refusal fallback", () => {
     const { proxyAwareFetch } = await loadProxyFetch();
 
     // api.anthropic.com normally uses the narrow set; one refused handshake
-    // switches it to the platform default for a while…
+    // switches it to the classical set for a while…
     await proxyAwareFetch("https://api.anthropic.com/v1/messages", { body: "{}" });
-    expect(requestCurve(1)).toBeUndefined();
+    expect(requestCurve(1)).toBe("X25519:P-256:P-384");
 
     // …and the host policy comes back on its own, without another refusal.
     vi.setSystemTime(Date.now() + 11 * 60 * 1000);
@@ -240,17 +256,17 @@ describe("requests that must never be replayed", () => {
     const { proxyAwareFetch } = await loadProxyFetch();
     const proxy = { connectionProxyEnabled: true, connectionProxyUrl: "http://127.0.0.1:8080" };
 
-    // Through the proxy the host learns the narrow set…
+    // Through the proxy the host learns the fallback set…
     await proxyAwareFetch("https://llm.harness.internal/v1", { body: "{}" }, proxy);
-    expect(requestProxyCurve(-1)).toBe("X25519");
+    expect(requestProxyCurve(-1)).toBeUndefined();
 
     // …but the direct lane keeps the policy its name implies.
     await proxyAwareFetch("https://llm.harness.internal/v1", { body: "{}" });
-    expect(requestCurve(-1)).toBeUndefined();
+    expect(requestCurve(-1)).toBe("X25519:P-256:P-384");
 
     // And the proxy lane still remembers its own answer.
     await proxyAwareFetch("https://llm.harness.internal/v1", { body: "{}" }, proxy);
-    expect(requestProxyCurve(-1)).toBe("X25519");
+    expect(requestProxyCurve(-1)).toBeUndefined();
   });
 
   it("does not replay a refusal raised after the request was written", async () => {
@@ -365,16 +381,27 @@ describe("curve cache eviction", () => {
 
     // The newest learned lane survived…
     await proxyAwareFetch(`https://learned-${cap}.internal/x`, { body: "{}" });
-    expect(requestCurve(-1)).toBe("X25519");
+    expect(requestCurve(-1)).toBeUndefined();
 
     // …a lane near the oldest but not the evicted one survived too — an
     // all-or-nothing clear would have dropped it…
     await proxyAwareFetch("https://learned-1.internal/x", { body: "{}" });
-    expect(requestCurve(-1)).toBe("X25519");
+    expect(requestCurve(-1)).toBeUndefined();
 
     // …and only the oldest was evicted, falling back to the policy its name implies.
     await proxyAwareFetch("https://learned-0.internal/x", { body: "{}" });
-    expect(requestCurve(-1)).toBeUndefined();
+    expect(requestCurve(-1)).toBe("X25519:P-256:P-384");
+  });
+});
+
+describe("curve policy introspection", () => {
+  it("reports the set a URL would use, per host", async () => {
+    const { curvePolicyForUrl } = await loadProxyFetch();
+
+    expect(curvePolicyForUrl("https://api.anthropic.com/v1/messages")).toBe("X25519");
+    expect(curvePolicyForUrl("https://llm.harness.internal/v1/chat/completions")).toBe("X25519:P-256:P-384");
+    // The lane only changes which learned set applies, never the host policy.
+    expect(curvePolicyForUrl("https://llm.harness.internal/v1", "http://127.0.0.1:8080")).toBe("X25519:P-256:P-384");
   });
 });
 
