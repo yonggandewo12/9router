@@ -19,6 +19,7 @@ import * as log from "../utils/logger.js";
 // A genuinely limited account keeps failing requests, so cap the probes at one
 // usage read per connection per minute instead of adding one GET per request.
 const PROBE_TTL_MS = 60_000;
+const PROBE_CONCURRENCY = 4;
 const probeTimes = new Map();
 
 function buildProxyOptions(config) {
@@ -83,13 +84,27 @@ export async function recoverCodexRateLimitLocks(providerId, model) {
     );
     if (locked.length === 0) return false;
 
-    let recovered = false;
-    for (const conn of locked) {
-      if (now - (probeTimes.get(conn.id) || 0) < PROBE_TTL_MS) continue;
-      // Claim the slot before awaiting so concurrent requests share one probe.
+    const pending = locked.filter((conn) => {
+      if (now - (probeTimes.get(conn.id) || 0) < PROBE_TTL_MS) return false;
+      // Claim every slot before starting workers so concurrent requests share probes.
       probeTimes.set(conn.id, now);
-      if (await probeConnection(conn)) recovered = true;
-    }
+      return true;
+    });
+    if (pending.length === 0) return false;
+
+    let cursor = 0;
+    let recovered = false;
+    const worker = async () => {
+      while (cursor < pending.length) {
+        const conn = pending[cursor++];
+        try {
+          if (await probeConnection(conn)) recovered = true;
+        } catch (error) {
+          log.debug("AUTH", `codex | usage recovery probe failed: ${error.message}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, pending.length) }, worker));
     return recovered;
   } catch (error) {
     log.debug("AUTH", `codex | usage recovery failed: ${error.message}`);

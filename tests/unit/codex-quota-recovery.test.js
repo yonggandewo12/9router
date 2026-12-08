@@ -136,6 +136,64 @@ describe("Codex usage lock recovery", () => {
     expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
   });
 
+  it("probes at most four connections concurrently", async () => {
+    mocks.getProviderConnections.mockResolvedValue(
+      Array.from({ length: 6 }, (_, i) => lockedConnection({ id: `codex-${i}` })),
+    );
+    const releases = [];
+    mocks.getCodexUsage.mockImplementation(() => new Promise((resolve) => releases.push(resolve)));
+
+    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+    const recovery = recoverCodexRateLimitLocks("codex", MODEL);
+
+    await vi.waitFor(() => expect(mocks.getCodexUsage).toHaveBeenCalledTimes(4));
+    expect(releases).toHaveLength(4);
+    for (const release of releases.splice(0)) release({ limitReached: false });
+    await vi.waitFor(() => expect(mocks.getCodexUsage).toHaveBeenCalledTimes(6));
+    for (const release of releases.splice(0)) release({ limitReached: false });
+
+    await expect(recovery).resolves.toBe(true);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledTimes(6);
+  });
+
+  it("isolates a failed probe and returns true when another connection recovers", async () => {
+    mocks.getProviderConnections.mockResolvedValue(
+      Array.from({ length: 6 }, (_, i) => lockedConnection({ id: `codex-${i}` })),
+    );
+    mocks.getCodexUsage
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce({ limitReached: true })
+      .mockResolvedValueOnce({ limitReached: false })
+      .mockResolvedValue({ limitReached: true });
+
+    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+
+    await expect(recoverCodexRateLimitLocks("codex", MODEL)).resolves.toBe(true);
+    expect(mocks.getCodexUsage).toHaveBeenCalledTimes(6);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledTimes(1);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-2", expect.any(Object));
+  });
+
+  it("deduplicates concurrent recovery calls before workers start", async () => {
+    mocks.getProviderConnections.mockResolvedValue(
+      Array.from({ length: 6 }, (_, i) => lockedConnection({ id: `codex-${i}` })),
+    );
+    const releases = [];
+    mocks.getCodexUsage.mockImplementation(() => new Promise((resolve) => releases.push(resolve)));
+
+    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+    const first = recoverCodexRateLimitLocks("codex", MODEL);
+    const second = recoverCodexRateLimitLocks("codex", MODEL);
+
+    await vi.waitFor(() => expect(mocks.getCodexUsage).toHaveBeenCalledTimes(4));
+    for (const release of releases.splice(0)) release({ limitReached: false });
+    await vi.waitFor(() => expect(mocks.getCodexUsage).toHaveBeenCalledTimes(6));
+    for (const release of releases.splice(0)) release({ limitReached: false });
+
+    await expect(Promise.all([first, second])).resolves.toEqual([true, false]);
+    expect(mocks.getCodexUsage).toHaveBeenCalledTimes(6);
+  });
+
   it("ignores providers other than Codex", async () => {
     const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
 

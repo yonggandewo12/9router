@@ -44,10 +44,11 @@ export const NETLIFY_RELAY_FUNCTION_CODE = `exports.handler = async (event) => {
   }
 
   const targetUrl = target.replace(/\\/$/, "") + relayPath;
+  const redirectMode = headers["x-9router-redirect"] === "manual" ? "manual" : "follow";
   const forwardHeaders = { ...event.headers };
   for (const k of Object.keys(forwardHeaders)) {
     const lower = k.toLowerCase();
-    if (lower === "x-relay-target" || lower === "x-relay-path" || lower === "host") {
+    if (lower === "x-relay-target" || lower === "x-relay-path" || lower === "x-9router-redirect" || lower === "host") {
       delete forwardHeaders[k];
     }
   }
@@ -56,6 +57,7 @@ export const NETLIFY_RELAY_FUNCTION_CODE = `exports.handler = async (event) => {
     const upstream = await fetch(targetUrl, {
       method: event.httpMethod,
       headers: forwardHeaders,
+      redirect: redirectMode,
       body: event.httpMethod !== "GET" && event.httpMethod !== "HEAD" && event.body
         ? event.isBase64Encoded
           ? Buffer.from(event.body, "base64")

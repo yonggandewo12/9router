@@ -15,14 +15,17 @@ const DENO_RELAY_CODE = `Deno.serve(async (request) => {
   }
 
   const targetUrl = target.replace(/\\/$/, "") + relayPath;
+  const redirectMode = request.headers.get("x-9router-redirect") === "manual" ? "manual" : "follow";
   const newHeaders = new Headers(request.headers);
   newHeaders.delete("x-relay-target");
   newHeaders.delete("x-relay-path");
+  newHeaders.delete("x-9router-redirect");
   newHeaders.delete("host");
 
   const init = {
     method: request.method,
     headers: newHeaders,
+    redirect: redirectMode,
   };
 
   if (request.method !== "GET" && request.method !== "HEAD") {

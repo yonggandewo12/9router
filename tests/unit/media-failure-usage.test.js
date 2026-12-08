@@ -135,6 +135,21 @@ describe("media lanes file provider failures into usageHistory", () => {
     })]);
   });
 
+  it("does not lock an account or file usage for an aborted image generation", async () => {
+    mocks.accounts.push(ACCOUNT);
+    mocks.getModelInfo.mockResolvedValue({ provider: "codex", model: "gpt-5.6-sol-image" });
+    mocks.handleImageGenerationCore.mockResolvedValue({ success: false, status: 499, error: "Request aborted" });
+
+    const response = await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
+      method: "POST",
+      body: JSON.stringify({ model: "codex/gpt-5.6-sol-image", prompt: "draw a cat" }),
+    }));
+
+    expect(response.status).toBe(499);
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(usageRows()).toEqual([]);
+  });
+
   it("files a local noAuth image server that gave no status", async () => {
     mocks.getModelInfo.mockResolvedValue({ provider: "sdwebui", model: "anything-v5" });
     mocks.handleImageGenerationCore.mockResolvedValue({ success: false, error: "connection refused" });

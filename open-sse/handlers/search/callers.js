@@ -63,6 +63,12 @@ export function getProviderSetting(params, key) {
   return undefined;
 }
 
+export function getBaseUrlOverride(params) {
+  const caller = getProviderSetting({ providerOptions: params.providerOptions }, "baseUrl");
+  const stored = getProviderSetting({ providerSpecificData: params.providerSpecificData }, "baseUrl");
+  return { caller: caller || null, stored: stored || null, effective: caller || stored || null };
+}
+
 /**
  * Resolve base URL with optional override from providerOptions.baseUrl.
  *
@@ -76,21 +82,19 @@ export function getProviderSetting(params, key) {
  * @returns {string}
  */
 export function resolveBaseUrl(config, params) {
-  const override = getProviderSetting(params, "baseUrl");
-  if (override) {
-    // SSRF guard: client-supplied base URLs must be public http(s) only.
-    let parsed;
-    try {
-      parsed = new URL(override);
-    } catch {
-      throw new Error(`Invalid baseUrl: ${override}`);
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`Invalid baseUrl protocol: ${parsed.protocol}`);
-    }
-    assertPublicUrl(override);
+  const { caller, effective } = getBaseUrlOverride(params);
+  const target = effective || config.baseUrl;
+  let parsed;
+  try {
+    parsed = new URL(target);
+  } catch {
+    throw new Error(`Invalid baseUrl: ${target}`);
   }
-  return (override || config.baseUrl).replace(/\/+$/, "");
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid baseUrl protocol: ${parsed.protocol}`);
+  }
+  if (caller) assertPublicUrl(caller);
+  return target.replace(/\/+$/, "");
 }
 
 /**

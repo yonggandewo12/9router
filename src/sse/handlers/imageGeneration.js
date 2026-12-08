@@ -113,6 +113,9 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
       signal,
     });
     if (result.success) return result.response;
+    if (signal?.aborted || result.status === HTTP_STATUS.CLIENT_CLOSED_REQUEST) {
+      return errorResponse(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+    }
     // A local server (sdwebui/comfyui) that refused the job would otherwise appear
     // in no log at all: usageHistory is the only record surface always on.
     saveFailureUsage({ provider, model, apiKey, endpoint, status: result.status });
@@ -125,6 +128,7 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
   let lastStatus = null;
 
   while (true) {
+    if (signal?.aborted) return errorResponse(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
 
     if (!credentials || credentials.allRateLimited) {
@@ -196,6 +200,9 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
     });
 
     if (result.success) return result.response;
+    if (signal?.aborted || result.status === HTTP_STATUS.CLIENT_CLOSED_REQUEST) {
+      return errorResponse(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+    }
 
     // One row per attempted account, like the chat lane — a generation that
     // failed before producing anything wrote no usage row at all.

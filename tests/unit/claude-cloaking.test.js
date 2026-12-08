@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { applyCloaking, cloakClaudeTools, decloakStreamChunk } from "../../open-sse/utils/claudeCloaking.js";
+import { applyCloaking, cloakClaudeTools, decloakStreamChunk, classifyClaudeError, isUnifiedRateLimitRejection, parseClaudeResetMs } from "../../open-sse/utils/claudeCloaking.js";
 import { CLAUDE_TOOL_SUFFIX } from "../../open-sse/config/appConstants.js";
 import { CLAUDE_CLI_VERSION } from "../../open-sse/providers/shared.js";
 
@@ -184,5 +184,71 @@ describe("decloakStreamChunk", () => {
     // streaming passthrough never sees the request-side map).
     expect(decloakStreamChunk(toolUseStart("run_code" + CLAUDE_TOOL_SUFFIX), null).content_block.name).toBe("run_code");
     expect(decloakStreamChunk(toolUseStart("run_code" + CLAUDE_TOOL_SUFFIX), new Map()).content_block.name).toBe("run_code");
+  });
+});
+
+describe("classifyClaudeError", () => {
+  it("allows account fallback for a 429 without unified headers", () => {
+    expect(classifyClaudeError(429, "", new Headers())).toEqual({
+      requestScoped: false,
+      errorScope: "model",
+    });
+  });
+
+  it("keeps shared-window quota rejections account-scoped with reset metadata", () => {
+    const headers = new Headers({
+      "anthropic-ratelimit-unified-5h-status": "rejected",
+      "retry-after": "60",
+    });
+    const result = classifyClaudeError(429, "rate limited", headers);
+    expect(result.requestScoped).toBe(false);
+    expect(result.errorScope).toBe("quota");
+    expect(result.resetsAtMs).toBeGreaterThan(Date.now());
+    expect(isUnifiedRateLimitRejection(headers)).toBe(true);
+  });
+
+  it("does not cool down a healthy shared window for an overage-only rejection", () => {
+    const headers = new Headers({
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-5h-status": "allowed",
+      "anthropic-ratelimit-unified-7d-status": "allowed_warning",
+      "anthropic-ratelimit-unified-overage-status": "rejected",
+    });
+    expect(isUnifiedRateLimitRejection(headers)).toBe(false);
+    expect(classifyClaudeError(429, "overage rejected", headers)).toEqual({
+      requestScoped: false,
+      skipCooldown: true,
+      errorScope: "overage",
+    });
+  });
+
+  it("keeps explicit entitlement refusals request-scoped", () => {
+    expect(classifyClaudeError(429, "fast request rejected: usage credits are required", new Headers())).toEqual({
+      requestScoped: true,
+      errorScope: "entitlement",
+    });
+  });
+
+  it("keeps transport failures request-scoped", () => {
+    expect(classifyClaudeError(502, "ECONNRESET", new Headers())).toEqual({
+      requestScoped: true,
+      errorScope: "transport",
+    });
+  });
+
+  it("returns null for unrelated errors", () => {
+    expect(classifyClaudeError(400, "bad request", new Headers())).toBeNull();
+  });
+
+  it("parses relative and absolute reset values", () => {
+    expect(parseClaudeResetMs(new Headers({
+      "anthropic-ratelimit-unified-5h-status": "rejected",
+      "retry-after": "60",
+    }))).toBeGreaterThan(Date.now());
+    const reset = new Date(Date.now() + 120_000).toISOString();
+    expect(parseClaudeResetMs(new Headers({
+      "anthropic-ratelimit-unified-5h-status": "rejected",
+      "retry-after": reset,
+    }))).toBe(Date.parse(reset));
   });
 });

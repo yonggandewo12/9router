@@ -51,6 +51,21 @@ describe("handleImageGenerationCore", () => {
     expect(result.error).toContain("does not support image generation");
   });
 
+  it("returns 499 instead of 502 when the upstream fetch is aborted", async () => {
+    global.fetch.mockRejectedValueOnce(new DOMException("aborted", "AbortError"));
+
+    const result = await handleImageGenerationCore({
+      body: { prompt: "A cute cat" },
+      modelInfo: { provider: "openai", model: "dall-e-3" },
+      credentials: { apiKey: "test-key" },
+      log: null,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(499);
+    expect(result.error).toBe("Request aborted");
+  });
+
   it("generates image with OpenAI format", async () => {
     global.fetch.mockResolvedValueOnce(
       new Response(

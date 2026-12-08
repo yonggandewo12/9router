@@ -11,7 +11,7 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 const { AntigravityExecutor, isAntigravityPromptRejection, moveSystemInstructionToContents, ANTIGRAVITY_PROMPT_REJECTED_MESSAGE } = await import("../../open-sse/executors/antigravity.js");
 const { parseUpstreamError } = await import("../../open-sse/utils/error.js");
 const { checkFallbackError } = await import("../../open-sse/services/accountFallback.js");
-const { resetAntigravity429GuardForTests } = await import("../../open-sse/services/antigravity429Guard.js");
+const { resetAntigravity429GuardForTests, buildAntigravityRefusalReplayResponse, isAntigravityRefusalReplay, ANTIGRAVITY_REFUSAL_REPLAY_HEADER, ANTIGRAVITY_REFUSAL_REPLAY_HEADER_VALUE } = await import("../../open-sse/services/antigravity429Guard.js");
 
 // Exact upstream body from the failing request log.
 const BARE = JSON.stringify({ error: { code: 429, message: "Resource has been exhausted (e.g. check quota).", status: "RESOURCE_EXHAUSTED" } });
@@ -19,8 +19,14 @@ const WITH_RETRY_INFO = JSON.stringify({ error: { code: 429, message: "Resource 
   details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "3s" }] } });
 const REAL_QUOTA = JSON.stringify({ error: { code: 429, message: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h56m48s.", status: "RESOURCE_EXHAUSTED",
   details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", metadata: { quotaResetTimeStamp: new Date(Date.now() + 3600_000).toISOString() } }] } });
+const REPLAY_TEXT = JSON.stringify({ error: { code: 429, message: "Antigravity refused this exact request and 9router is not resending it to Antigravity for another 120s.", status: "RESOURCE_EXHAUSTED" } });
+const replayHeaders = () => new Headers({ [ANTIGRAVITY_REFUSAL_REPLAY_HEADER]: ANTIGRAVITY_REFUSAL_REPLAY_HEADER_VALUE });
 
-const response = (status, body) => new Response(body, { status, headers: { "content-type": "application/json" } });
+const response = (status, body, headers = {}) => {
+  const responseHeaders = new Headers({ "content-type": "application/json" });
+  new Headers(headers).forEach((value, key) => responseHeaders.set(key, value));
+  return new Response(body, { status, headers: responseHeaders });
+};
 
 // proxyAwareFetch's DNS-bypass path (the default for Antigravity's Google hosts) returns this shape:
 // no clone(), and text() drains the socket, so a second read gets nothing.
@@ -58,6 +64,23 @@ describe("isAntigravityPromptRejection", () => {
   });
 });
 
+describe("isAntigravityRefusalReplay", () => {
+  it("recognizes only a 429 with the exact replay header value", () => {
+    expect(isAntigravityRefusalReplay(429, replayHeaders())).toBe(true);
+    expect(isAntigravityRefusalReplay(429, new Headers({ [ANTIGRAVITY_REFUSAL_REPLAY_HEADER]: "true" }))).toBe(false);
+    expect(isAntigravityRefusalReplay(503, replayHeaders())).toBe(false);
+    expect(isAntigravityRefusalReplay(429, REPLAY_TEXT)).toBe(false);
+  });
+
+  it("sets the replay header on locally generated responses", async () => {
+    const replay = buildAntigravityRefusalReplayResponse({ remainingMs: 120_000, strikes: 1 });
+    expect(replay.status).toBe(429);
+    expect(replay.headers.get(ANTIGRAVITY_REFUSAL_REPLAY_HEADER)).toBe(ANTIGRAVITY_REFUSAL_REPLAY_HEADER_VALUE);
+    expect(isAntigravityRefusalReplay(replay.status, replay.headers)).toBe(true);
+    expect(await replay.json()).toMatchObject({ error: { code: 429, status: "RESOURCE_EXHAUSTED" } });
+  });
+});
+
 describe("Antigravity executor handling", () => {
   const ag = new AntigravityExecutor();
 
@@ -81,6 +104,27 @@ describe("Antigravity executor handling", () => {
     const parsed = await parseUpstreamError(response(429, REAL_QUOTA), ag);
     expect(parsed.statusCode).toBe(429);
     expect(parsed.resetsAtMs).toBeGreaterThan(Date.now());
+  });
+
+  it("reports a replay as request-scoped using its header", async () => {
+    const parsed = await parseUpstreamError(response(429, REPLAY_TEXT, replayHeaders()), ag);
+    expect(parsed.statusCode).toBe(400);
+    expect(parsed.message).toContain("9router is not resending it to Antigravity");
+  });
+
+  it("does not treat the same replay text without the header as a local replay", async () => {
+    const parsed = await parseUpstreamError(response(429, REPLAY_TEXT), ag);
+    expect(parsed.statusCode).toBe(429);
+  });
+
+  it("does not recognize the replay header on a non-429 response", async () => {
+    const parsed = await parseUpstreamError(response(503, REPLAY_TEXT, replayHeaders()), ag);
+    expect(parsed.statusCode).toBe(503);
+  });
+
+  it("still recognizes a true prompt rejection without a replay header", async () => {
+    const parsed = await parseUpstreamError(response(429, BARE), ag);
+    expect(parsed).toMatchObject({ statusCode: 400, message: ANTIGRAVITY_PROMPT_REJECTED_MESSAGE });
   });
 
   it("makes exactly one upstream call for a rejected request", async () => {

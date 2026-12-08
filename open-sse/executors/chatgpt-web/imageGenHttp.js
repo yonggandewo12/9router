@@ -7,6 +7,9 @@
 import { randomUUID } from "node:crypto";
 import { SENTINEL_HEADERS, fetchSentinelHeaders } from "./sentinel.js";
 import { deleteChatGptWebConversation } from "./conversation.js";
+import { fetchPublic } from "../../../src/shared/utils/ssrfGuard.js";
+import { readMediaLimited } from "../../handlers/imageProviders/_base.js";
+import { tlsPolicyFromProxyOptions } from "../../utils/tlsTrust.js";
 
 const MAX_SSE_BYTES = 16 * 1024 * 1024;
 const MAX_CONVERSATION_BYTES = 32 * 1024 * 1024;
@@ -33,12 +36,18 @@ class ChatGptWebImageError extends Error {
   }
 }
 
-function fetchWithTimeout(url, options, timeoutMs, outerSignal, proxyOptions = null) {
+function fetchWithTimeout(url, options, timeoutMs, outerSignal, proxyOptions = null, fetchOptions = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const onAbort = () => controller.abort();
   outerSignal?.addEventListener("abort", onAbort, { once: true });
-  return proxyAwareFetch(url, { ...options, signal: controller.signal }, proxyOptions).finally(() => {
+  const pending = fetchOptions
+    ? fetchPublic(url, { ...options, signal: controller.signal }, {
+      fetchImpl: (target, init) => proxyAwareFetch(target, init, proxyOptions),
+      ...fetchOptions,
+    })
+    : proxyAwareFetch(url, { ...options, signal: controller.signal }, proxyOptions);
+  return pending.finally(() => {
     clearTimeout(timer);
     outerSignal?.removeEventListener("abort", onAbort);
   });
@@ -238,14 +247,55 @@ async function pollConversationImages(ctx, conversationId, initial, { signal, lo
 
 // chatgpt.com requires auth on the file URL itself — a bare fetch gets 403.
 async function downloadUrl(ctx, url, signal, headers) {
-  const res = await fetchWithTimeout(url, { headers }, DOWNLOAD_TIMEOUT_MS, signal, ctx.proxyOptions);
-  if (!res.ok) return null;
-  const buffer = Buffer.from(await res.arrayBuffer());
-  if (!buffer.length) return null;
-  return {
-    b64: buffer.toString("base64"),
-    mime: (res.headers.get("content-type") || "image/png").split(";")[0],
+  let origin;
+  let target;
+  try {
+    target = new URL(url);
+    origin = new URL(ctx.baseUrl).origin;
+    if (target.protocol !== "https:" || target.username || target.password) throw new Error();
+  } catch {
+    throw new ChatGptWebImageError("ChatGPT image download URL is not allowed", 502);
+  }
+
+  const sameOrigin = target.origin === origin;
+  // Session credentials are only valid on the ChatGPT origin. Public CDN URLs
+  // remain downloadable without them; fetchPublic still applies the full SSRF
+  // and redirect policy to those cross-origin requests.
+  const requestHeaders = sameOrigin ? headers : { Accept: headers?.Accept || "*/*" };
+  const fetchImpl = (hopUrl, init) => {
+    let parsed;
+    try {
+      parsed = new URL(hopUrl);
+    } catch {
+      throw new Error("Blocked URL: disallowed image download URL");
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      throw new Error("Blocked URL: disallowed image download URL");
+    }
+    return proxyAwareFetch(hopUrl, init, ctx.proxyOptions);
   };
+
+  try {
+    const res = await fetchWithTimeout(url, { headers: requestHeaders }, DOWNLOAD_TIMEOUT_MS, signal, ctx.proxyOptions, {
+      fetchImpl,
+      tls: tlsPolicyFromProxyOptions(ctx.proxyOptions),
+      trustedOrigins: [origin],
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    const buffer = await readMediaLimited(res);
+    if (!buffer.length) return null;
+    return {
+      b64: buffer.toString("base64"),
+      mime: (res.headers.get("content-type") || "image/png").split(";")[0],
+    };
+  } catch (error) {
+    if (error?.name === "AbortError" || signal?.aborted) throw error;
+    // Transport errors can contain the upstream URL; only surface a fixed message.
+    throw new ChatGptWebImageError("ChatGPT image download failed", 502);
+  }
 }
 
 /** Resolve one generated id into { b64, mime }. */

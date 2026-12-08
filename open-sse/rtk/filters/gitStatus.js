@@ -9,6 +9,8 @@
 //   conflicts: N files
 //   clean — nothing to commit
 export function gitStatus(input) {
+  if (/^\s*(warning|error|fatal):/im.test(input)) return input;
+
   const lines = input.split("\n");
   if (lines.length === 0 || (lines.length === 1 && !lines[0].trim())) {
     return "Clean working tree";

@@ -258,6 +258,15 @@ describe("RTK filters", () => {
     expect(out).not.toContain("more");
   });
 
+  it.each(["warning", "error", "fatal"])("gitStatus returns %s output verbatim without a file cap", (level) => {
+    const input = [
+      "On branch main",
+      ...Array.from({ length: 40 }, (_, i) => `\tmodified:   src/f${i}.js`),
+      `  ${level}: cannot read the complete status`,
+    ].join("\n");
+    expect(gitStatus(input)).toBe(input);
+  });
+
   it("gitStatus keeps long-form untracked files and conflicts", () => {
     const input = [
       "On branch main",
@@ -823,6 +832,23 @@ describe("normalize stage (upstream proxy normalize)", () => {
     const input = `\x1b[32m${"x".repeat(600)}\x1b[0m`;
     const { out } = toolRoundTrip("Read", input);
     expect(out).toBe(input);
+  });
+
+  it.each([
+    "mcp__server__read_file",
+    "mcp_server_read_file",
+    "mcp_my_server_read_file",
+    "mcp__my_server__readFile",
+  ])("never touches MCP Read results (%s)", (toolName) => {
+    const input = `\x1b[32m${"x".repeat(600)}\x1b[0m`;
+    const { out } = toolRoundTrip(toolName, input);
+    expect(out).toBe(input);
+  });
+
+  it.each(["reader", "search_readme", "mcp__server__search_readme", "mcp_my_server_thread_reader"])("does not exempt non-Read tool names containing read (%s)", (toolName) => {
+    const input = `\x1b[32m${"x".repeat(600)}\x1b[0m`;
+    const { out } = toolRoundTrip(toolName, input);
+    expect(out).toBe("x".repeat(600));
   });
 
   it("normalises known non-Read tool output", () => {

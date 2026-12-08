@@ -445,6 +445,16 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const claudeError = provider === "claude"
       ? classifyClaudeError(result.status, result.error, result.response?.headers)
       : null;
+    if (claudeError?.skipCooldown) {
+      attemptController.abort(new Error("account overage rejection"));
+      attemptController.cleanup();
+      log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} OVERAGE (${result.status}) → NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = result.error;
+      lastStatus = result.status;
+      lastHeaders = upstreamResponseHeaders(result.response?.headers);
+      continue;
+    }
     if (claudeError?.requestScoped) return result.response;
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking

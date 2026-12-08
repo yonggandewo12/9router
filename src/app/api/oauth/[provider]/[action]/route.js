@@ -11,7 +11,7 @@ import { createProviderConnection, getProviderConnectionById, updateProviderConn
 import { getProviderConnections, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { resolveProviderId } from "@/shared/constants/providers.js";
-import { requestLease, requestStatus, resolveLeaseEndpoint, resolveMcodeDataDir, AuthLeaseError } from "open-sse/services/minimaxCodeLease.js";
+import { requestLease, requestStatus, resolveLeaseEndpoint, resolveMcodeDataDir, AuthLeaseError, getAuthLeaseErrorMessage } from "open-sse/services/minimaxCodeLease.js";
 import { readDesktopPassToken } from "open-sse/shared/mimoAccount.js";
 import {
   startCodexProxy,
@@ -110,13 +110,36 @@ async function saveOAuthConnection(provider, data, reconnectConnectionId) {
   const { name, priority, isActive, providerSpecificData, expiresAt, ...tokenFields } = data;
   // Drop empty values so a provider that omits e.g. email doesn't blank the stored one.
   const fresh = Object.fromEntries(Object.entries(tokenFields).filter(([, v]) => v != null));
-  return updateProviderConnection(existing.id, {
+  const updated = await updateProviderConnection(existing.id, {
     ...fresh,
     expiresAt,
     ...(providerSpecificData
       ? { providerSpecificData: { ...(existing.providerSpecificData || {}), ...providerSpecificData } }
       : {}),
   });
+  if (provider === "claude") {
+    try {
+      const { invalidateClaudeAccountIdentity } = await import("open-sse/utils/claudeCloaking.js");
+      invalidateClaudeAccountIdentity(existing.id);
+    } catch (error) {
+      console.warn("Claude identity cache invalidation failed:", error?.name || "Error");
+    }
+  }
+  return updated;
+}
+
+function oauthErrorResponse(error) {
+  console.error("OAuth request error:", error?.name || "Error", error?.code || "INTERNAL_ERROR");
+  if (error instanceof AuthLeaseError) {
+    return NextResponse.json({ error: getAuthLeaseErrorMessage(error.code), code: error.code }, { status: 409 });
+  }
+  if (error?.code === "RECONNECT_NOT_FOUND") {
+    return NextResponse.json(
+      { error: "Connection to reconnect not found for this provider", code: "RECONNECT_NOT_FOUND" },
+      { status: 404 },
+    );
+  }
+  return NextResponse.json({ error: "OAuth request failed", code: "INTERNAL_ERROR" }, { status: 500 });
 }
 
 /**
@@ -146,7 +169,8 @@ export async function GET(request, { params }) {
         // Start the callback proxy (or reuse if already running)
         const proxyResult = await startXiaomiMimoProxy();
         if (!proxyResult.success) {
-          return NextResponse.json({ error: `Failed to start callback server: ${proxyResult.reason}` }, { status: 500 });
+          console.error("Xiaomi callback proxy failed:", proxyResult.reason);
+          return NextResponse.json({ error: "Failed to start callback server" }, { status: 500 });
         }
 
         // Register the session with the private key for decryption
@@ -350,19 +374,20 @@ export async function GET(request, { params }) {
       }
       const override = searchParams.get("data_dir");
       const dataDir = override ? String(override).trim() : resolveMcodeDataDir(null);
+      const exposedDataDir = override ? dataDir : null;
       try {
         const status = await requestStatus(dataDir);
-        return NextResponse.json({ found: true, dataDir, ...status });
+        return NextResponse.json({ found: true, dataDir: exposedDataDir, ...status });
       } catch (error) {
-        const code = error instanceof AuthLeaseError ? error.code : "INTERNAL_ERROR";
-        return NextResponse.json({ found: false, dataDir, error: code, message: error.message });
+        if (!(error instanceof AuthLeaseError)) return oauthErrorResponse(error);
+        console.error("OAuth lease status error:", error?.name || "Error", error?.code || "INTERNAL_ERROR");
+        return NextResponse.json({ found: false, dataDir: exposedDataDir, error: error.code, message: getAuthLeaseErrorMessage(error.code) });
       }
     }
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (error) {
-    console.log("OAuth GET error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return oauthErrorResponse(error);
   }
 }
 
@@ -392,8 +417,7 @@ export async function POST(request, { params }) {
         // failure reason instead of a dead connection.
         await requestLease(dataDir);
       } catch (error) {
-        const code = error instanceof AuthLeaseError ? error.code : "INTERNAL_ERROR";
-        return NextResponse.json({ error: error.message, code }, { status: 409 });
+        return oauthErrorResponse(error);
       }
 
       // Idempotent: one lease connection per (provider, data dir).
@@ -491,7 +515,7 @@ export async function POST(request, { params }) {
         } catch (err) {
           clearXiaomiMimoSession(state);
           stopXiaomiMimoProxy();
-          return NextResponse.json({ error: err.message }, { status: 500 });
+          return oauthErrorResponse(err);
         }
       }
 
@@ -523,7 +547,7 @@ export async function POST(request, { params }) {
             }
           });
         } catch (err) {
-          return NextResponse.json({ error: err.message }, { status: 500 });
+          return oauthErrorResponse(err);
         }
       }
 
@@ -731,7 +755,6 @@ export async function POST(request, { params }) {
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (error) {
-    console.log("OAuth POST error:", error);
-    return NextResponse.json({ error: error.message }, { status: error.code === "RECONNECT_NOT_FOUND" ? 404 : 500 });
+    return oauthErrorResponse(error);
   }
 }

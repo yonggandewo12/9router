@@ -40,6 +40,10 @@ const ERROR_MESSAGES = Object.freeze({
   INTERNAL_ERROR: "Desktop authentication request failed.",
 });
 
+export function getAuthLeaseErrorMessage(code) {
+  return ERROR_MESSAGES[code] || ERROR_MESSAGES.INTERNAL_ERROR;
+}
+
 export class AuthLeaseError extends Error {
   constructor(code, message, cause) {
     super(message ?? ERROR_MESSAGES[code] ?? "auth lease failed");

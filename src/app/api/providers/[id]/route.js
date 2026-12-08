@@ -302,6 +302,13 @@ export async function DELETE(request, { params }) {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
     }
 
+    try {
+      const { invalidateClaudeAccountIdentity } = await import("open-sse/utils/claudeCloaking.js");
+      invalidateClaudeAccountIdentity(id);
+    } catch (error) {
+      console.warn("Claude identity cache invalidation failed:", error?.name || "Error");
+    }
+
     return NextResponse.json({ message: "Connection deleted successfully" });
   } catch (error) {
     console.log("Error deleting connection:", error);

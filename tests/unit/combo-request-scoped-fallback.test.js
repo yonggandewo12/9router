@@ -106,4 +106,26 @@ describe("combo fallback — request-scoped 4xx from a member", () => {
     expect(body.error.message).toBe("Request validation failed");
     expect(handleSingleModel).toHaveBeenCalledTimes(2);
   });
+
+  it("advances past a Claude 429 without unified headers", async () => {
+    const handleSingleModel = vi.fn(async (_body, modelStr) => (
+      modelStr === "claude/model-a"
+        ? jsonResponse({ error: { message: "rate limited" } }, 429)
+        : jsonResponse({ choices: [{ message: { content: "served by member b" } }] })
+    ));
+
+    const result = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }] },
+      models: ["claude/model-a", "provider-b/model-b"],
+      handleSingleModel,
+      log: silentLog,
+      comboStrategy: "fallback",
+    });
+
+    expect(result.status).toBe(200);
+    expect(handleSingleModel.mock.calls.map(([, model]) => model)).toEqual([
+      "claude/model-a",
+      "provider-b/model-b",
+    ]);
+  });
 });

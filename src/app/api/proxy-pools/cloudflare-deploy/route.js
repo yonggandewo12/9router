@@ -17,9 +17,11 @@ export default {
     }
 
     const targetUrl = target.replace(/\\/$/, "") + relayPath;
+    const redirectMode = request.headers.get("x-9router-redirect") === "manual" ? "manual" : "follow";
     const newRequestInit = {
       method: request.method,
       headers: new Headers(request.headers),
+      redirect: redirectMode,
     };
 
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -29,6 +31,7 @@ export default {
 
     newRequestInit.headers.delete("x-relay-target");
     newRequestInit.headers.delete("x-relay-path");
+    newRequestInit.headers.delete("x-9router-redirect");
     newRequestInit.headers.delete("host");
 
     try {

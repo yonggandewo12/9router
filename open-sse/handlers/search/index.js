@@ -7,7 +7,7 @@
  *   provider.searchViaChat   → wrap chat-completions (chatSearch.js)
  */
 
-import { buildSearchRequest } from "./callers.js";
+import { buildSearchRequest, getBaseUrlOverride } from "./callers.js";
 import { normalizeSearchResponse } from "./normalizers.js";
 import { handleChatSearch } from "./chatSearch.js";
 import { fetchPublic } from "../../../src/shared/utils/ssrfGuard.js";
@@ -166,12 +166,17 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
  */
 export async function handleSearchCore({ body, provider, providerConfig, credentials, log, proxyOptions = null, signal = null }) {
   const globalStartTime = Date.now();
-  // The provider's own endpoint is admin-configured and may be internal
-  // (self-hosted SearXNG on loopback / a private Docker network). Client
-  // overrides and every redirect target are still checked against this list by
-  // origin, so only the configured endpoint's origin is exempt — an attacker
-  // cannot widen it from the request body.
-  const trustedOrigins = configuredOrigin(providerConfig);
+  // Caller-supplied overrides never inherit trust. A connection-level override
+  // is administrator configuration, so trust its actual origin rather than the
+  // registry default; this keeps private self-hosted SearXNG working without
+  // letting a public endpoint redirect into the default loopback origin.
+  const { caller: callerBaseUrl, stored: storedBaseUrl } = getBaseUrlOverride({
+    providerOptions: body?.provider_options,
+    providerSpecificData: credentials?.providerSpecificData,
+  });
+  const trustedOrigins = callerBaseUrl
+    ? []
+    : configuredOrigin({ baseUrl: storedBaseUrl || providerConfig.baseUrl });
   const fetchImpl = async (target, init = {}) => {
     const requestSignal = signal && init.signal ? AbortSignal.any([signal, init.signal]) : signal || init.signal;
     const requestInit = { ...init, signal: requestSignal };

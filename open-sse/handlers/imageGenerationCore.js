@@ -94,6 +94,9 @@ export async function handleImageGenerationCore({
         }),
       };
     } catch (error) {
+      if (signal?.aborted || error?.name === "AbortError") {
+        return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+      }
       const status = error.status || HTTP_STATUS.BAD_GATEWAY;
       const errMsg = formatProviderError(error, provider, model, status);
       log?.debug?.("IMAGE", `Executor error: ${errMsg}`);
@@ -113,6 +116,9 @@ export async function handleImageGenerationCore({
     requestBody = await adapter.buildBody(wireModel, body, { proxyOptions, signal });
     headers = adapter.buildHeaders(credentials, requestBody, wireModel, body);
   } catch (error) {
+    if (signal?.aborted || error?.name === "AbortError") {
+      return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+    }
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message || `Invalid ${provider} image request`);
   }
 
@@ -127,6 +133,9 @@ export async function handleImageGenerationCore({
       signal,
     }, undefined, proxyOptions);
   } catch (error) {
+    if (signal?.aborted || error?.name === "AbortError") {
+      return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+    }
     const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
     log?.debug?.("IMAGE", `Fetch error: ${errMsg}`);
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);

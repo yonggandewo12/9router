@@ -57,6 +57,92 @@ describe("SearXNG on an internal endpoint", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("keeps configured endpoint trust when the override is blank", async () => {
+    const fetchMock = vi.fn(async () => jsonResults());
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await handleSearchCore({
+      body: { query: "latest release", provider_options: { baseUrl: "   " } },
+      provider: { id: "searxng" },
+      providerConfig: SEARXNG_CONFIG,
+      credentials: null,
+    });
+
+    expect(result.success, result.error).toBe(true);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("http://localhost:8888/search");
+  });
+
+  it.each([
+    ["loopback", "http://localhost:8888/admin"],
+    ["private", "http://10.0.0.1:8080/admin"],
+  ])("blocks a public override redirect to a %s target", async (_label, redirectUrl) => {
+    const fetchMock = vi.fn(async () =>
+      new Response(null, { status: 302, headers: { location: redirectUrl } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await handleSearchCore({
+      body: { query: "latest release", provider_options: { baseUrl: "https://93.184.216.34" } },
+      provider: { id: "searxng" },
+      providerConfig: SEARXNG_CONFIG,
+      credentials: null,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Blocked URL/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reaches a connection-level internal baseUrl configured by an administrator", async () => {
+    const fetchMock = vi.fn(async () => jsonResults());
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await handleSearchCore({
+      body: { query: "latest release" },
+      provider: { id: "searxng" },
+      providerConfig: SEARXNG_CONFIG,
+      credentials: { providerSpecificData: { baseUrl: "http://192.168.1.5:8080" } },
+    });
+
+    expect(result.success, result.error).toBe(true);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("http://192.168.1.5:8080");
+  });
+
+  it("rejects a connection-level baseUrl with an unsupported protocol", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await handleSearchCore({
+      body: { query: "latest release" },
+      provider: { id: "searxng" },
+      providerConfig: SEARXNG_CONFIG,
+      credentials: { providerSpecificData: { baseUrl: "file:///etc/passwd" } },
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(400);
+    expect(result.error).toMatch(/Invalid baseUrl protocol/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not let a connection-level public URL redirect into the registry loopback origin", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(null, { status: 302, headers: { location: "http://localhost:8888/admin" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await handleSearchCore({
+      body: { query: "latest release" },
+      provider: { id: "searxng" },
+      providerConfig: SEARXNG_CONFIG,
+      credentials: { providerSpecificData: { baseUrl: "https://93.184.216.34" } },
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Blocked URL/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("still blocks a redirect from the trusted endpoint to another internal host", async () => {
     const fetchMock = vi.fn(async (url) => {
       if (String(url).startsWith("http://localhost:8888")) {

@@ -19,11 +19,13 @@ export default async function handler(req) {
   }
 
   const targetUrl = target.replace(/\\/$/, "") + relayPath;
+  const redirectMode = req.headers.get("x-9router-redirect") === "manual" ? "manual" : "follow";
 
   const rawHeaders = {};
   for (const [k, v] of req.headers.entries()) rawHeaders[k] = v;
   delete rawHeaders["x-relay-target"];
   delete rawHeaders["x-relay-path"];
+  delete rawHeaders["x-9router-redirect"];
   delete rawHeaders["host"];
 
   const response = await fetch(targetUrl, {
@@ -31,6 +33,7 @@ export default async function handler(req) {
     headers: rawHeaders,
     body: req.method !== "GET" && req.method !== "HEAD" ? req.body : undefined,
     duplex: "half",
+    redirect: redirectMode,
   });
 
   return new Response(response.body, {

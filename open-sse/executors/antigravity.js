@@ -427,7 +427,7 @@ export class AntigravityExecutor extends BaseExecutor {
       return { status: HTTP_STATUS.BAD_REQUEST, message: ANTIGRAVITY_PROMPT_REJECTED_MESSAGE };
     }
     // A local replay of a refusal is a verdict on this request, not on the account.
-    if (isAntigravityRefusalReplay(response.status, bodyText)) {
+    if (isAntigravityRefusalReplay(response.status, response.headers)) {
       let message = bodyText;
       try { message = JSON.parse(bodyText)?.error?.message || bodyText; } catch { /* keep raw text */ }
       return { status: HTTP_STATUS.BAD_REQUEST, message };

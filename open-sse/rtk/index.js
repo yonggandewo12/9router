@@ -14,7 +14,14 @@ const RE_ANSI_OSC = /\x1b\][\s\S]*?(?:\x07|\x1b\\)/g;
 const READ_TOOL_NAMES = new Set(["read", "read_file", "readfile", "read_file_v2", "view", "view_file"]);
 
 function isReadTool(name) {
-  return typeof name === "string" && READ_TOOL_NAMES.has(name.toLowerCase());
+  if (typeof name !== "string") return false;
+  const normalized = name.toLowerCase();
+  if (READ_TOOL_NAMES.has(normalized)) return true;
+  if (!normalized.startsWith("mcp")) return false;
+  // MCP wrappers may use single or double underscores and server names may
+  // themselves contain underscores, so match a known tool suffix rather than
+  // trying to split the namespace.
+  return [...READ_TOOL_NAMES].some((tool) => normalized.endsWith(`_${tool}`));
 }
 
 export function normalizeToolResult(text) {

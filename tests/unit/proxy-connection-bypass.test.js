@@ -64,4 +64,24 @@ describe("connection NO_PROXY is an explicit direct route", () => {
     expect(mocks.rawFetch).not.toHaveBeenCalled();
     expect(hasProxyEgress("https://intranet.local/api", proxyOptions)).toBe(false);
   });
+
+  it("passes manual redirect mode through a relay without forwarding the control header upstream", async () => {
+    mocks.rawFetch.mockResolvedValue(new Response(null, {
+      status: 302,
+      headers: { location: "https://next.example.com/file" },
+    }));
+    const { proxyAwareFetch } = await import("../../open-sse/utils/proxyFetch.js");
+
+    await proxyAwareFetch(
+      "https://api.example.com/download",
+      { redirect: "manual", headers: { Authorization: "Bearer token" } },
+      { vercelRelayUrl: "https://relay.example.test" },
+    );
+
+    const [relayUrl, options] = mocks.rawFetch.mock.calls[0];
+    expect(relayUrl).toBe("https://relay.example.test");
+    expect(options.redirect).toBe("manual");
+    expect(options.headers["x-9router-redirect"]).toBe("manual");
+    expect(options.headers["x-relay-target"]).toBe("https://api.example.com");
+  });
 });

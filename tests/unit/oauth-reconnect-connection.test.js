@@ -8,7 +8,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+
+const oauthTestState = vi.hoisted(() => ({ xiaomiSession: null }));
 
 vi.mock("next/server", () => ({
   NextResponse: {
@@ -33,9 +35,25 @@ vi.mock("@/lib/oauth/providers", () => ({
   })),
 }));
 
+vi.mock("@/lib/oauth/utils/server", async (importOriginal) => ({
+  ...await importOriginal(),
+  getXiaomiMimoSessionStatus: vi.fn(() => oauthTestState.xiaomiSession),
+  clearXiaomiMimoSession: vi.fn(),
+  stopXiaomiMimoProxy: vi.fn(),
+}));
+
+vi.mock("@/models", async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, createProviderConnection: vi.fn(actual.createProviderConnection) };
+});
+
 const originalDataDir = process.env.DATA_DIR;
 let tempDir;
 let db;
+let models;
+let providers;
+let lease;
+let GET;
 let POST;
 
 beforeAll(async () => {
@@ -43,8 +61,20 @@ beforeAll(async () => {
   process.env.DATA_DIR = tempDir;
   vi.resetModules();
   db = await import("@/lib/db/index.js");
+  models = await import("@/models");
+  providers = await import("@/lib/oauth/providers");
+  lease = await import("open-sse/services/minimaxCodeLease.js");
   await db.initDb();
-  ({ POST } = await import("../../src/app/api/oauth/[provider]/[action]/route.js"));
+  ({ GET, POST } = await import("../../src/app/api/oauth/[provider]/[action]/route.js"));
+});
+
+beforeEach(() => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  oauthTestState.xiaomiSession = null;
 });
 
 afterAll(() => {
@@ -52,6 +82,12 @@ afterAll(() => {
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
   else process.env.DATA_DIR = originalDataDir;
 });
+
+const get = (provider, action) =>
+  GET(
+    new Request(`http://localhost/api/oauth/${provider}/${action}`),
+    { params: Promise.resolve({ provider, action }) },
+  );
 
 const post = (provider, action, body) =>
   POST(
@@ -123,6 +159,10 @@ describe("OAuth reconnect keeps the existing connection", () => {
     const other = await seedExpired("gemini-cli", "g", 1);
     const res = await post("claude", "exchange", { ...exchangeBody, reconnectConnectionId: other.id });
     expect(res.status).toBe(404);
+    expect(res.body).toEqual({
+      error: "Connection to reconnect not found for this provider",
+      code: "RECONNECT_NOT_FOUND",
+    });
     expect((await db.getProviderConnectionById(other.id)).accessToken).toBe("old-access");
   });
 
@@ -131,5 +171,92 @@ describe("OAuth reconnect keeps the existing connection", () => {
     const res = await post("claude", "exchange", exchangeBody);
     expect(res.status).toBe(200);
     expect(await db.getProviderConnections({ provider: "claude" })).toHaveLength(before + 1);
+  });
+});
+
+function sensitiveError() {
+  return new Error("upstream failed token=FAKE_TOKEN path=/Users/private/secret");
+}
+
+async function expectSafeInternalError(res, error) {
+  expect(res.status).toBe(500);
+  expect(res.body).toEqual({ error: "OAuth request failed", code: "INTERNAL_ERROR" });
+  const serialized = JSON.stringify(res.body);
+  expect(serialized).not.toContain("FAKE_TOKEN");
+  expect(serialized).not.toContain("/Users/private/secret");
+  expect(console.error).toHaveBeenCalledWith("OAuth request error:", "Error", "INTERNAL_ERROR");
+}
+
+describe("OAuth error responses do not expose internal exceptions", () => {
+  it("sanitizes GET outer-catch errors", async () => {
+    const error = sensitiveError();
+    vi.mocked(providers.generateAuthData).mockRejectedValueOnce(error);
+
+    await expectSafeInternalError(await get("claude", "authorize"), error);
+  });
+
+  it("sanitizes POST outer-catch errors", async () => {
+    const error = sensitiveError();
+    vi.mocked(providers.exchangeTokens).mockRejectedValueOnce(error);
+
+    await expectSafeInternalError(
+      await post("claude", "exchange", exchangeBody),
+      error,
+    );
+  });
+
+  it.each(["trae", "windsurf"])("sanitizes the %s inner exchange catch", async (provider) => {
+    const error = sensitiveError();
+    vi.mocked(providers.exchangeTokens).mockRejectedValueOnce(error);
+
+    await expectSafeInternalError(
+      await post(provider, "exchange", { code: "FAKE_TOKEN", state: "s" }),
+      error,
+    );
+  });
+
+  it("sanitizes the Xiaomi inner exchange catch", async () => {
+    const error = sensitiveError();
+    oauthTestState.xiaomiSession = {
+      status: "done",
+      result: { uid: "user", accessToken: "FAKE_TOKEN", baseUrl: "https://api.xiaomimimo.com/v1" },
+    };
+    vi.mocked(models.createProviderConnection).mockRejectedValueOnce(error);
+
+    await expectSafeInternalError(
+      await post("xiaomi-mimo", "exchange", { state: "xiaomi-state" }),
+      error,
+    );
+  });
+
+  it("preserves the safe AuthLeaseError message and code", async () => {
+    const error = new lease.AuthLeaseError("AUTH_REQUIRED");
+    vi.mocked(providers.exchangeTokens).mockRejectedValueOnce(error);
+
+    const res = await post("claude", "exchange", exchangeBody);
+
+    expect(res.status).toBe(409);
+    expect(res.body).toEqual({
+      error: "Desktop authentication is required.",
+      code: "AUTH_REQUIRED",
+    });
+    expect(console.error).toHaveBeenCalledWith("OAuth request error:", "AuthLeaseError", "AUTH_REQUIRED");
+  });
+
+  it("sanitizes dynamic AuthLeaseError messages", async () => {
+    const error = new lease.AuthLeaseError(
+      "BROKER_UNAVAILABLE",
+      "Cannot read capability file /Users/private/secret (ENOENT)",
+    );
+    vi.mocked(providers.exchangeTokens).mockRejectedValueOnce(error);
+
+    const res = await post("claude", "exchange", exchangeBody);
+
+    expect(res.status).toBe(409);
+    expect(res.body).toEqual({
+      error: "Desktop authentication integration is unavailable.",
+      code: "BROKER_UNAVAILABLE",
+    });
+    expect(JSON.stringify(res.body)).not.toContain("/Users/private/secret");
   });
 });

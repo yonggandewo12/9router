@@ -98,6 +98,29 @@ describe("netlifyRelay helpers", () => {
     expect(Buffer.from(bin.body, "base64").equals(Buffer.from(binBytes))).toBe(true);
     expect(bin.isBase64Encoded).toBe(true);
     expect(() => JSON.stringify(bin)).not.toThrow();
+
+    // A caller that owns redirect validation receives the 3xx instead of the
+    // relay following it server-side and hiding the hop.
+    let redirectInit;
+    const redirectFetch = async (_url, init) => {
+      redirectInit = init;
+      return {
+        status: 302,
+        headers: new Headers({ location: "https://next.example.com/file" }),
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+    };
+    const redirect = await runHandler(redirectFetch, {
+      headers: {
+        "x-relay-target": "https://api.example.com",
+        "x-relay-path": "/download",
+        "x-9router-redirect": "manual",
+      },
+      httpMethod: "GET",
+    });
+    expect(redirectInit.redirect).toBe("manual");
+    expect(redirectInit.headers["x-9router-redirect"]).toBeUndefined();
+    expect(redirect.statusCode).toBe(302);
   });
 
   it("builds the relay URL from the site URL", () => {

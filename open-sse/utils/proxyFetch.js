@@ -971,6 +971,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       ...baseHeaders,
       "x-relay-target": `${parsed.protocol}//${parsed.host}`,
       "x-relay-path": `${parsed.pathname}${parsed.search}`,
+      "x-9router-redirect": options.redirect || "follow",
     };
     // The relay terminates TLS on its own edge, so neither an endpoint CA nor
     // skip-verification can travel with the request. Say so once per host instead

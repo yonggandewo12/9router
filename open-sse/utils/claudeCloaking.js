@@ -24,6 +24,7 @@ const CCH_PLACEHOLDER = "00000";
 const ACCOUNT_IDENTITY_TTL_MS = 12 * 60 * 60 * 1000;
 const ACCOUNT_IDENTITY_RETRY_MS = 5 * 60 * 1000;
 const ACCOUNT_IDENTITY_TIMEOUT_MS = 5000;
+const ACCOUNT_IDENTITY_CACHE_MAX_SIZE = 256;
 const accountIdentityCache = new Map();
 // Identity lines real Claude Code / Agent SDK clients place in system.
 const CLAUDE_IDENTITY_MARKERS = ["You are Claude Code", "Claude Agent SDK"];
@@ -567,12 +568,12 @@ export function selectClaudeBeta(model = "", body = null, options = {}) {
   return flags.join(",");
 }
 
-export function isUnifiedRateLimitRejection(headers) {
+function unifiedRateLimitSignal(headers) {
   const status = headerValue(headers, "anthropic-ratelimit-unified-status").trim().toLowerCase();
   const status5h = headerValue(headers, "anthropic-ratelimit-unified-5h-status").trim().toLowerCase();
   const status7d = headerValue(headers, "anthropic-ratelimit-unified-7d-status").trim().toLowerCase();
-  if (status5h === "rejected" || status7d === "rejected") return true;
-  if (status !== "rejected") return false;
+  if (status5h === "rejected" || status7d === "rejected") return "shared";
+  if (status !== "rejected") return "none";
 
   // An overage-only or Fable-only rejection does not describe the shared
   // subscription window. When both shared windows are explicitly allowed, the
@@ -584,9 +585,13 @@ export function isUnifiedRateLimitRejection(headers) {
   const overageRejected = status7dOI === "rejected" || overageStatus === "rejected" ||
     overageDisabledReason !== "" || representativeClaim.includes("overage");
   const sharedAllowed = (value) => value === "allowed" || value === "allowed_warning";
-  if (overageRejected && sharedAllowed(status5h) && sharedAllowed(status7d)) return false;
+  if (overageRejected && sharedAllowed(status5h) && sharedAllowed(status7d)) return "overage";
 
-  return true;
+  return "shared";
+}
+
+export function isUnifiedRateLimitRejection(headers) {
+  return unifiedRateLimitSignal(headers) === "shared";
 }
 
 function parseResetValue(raw) {
@@ -640,7 +645,8 @@ export function classifyClaudeError(status, errorText, headers) {
   }
   if (status !== 429) return null;
 
-  if (isUnifiedRateLimitRejection(headers)) {
+  const unifiedSignal = unifiedRateLimitSignal(headers);
+  if (unifiedSignal === "shared") {
     const resetsAtMs = parseClaudeResetMs(headers);
     return {
       requestScoped: false,
@@ -649,11 +655,15 @@ export function classifyClaudeError(status, errorText, headers) {
       errorScope: "quota",
     };
   }
+  if (unifiedSignal === "overage") {
+    return { requestScoped: false, skipCooldown: true, errorScope: "overage" };
+  }
 
   const entitlement = lower.includes("fast request rejected") ||
     (lower.includes("fast") &&
       (lower.includes("usage credits") || lower.includes("credits are required")));
-  return { requestScoped: true, errorScope: entitlement ? "entitlement" : "model" };
+  if (entitlement) return { requestScoped: true, errorScope: "entitlement" };
+  return { requestScoped: false, errorScope: "model" };
 }
 
 // Generate the billing header expected from current Claude Code clients.
@@ -768,6 +778,48 @@ async function fetchClaudeAccountUuid(accessToken, proxyOptions) {
   return typeof uuid === "string" && /^[0-9a-f-]{36}$/i.test(uuid) ? uuid : null;
 }
 
+function claudeCredentialKey(credentials) {
+  return createHash("sha256")
+    .update(JSON.stringify([credentials?.accessToken || "", credentials?.refreshToken || ""]))
+    .digest("hex");
+}
+
+function touchAccountIdentity(connectionId, entry) {
+  accountIdentityCache.delete(connectionId);
+  accountIdentityCache.set(connectionId, entry);
+}
+
+function setAccountIdentity(connectionId, entry) {
+  touchAccountIdentity(connectionId, entry);
+  while (accountIdentityCache.size > ACCOUNT_IDENTITY_CACHE_MAX_SIZE) {
+    accountIdentityCache.delete(accountIdentityCache.keys().next().value);
+  }
+}
+
+function getAccountIdentity(connectionId, credentialKey) {
+  const entry = accountIdentityCache.get(connectionId);
+  if (!entry || entry.credentialKey !== credentialKey) return null;
+  touchAccountIdentity(connectionId, entry);
+  return entry;
+}
+
+function peekAccountIdentity(connectionId, credentialKey) {
+  const entry = accountIdentityCache.get(connectionId);
+  return entry && entry.credentialKey === credentialKey ? entry : null;
+}
+
+export function invalidateClaudeAccountIdentity(connectionId) {
+  if (typeof connectionId !== "string" || !connectionId) return;
+  accountIdentityCache.delete(connectionId);
+}
+
+export const removeClaudeAccountIdentity = invalidateClaudeAccountIdentity;
+
+/** @internal test helper */
+export function __claudeAccountIdentityCacheSizeForTest() {
+  return accountIdentityCache.size;
+}
+
 /**
  * Resolve the real account uuid for an OAuth connection before the request is
  * built. Never throws: a failed lookup leaves the stable per-connection
@@ -778,31 +830,52 @@ export async function ensureClaudeAccountIdentity(credentials, proxyOptions = nu
   const accessToken = credentials?.accessToken;
   if (!connectionId || !accessToken?.includes?.("sk-ant-oat")) return;
 
+  const credentialKey = claudeCredentialKey(credentials);
   const now = Date.now();
-  const cached = accountIdentityCache.get(connectionId);
+  const cached = getAccountIdentity(connectionId, credentialKey);
   if (cached?.pending) return cached.pending;
   if (cached?.uuid && now - cached.fetchedAt < ACCOUNT_IDENTITY_TTL_MS) return;
   if (cached && !cached.uuid && now - cached.fetchedAt < ACCOUNT_IDENTITY_RETRY_MS) return;
 
+  const entry = {
+    credentialKey,
+    connectionId,
+    generation: (cached?.generation || 0) + 1,
+    uuid: cached?.uuid || null,
+    fetchedAt: cached?.fetchedAt || 0,
+    pending: null,
+  };
   const pending = fetchClaudeAccountUuid(accessToken, proxyOptions)
     .catch((error) => {
       log?.warn?.("CLAUDE", `account identity lookup failed: ${error?.message || error}`);
       return null;
     })
     .then((uuid) => {
-      // Keep a previously known uuid when a refresh lookup fails.
-      accountIdentityCache.set(connectionId, { uuid: uuid || cached?.uuid || null, fetchedAt: Date.now() });
+      const current = accountIdentityCache.get(connectionId);
+      if (current !== entry || current.generation !== entry.generation || current.credentialKey !== credentialKey) return;
+      // A failed refresh may reuse the last uuid for the same credential only.
+      setAccountIdentity(connectionId, {
+        credentialKey,
+        connectionId,
+        generation: entry.generation,
+        uuid: uuid || current.uuid || null,
+        fetchedAt: Date.now(),
+        pending: null,
+      });
     });
-  accountIdentityCache.set(connectionId, { ...cached, pending });
+  entry.pending = pending;
+  setAccountIdentity(connectionId, entry);
   return pending;
 }
 
-// device_id and account_uuid are bound to the connection, never to the access
-// token, so a token refresh does not make the account look like a new device.
+// device_id is bound to the connection; account_uuid is scoped to the current
+// credential so a re-authorization cannot present the previous account's uuid.
 function connectionIdentity(credentials) {
   const seed = credentials?.connectionId || credentials?.refreshToken || credentials?.accessToken || "";
   const deviceId = createHash("sha256").update(`claude-device:${seed}`).digest("hex");
-  const accountUuid = accountIdentityCache.get(credentials?.connectionId)?.uuid || deriveUuid(`claude-account:${seed}`);
+  const credentialKey = claudeCredentialKey(credentials);
+  const accountUuid = peekAccountIdentity(credentials?.connectionId, credentialKey)?.uuid
+    || deriveUuid(`claude-account:${seed}`);
   return { deviceId, accountUuid };
 }
 

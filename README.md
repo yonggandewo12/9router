@@ -342,6 +342,8 @@ Default URLs:
 
 ### 🔐 OAuth Providers
 
+OAuth API errors return stable, sanitized messages; upstream exception details stay in server logs.
+
 <div align="center">
   <table>
     <tr>
@@ -1364,6 +1366,8 @@ docker pull decolua/9router:latest   # update to latest
 Notes:
 
 - Lowercase proxy variables are also supported: `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`.
+- `SEARXNG_URL` defaults to a loopback endpoint for a local self-hosted SearXNG instance. Client `baseUrl` overrides do not inherit that trusted-origin status and cannot use redirects to reach internal addresses; connection-level overrides trust only their own configured origin and are administrator configuration, so deployments with `requireLogin=false` must treat dashboard access as trusted.
+- Antigravity 429 replay suppression is process-local and best effort; it is not shared across instances and resets on restart.
 - `.env` is not baked into Docker image (`.dockerignore`); inject runtime config with `--env-file` or `-e`.
 - On Windows, `APPDATA` can be used for local storage path resolution.
 - `INSTANCE_NAME` appears in older docs/env templates, but is currently not used at runtime.

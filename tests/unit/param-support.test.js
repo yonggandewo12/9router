@@ -177,6 +177,60 @@ describe("stripUnsupportedParams", () => {
     expect(body).toEqual({ max_completion_tokens: 80 });
   });
 
+  it("coerces NVIDIA numeric schema strings but keeps boolean exclusive bounds", () => {
+    const schema = {
+      type: "object",
+      minProperties: "1",
+      maxProperties: "4",
+      properties: {
+        values: {
+          type: "array",
+          minItems: "2",
+          maxItems: "8",
+          items: { type: "number", minimum: "0", maximum: "10", multipleOf: "2" },
+        },
+      },
+    };
+    const body = { tools: [{ type: "function", function: { name: "f", parameters: schema } }] };
+
+    stripUnsupportedParams("nvidia", "deepseek-ai/deepseek-v4-pro", body);
+
+    expect(schema).toMatchObject({
+      minProperties: 1,
+      maxProperties: 4,
+      properties: { values: { minItems: 2, maxItems: 8, items: { minimum: 0, maximum: 10, multipleOf: 2 } } },
+    });
+  });
+
+  it("keeps exclusiveMinimum and exclusiveMaximum booleans unchanged", () => {
+    const schema = { type: "number", exclusiveMinimum: true, exclusiveMaximum: false, minimum: "0", maximum: "1" };
+    const body = { tools: [{ type: "function", function: { name: "f", parameters: schema } }] };
+
+    stripUnsupportedParams("nvidia", "deepseek-ai/deepseek-v4-pro", body);
+
+    expect(schema).toEqual({ type: "number", exclusiveMinimum: true, exclusiveMaximum: false, minimum: 0, maximum: 1 });
+  });
+
+  it("leaves schemas deeper than the guard untouched and still coerces siblings", () => {
+    let deep = { type: "number", minimum: "1" };
+    for (let i = 0; i < 40; i++) deep = { type: "object", properties: { nested: deep } };
+    const schema = {
+      type: "object",
+      properties: {
+        deep,
+        sibling: { type: "array", maxItems: "3" },
+      },
+    };
+    const body = { tools: [{ type: "function", function: { name: "f", parameters: schema } }] };
+
+    expect(() => stripUnsupportedParams("nvidia", "deepseek-ai/deepseek-v4-pro", body)).not.toThrow();
+
+    expect(schema.properties.sibling.maxItems).toBe(3);
+    let leaf = schema.properties.deep;
+    while (leaf.properties) leaf = leaf.properties.nested;
+    expect(leaf.minimum).toBe("1");
+  });
+
   it("leaves max_tokens untouched for other providers", () => {
     const body = { max_tokens: 50 };
 

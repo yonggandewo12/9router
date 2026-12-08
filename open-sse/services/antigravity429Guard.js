@@ -28,6 +28,8 @@ const REFUSAL_STRIKE_WINDOW_MS = 60 * 60 * 1000;
 const REFUSAL_MEMORY_MAX_ENTRIES = 500;
 
 export const ANTIGRAVITY_REFUSAL_REPLAY_MARKER = "9router is not resending it to Antigravity";
+export const ANTIGRAVITY_REFUSAL_REPLAY_HEADER = "x-9router-antigravity-refusal-replay";
+export const ANTIGRAVITY_REFUSAL_REPLAY_HEADER_VALUE = "1";
 
 /** `ANTIGRAVITY_MAX_429_ATTEMPTS`: upstream 429s tolerated per request (1..12, default 2). */
 export function getAntigravity429AttemptBudget(env = process.env) {
@@ -123,12 +125,16 @@ export function buildAntigravityRefusalReplayResponse(refusal) {
     + `change the request or use another provider.`;
   return new Response(JSON.stringify({ error: { code: 429, message, status: "RESOURCE_EXHAUSTED" } }), {
     status: 429,
-    headers: { "Content-Type": "application/json", "Retry-After": String(seconds) }
+    headers: {
+      "Content-Type": "application/json",
+      "Retry-After": String(seconds),
+      [ANTIGRAVITY_REFUSAL_REPLAY_HEADER]: ANTIGRAVITY_REFUSAL_REPLAY_HEADER_VALUE,
+    }
   });
 }
 
-export function isAntigravityRefusalReplay(status, errorMessage) {
-  return status === 429 && typeof errorMessage === "string" && errorMessage.includes(ANTIGRAVITY_REFUSAL_REPLAY_MARKER);
+export function isAntigravityRefusalReplay(status, headers) {
+  return status === 429 && headers?.get?.(ANTIGRAVITY_REFUSAL_REPLAY_HEADER) === ANTIGRAVITY_REFUSAL_REPLAY_HEADER_VALUE;
 }
 
 /** @internal test helper */
