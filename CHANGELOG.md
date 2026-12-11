@@ -1,3 +1,21 @@
+# v0.6.49 (2026-12-11)
+
+Capability data: three 商汤小浣熊 models whose real window is 1,048,576 were advertised at the 200k default floor, which dragged every combo containing them down to 200k.
+
+## Fixes
+
+- **Measured the three models on the live browser-auth lane** (needle at the end of a very large prompt, then push to refusal): `sn-deepseek-v4-1-flash-1017` accepted 1,005,188 tokens and refused 8M chars with the upstream's own `Range of input length should be [1, 1048576]`; `sn-glm-5-3-flash` accepted 1,020,662 and refused ~1.05M; `sn-sensenova-6-8-flash` accepted 1,005,243 and refused ~1.05M — all three are **1,048,576**. The account catalog's 256000 for SenseNova and 1000000 for the other two are rounding/wrong.
+- `PROVIDER_CAPABILITIES["xiaohuanxiong"]` now carries all 11 catalog-visible ids with their real context/output ceilings; the registry publishes the same ids so the caps drift guard stays meaningful. The live catalog resolver overrides the three measured windows (and no longer reports 256k for SenseNova). (`open-sse/providers/capabilities.js`, `open-sse/providers/registry/xiaohuanxiong.js`, `open-sse/services/xiaohuanxiongModels.js`)
+- End-to-end: `/v1/models` now reports `context_length: 1048576` for `temp-models` and each of the three seats (was 200000 / 256000 / 1000000).
+
+### Tests
+
+- `tests/unit/capabilities.test.js`: the three measured windows and the `temp-models` combo aggregate to 1,048,576.
+- `tests/unit/xiaohuanxiong-oauth.test.js`: the live resolver uses measured windows where the upstream catalog disagrees.
+- Suite 613 files (only the two external CommandCode live-upstream tests failing), build green, baselines and lint green.
+
+---
+
 # v0.6.48 (2026-12-11)
 
 New provider: 商汤小浣熊 (Xiaohuanxiong) with browser-based desktop authorization. The flow was reproduced from the desktop client's own bundled code (`app.asar`), not guessed from the public page: `GET /authorize?login_source=desktop&desktop_callback=loopback&redirect=http://127.0.0.1:<port>/auth/callback&state=<64hex>` → one-time code on the loopback → `POST /api/web/auth/v1/login_with_authorization_code` → bearer token on the OpenAI-compatible `/api/web/llm/v2/chat/completions`.
