@@ -38,6 +38,7 @@ import { DevinCliExecutor } from "./devin-cli.js";
 import { ZcodeExecutor } from "./zcode.js";
 import { MiaoshouExecutor } from "./miaoshou.js";
 import { JoyagentExecutor } from "./joyagent.js";
+import { XiaohuanxiongExecutor } from "./xiaohuanxiong.js";
 
 const executors = {
   antigravity: new AntigravityExecutor(),
@@ -89,6 +90,7 @@ const executors = {
   // The alias entry keeps the canonical id: DefaultExecutor resolves
   // PROVIDERS[provider], so "ja" would fall through to the OpenAI config.
   joyagent: new JoyagentExecutor(),
+  xiaohuanxiong: new XiaohuanxiongExecutor(),
   ja: new JoyagentExecutor(), // Alias
   bedrock: new BedrockExecutor(),
   br: new BedrockExecutor(), // Alias for bedrock

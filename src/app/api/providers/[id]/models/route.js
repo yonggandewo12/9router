@@ -17,6 +17,7 @@ import { resolveTraeEnterpriseModels } from "open-sse/shared/trae/enterprise.js"
 import { resolveCodeartsModels } from "open-sse/shared/codearts/api.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { resolveCodeBuddyModels } from "open-sse/services/codebuddyModels.js";
+import { resolveXiaohuanxiongModels } from "open-sse/services/xiaohuanxiongModels.js";
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
 import { refreshCodebuddyToken, refreshCodebuddyIntlToken } from "open-sse/services/tokenRefresh/providers.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
@@ -566,6 +567,23 @@ export const PROVIDER_MODELS_CONFIG = {
   },
 
   // Custom resolvers (non-OpenAI-shaped APIs / token-refresh flows)
+  xiaohuanxiong: {
+    customResolver: async (connection) => {
+      const proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      const result = await resolveXiaohuanxiongModels(connection, { proxyOptions });
+      if (result?.models?.length) {
+        return {
+          models: result.models.map((m) => ({
+            id: m.id,
+            name: m.name,
+            contextLength: m.capabilities?.contextWindow,
+            capabilities: m.capabilities,
+          })),
+        };
+      }
+      return { models: [], warning: "Xiaohuanxiong returned no models; the session may have expired." };
+    },
+  },
   kiro: {
     customResolver: async (connection) => {
       const credentials = {

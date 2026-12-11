@@ -150,7 +150,10 @@
     "qc": "qwencloud",
     "qctp": "qwencloud",
     "qwencloud": "qwencloud",
-    "qwen-cloud": "qwencloud"
+    "qwen-cloud": "qwencloud",
+    "xhx": "xiaohuanxiong",
+    "raccoon": "xiaohuanxiong",
+    "sense-raccoon": "xiaohuanxiong"
   },
   "idToAlias": {
     "agnes": "agnes",
@@ -298,6 +301,7 @@
     "volcengine-ark": "volcengine-ark",
     "voyage-ai": "voyage-ai",
     "xai": "xai",
+    "xiaohuanxiong": "xhx",
     "xiaomi-mimo": "xiaomi-mimo",
     "xiaomi-tokenplan": "xiaomi-tokenplan",
     "xquik": "xquik",
@@ -434,6 +438,7 @@
     "volcengine-ark",
     "voyage-ai",
     "xai",
+    "xhx",
     "xiaomi-mimo",
     "xiaomi-mimo-tts-models",
     "xiaomi-tokenplan",

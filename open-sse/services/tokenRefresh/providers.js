@@ -885,3 +885,47 @@ export async function refreshNousToken(refreshToken, log, proxyOptions = null) {
     }
   }, log, proxyOptions);
 }
+
+/**
+ * 商汤小浣熊 browser-login token refresh. The desktop client rotates the
+ * session the same way: POST /refresh {refresh_token} → {data:{access_token,
+ * refresh_token?}}. A 401 means the session itself is gone, so callers should
+ * prompt a re-login instead of retrying.
+ */
+export async function refreshXiaohuanxiongToken(refreshToken, log, proxyOptions = null) {
+  if (!refreshToken) return null;
+  return dedupRefresh("xiaohuanxiong", refreshToken, async () => {
+    const base = String(PROVIDERS?.xiaohuanxiong?.baseUrl || "");
+    let origin = "";
+    try { origin = new URL(base).origin; } catch { /* unset */ }
+    if (!origin) return null;
+    const response = await fetchTokenRefresh(`${origin}/api/web/auth/v1/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    }, proxyOptions);
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => "");
+      log?.error?.("TOKEN_REFRESH", "Failed to refresh Xiaohuanxiong token", {
+        status: response.status,
+        error: errorText.slice(0, 200),
+      });
+      if (response.status === 401 || response.status === 403) return { error: "invalid_grant" };
+      return null;
+    }
+    const payload = await response.json().catch(() => null);
+    const data = payload?.data || {};
+    const accessToken = typeof data.access_token === "string" ? data.access_token.trim() : "";
+    if (payload?.code !== 0 || !accessToken) {
+      log?.error?.("TOKEN_REFRESH", "Xiaohuanxiong refresh returned no token", {
+        code: payload?.code,
+        message: payload?.message,
+      });
+      return null;
+    }
+    return {
+      accessToken,
+      refreshToken: typeof data.refresh_token === "string" && data.refresh_token ? data.refresh_token : refreshToken,
+    };
+  }, log, proxyOptions);
+}

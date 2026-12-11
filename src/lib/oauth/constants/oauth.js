@@ -152,6 +152,17 @@ export const XIAOMI_MIMO_CONFIG = {
   timeoutMs: 300000, // 5 minutes
 };
 
+// 商汤小浣熊 desktop browser authorization. The authorize URL and token
+// endpoint are the ones the desktop client itself uses (verified from its
+// bundled code); `appName` must match what the authorize page expects.
+export const XIAOHUANXIONG_CONFIG = {
+  authorizeUrl: "https://xiaohuanxiong.com/authorize",
+  appName: "商汤小浣熊客户端",
+  authApiUrl: "https://xiaohuanxiong.com/api/web/auth/v1",
+  llmBaseUrl: "https://xiaohuanxiong.com/api/web/llm/v2",
+  timeoutMs: 30_000,
+};
+
 export const TRAE_CONFIG = {
   clientId: "ono9krqynydwx5",
   clientSecret: "-",

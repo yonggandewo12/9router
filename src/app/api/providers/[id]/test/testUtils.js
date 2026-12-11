@@ -41,6 +41,14 @@ import { hasWebIdentityProbe, fetchWebIdentity } from "open-sse/services/webIden
 
 // OAuth provider test endpoints
 const OAUTH_TEST_CONFIG = {
+  xiaohuanxiong: {
+    // Browser-login bearer; user_info is the cheapest authenticated probe.
+    url: "https://xiaohuanxiong.com/api/web/auth/v1/user_info",
+    method: "GET",
+    authHeader: "Authorization",
+    authPrefix: "Bearer ",
+    refreshable: true,
+  },
   claude: { checkExpiry: true, refreshable: true },
   codex: {
     url: "https://chatgpt.com/backend-api/codex/responses",

@@ -36,6 +36,7 @@ const PROVIDER_ALIAS_NAMES = {
 // values silently hide a connected provider's models from the picker, because
 // the group filter below matches on owned_by, not on the provider id.
 const PROVIDER_ID_TO_ALIAS = {
+  xiaohuanxiong: "xhx",
   antigravity: "ag",
   "api-airforce": "af",
   "aws-polly": "polly",

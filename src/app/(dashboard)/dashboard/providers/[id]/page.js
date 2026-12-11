@@ -6,6 +6,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/providerIcon";
 import { Card, Button, Badge, Input, Modal, CardSkeleton, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, MiaoshouAuthModal, XiaomiMimoAuthModal, IFlowCookieModal, GitLabAuthModal, Toggle, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
+import XiaohuanxiongAuthModal from "@/shared/components/XiaohuanxiongAuthModal";
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, LIVE_CATALOG_PROVIDERS, getProviderAlias, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import { getModelsByProviderId, getModelKind } from "@/shared/constants/models";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
@@ -61,7 +62,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const RECONNECT_UNSUPPORTED_PROVIDERS = new Set(["kiro", "cursor", "zed", "gitlab", "codex", "xai", "trae", "windsurf", "xiaomi-mimo"]);
+const RECONNECT_UNSUPPORTED_PROVIDERS = new Set(["kiro", "cursor", "zed", "gitlab", "codex", "xai", "trae", "windsurf", "xiaomi-mimo", "xiaohuanxiong"]);
 
 export default function ProviderDetailPage() {
   const params = useParams();
@@ -75,6 +76,7 @@ export default function ProviderDetailPage() {
   const [showOAuthModal, setShowOAuthModal] = useState(false);
   const [reconnectConnectionId, setReconnectConnectionId] = useState(null);
   const [showXiaomiMimoModal, setShowXiaomiMimoModal] = useState(false);
+  const [showXiaohuanxiongModal, setShowXiaohuanxiongModal] = useState(false);
   const [showIFlowCookieModal, setShowIFlowCookieModal] = useState(false);
   const [showMiaoshouModal, setShowMiaoshouModal] = useState(false);
   const [showAddApiKeyModal, setShowAddApiKeyModal] = useState(false);
@@ -141,6 +143,11 @@ export default function ProviderDetailPage() {
     // auto-detects it first and falls back to a manual token paste.
     if (providerId === "miaoshou") {
       setShowMiaoshouModal(true);
+      return;
+    }
+    // 商汤小浣熊: browser-based authorization-code login with loopback callback
+    if (providerId === "xiaohuanxiong") {
+      setShowXiaohuanxiongModal(true);
       return;
     }
     if (isOAuth) {
@@ -552,25 +559,26 @@ export default function ProviderDetailPage() {
     }
 
     let cancelled = false;
-    if (providerId === "zed") setLiveModelsError(null);
+    const surfacingError = providerId === "zed" || providerId === "xiaohuanxiong";
+    if (surfacingError) setLiveModelsError(null);
     fetch(`/api/providers/${connection.id}/models`, { cache: "no-store" })
       .then(async (res) => ({ ok: res.ok, data: await res.json().catch(() => null) }))
       .then(({ ok, data }) => {
         if (cancelled) return;
         if (ok && Array.isArray(data?.models) && data.models.length > 0) {
           setLiveModels(data.models);
-          if (providerId === "zed" && data?.warning) setLiveModelsError(data.warning);
+          if (surfacingError && data?.warning) setLiveModelsError(data.warning);
           return;
         }
-        if (providerId === "zed") {
+        if (surfacingError) {
           setLiveModels([]);
-          setLiveModelsError(data?.warning || data?.error || "Zed returned no live models.");
+          setLiveModelsError(data?.warning || data?.error || `${providerId} returned no live models.`);
         }
       })
       .catch(() => {
-        if (!cancelled && providerId === "zed") {
+        if (!cancelled && surfacingError) {
           setLiveModels([]);
-          setLiveModelsError("Failed to reach the Zed model catalog.");
+          setLiveModelsError(`Failed to reach the ${providerId} model catalog.`);
         }
       });
 
@@ -2000,6 +2008,11 @@ export default function ProviderDetailPage() {
         isOpen={showXiaomiMimoModal}
         onSuccess={handleOAuthSuccess}
         onClose={() => setShowXiaomiMimoModal(false)}
+      />
+      <XiaohuanxiongAuthModal
+        isOpen={showXiaohuanxiongModal}
+        onSuccess={handleOAuthSuccess}
+        onClose={() => setShowXiaohuanxiongModal(false)}
       />
       <MiaoshouAuthModal
         isOpen={showMiaoshouModal}

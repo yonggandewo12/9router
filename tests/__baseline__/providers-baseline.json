@@ -1533,5 +1533,9 @@
         }
       }
     ]
+  },
+  "xiaohuanxiong": {
+    "baseUrl": "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions",
+    "format": "openai"
   }
 }

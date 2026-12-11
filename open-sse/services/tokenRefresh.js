@@ -15,6 +15,7 @@ import {
   refreshCopilotToken,
   refreshCodebuddyToken,
   refreshCodebuddyIntlToken,
+  refreshXiaohuanxiongToken,
   refreshTraeToken,
   refreshZedToken,
   refreshWindsurfToken,
@@ -173,6 +174,7 @@ const REFRESH_HANDLERS = {
   gcli: (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
   "codebuddy-cn": (c, log) => refreshCodebuddyToken(c.refreshToken, log, connectionProxyOptions(c)),
   "codebuddy-intl": (c, log) => refreshCodebuddyIntlToken(c.refreshToken, log, connectionProxyOptions(c)),
+  xiaohuanxiong: (c, log) => refreshXiaohuanxiongToken(c.refreshToken, log, connectionProxyOptions(c)),
   // CodeArts mints a temporary Huawei AK/SK, not a bearer token: the DPoP proof
   // and x-agent-user-account it needs live with the stored credentials. The
   // refresh POST rides the connection proxy when one is configured (same field

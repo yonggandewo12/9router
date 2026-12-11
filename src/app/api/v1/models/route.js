@@ -22,6 +22,7 @@ import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { catalogFetchInBackoff, clearCatalogFetchBackoff, noteCatalogFetchFailure } from "open-sse/services/catalogBackoff.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
+import { resolveXiaohuanxiongModels } from "open-sse/services/xiaohuanxiongModels.js";
 import { resolveTraeEnterpriseModels } from "open-sse/shared/trae/enterprise.js";
 import { resolveCodeartsModels } from "open-sse/shared/codearts/api.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
@@ -121,6 +122,10 @@ const LIVE_MODEL_RESOLVERS = {
   commandcode: async () => {
     const result = await resolveCommandCodeModels();
     return result.models.length ? { models: result.models } : null;
+  },
+  xiaohuanxiong: async (conn) => {
+    const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
+    return resolveXiaohuanxiongModels(conn, { proxyOptions });
   },
   opencode: async (conn) => {
     try {

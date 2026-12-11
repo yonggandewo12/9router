@@ -56,7 +56,17 @@ import {
   clearXiaomiMimoSession,
 } from "@/lib/oauth/utils/server";
 import { detectIdeInstalled } from "@/lib/oauth/utils/ideDetect";
-import { ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
+import { ZED_HOSTED_CONFIG, XIAOHUANXIONG_CONFIG } from "@/lib/oauth/constants/oauth";
+import {
+  startXiaohuanxiongProxy,
+  stopXiaohuanxiongProxy,
+  registerXiaohuanxiongSession,
+  getXiaohuanxiongSessionStatus,
+  clearXiaohuanxiongSession,
+  takeXiaohuanxiongCode,
+  buildXiaohuanxiongAuthorizeUrl,
+  exchangeXiaohuanxiongCode,
+} from "@/lib/oauth/providers/xiaohuanxiong";
 
 async function completeXaiManualCode(code, state) {
   const session = state ? getXaiSessionStatus(state) : null;
@@ -187,6 +197,22 @@ export async function GET(request, { params }) {
         });
       }
 
+      // 商汤小浣熊: browser authorization code → localhost callback → token exchange.
+      if (provider === "xiaohuanxiong") {
+        const result = await startXiaohuanxiongProxy();
+        if (!result.success) {
+          return NextResponse.json({ error: `Failed to start callback server: ${result.reason}` }, { status: 500 });
+        }
+        const state = crypto.randomBytes(32).toString("hex");
+        registerXiaohuanxiongSession(state);
+        return NextResponse.json({
+          state,
+          authorizeUrl: buildXiaohuanxiongAuthorizeUrl(result.callbackUrl, state),
+          redirectUri: result.callbackUrl,
+          port: result.port,
+        });
+      }
+
       const redirectUri = searchParams.get("redirect_uri") || "http://localhost:8080/callback";
       // Collect provider-specific meta params (e.g. gitlab passes baseUrl, clientId, clientSecret)
       const reservedParams = new Set(["redirect_uri"]);
@@ -266,11 +292,12 @@ export async function GET(request, { params }) {
       else if (provider === "xai") session = getXaiSessionStatus(state);
       else if (provider === "codex") session = getCodexSessionStatus(state);
       else if (provider === "xiaomi-mimo") session = getXiaomiMimoSessionStatus(state);
-      else return NextResponse.json({ error: "Poll only supported for codex/xai/trae/windsurf/zed/codearts/deveco/xiaomi-mimo" }, { status: 400 });
+      else if (provider === "xiaohuanxiong") session = getXiaohuanxiongSessionStatus(state);
+      else return NextResponse.json({ error: "Poll only supported for codex/xai/trae/windsurf/zed/codearts/deveco/xiaomi-mimo/xiaohuanxiong" }, { status: 400 });
       if (!session) return NextResponse.json({ status: "unknown" });
       if (session.status === "done" || session.status === "error") {
         const payload = { ...session };
-        if (provider === "xiaomi-mimo") {
+        if (provider === "xiaomi-mimo" || provider === "xiaohuanxiong") {
           // Unlike the others this does not auto-exchange server-side, so a
           // finished session must survive until the client POSTs /exchange —
           // that call clears it. A failed one is cleared here instead.
@@ -301,7 +328,8 @@ export async function GET(request, { params }) {
       else if (provider === "xai") stopXaiProxy();
       else if (provider === "codex") stopCodexProxy();
       else if (provider === "xiaomi-mimo") stopXiaomiMimoProxy();
-      else return NextResponse.json({ error: "Proxy only supported for codex/xai/trae/windsurf/zed/codearts/deveco/xiaomi-mimo" }, { status: 400 });
+      else if (provider === "xiaohuanxiong") stopXiaohuanxiongProxy();
+      else return NextResponse.json({ error: "Proxy only supported for codex/xai/trae/windsurf/zed/codearts/deveco/xiaomi-mimo/xiaohuanxiong" }, { status: 400 });
       return NextResponse.json({ success: true });
     }
 
@@ -515,6 +543,53 @@ export async function POST(request, { params }) {
         } catch (err) {
           clearXiaomiMimoSession(state);
           stopXiaomiMimoProxy();
+          return oauthErrorResponse(err);
+        }
+      }
+
+      // 商汤小浣熊: the callback stored a one-time code server-side; exchange it
+      // for the bearer token and persist one OpenAI-compatible connection.
+      if (provider === "xiaohuanxiong") {
+        if (!state) return NextResponse.json({ error: "Missing state" }, { status: 400 });
+        const code = takeXiaohuanxiongCode(state);
+        if (!code) {
+          const session = getXiaohuanxiongSessionStatus(state);
+          return NextResponse.json(
+            { error: session?.error || "OAuth session not completed. Please restart the login flow." },
+            { status: 400 },
+          );
+        }
+        try {
+          const tokens = await exchangeXiaohuanxiongCode(code);
+          const connection = await createProviderConnection({
+            provider: "xiaohuanxiong",
+            authType: "oauth",
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            expiresAt: tokens.expiresAt,
+            email: tokens.email,
+            displayName: tokens.name || tokens.email || "商汤小浣熊",
+            providerSpecificData: {
+              authMethod: "oauth",
+              baseUrl: XIAOHUANXIONG_CONFIG.llmBaseUrl,
+              orgName: tokens.orgName,
+            },
+            testStatus: "active",
+          });
+          clearXiaohuanxiongSession(state);
+          stopXiaohuanxiongProxy({ onlyIfIdle: true });
+          return NextResponse.json({
+            success: true,
+            connection: {
+              id: connection.id,
+              provider: connection.provider,
+              email: connection.email,
+              displayName: connection.displayName,
+            },
+          });
+        } catch (err) {
+          clearXiaohuanxiongSession(state);
+          stopXiaohuanxiongProxy({ onlyIfIdle: true });
           return oauthErrorResponse(err);
         }
       }
