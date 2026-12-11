@@ -1,3 +1,30 @@
+# v0.6.48 (2026-12-11)
+
+New provider: 商汤小浣熊 (Xiaohuanxiong) with browser-based desktop authorization. The flow was reproduced from the desktop client's own bundled code (`app.asar`), not guessed from the public page: `GET /authorize?login_source=desktop&desktop_callback=loopback&redirect=http://127.0.0.1:<port>/auth/callback&state=<64hex>` → one-time code on the loopback → `POST /api/web/auth/v1/login_with_authorization_code` → bearer token on the OpenAI-compatible `/api/web/llm/v2/chat/completions`.
+
+## Features
+
+### 商汤小浣熊 browser login
+
+- **Login via browser** in the provider page: the dashboard opens xiaohuanxiong.com, you sign in and confirm the desktop authorization, and 9router receives the callback on a local loopback receiver, exchanges the one-time code and stores one OAuth connection. (`src/lib/oauth/providers/xiaohuanxiong.js`, `src/app/api/oauth/[provider]/[action]/route.js`, `src/shared/components/XiaohuanxiongAuthModal.js`)
+- **Session state is one-time and constant-time checked**: 32-byte random state, `timingSafeEqual` on the callback, the code is consumed by the first `/exchange` (a duplicate call cannot mint a second connection), and the loopback port is only released when no other authorization is waiting on it (`onlyIfIdle`), so two concurrent logins cannot break each other.
+- **Automatic token refresh**: `POST /api/web/auth/v1/refresh` with the stored refresh token, wired into `REFRESH_HANDLERS` and the provider's executor 401 path; JWT `exp` becomes `expiresAt`, and a 401 on refresh maps to `invalid_grant` (prompt re-login instead of retrying a dead session).
+- **Account-scoped model catalog** (`GET /api/web/llm/v2/model_catalog`): parsed from its live `data.categories[].models` shape with context window, output ceiling, vision/reasoning tags; the provider page's Available Models list and `/v1/models` (`xhx/…`) both expose it. The registry carries no hardcoded model list.
+- **Provider test** uses `GET /api/web/auth/v1/user_info`, so "Test Connection" verifies the real bearer instead of reporting "Provider test not supported".
+- CLI alias `xhx` added to the picker table; live-catalog failures are surfaced in the UI instead of silently showing an empty list.
+
+### Verified end-to-end
+
+- Real account: browser authorization completed, a chat completion returned `PONG` (200) through the new lane, `/v1/models` lists 11 models with their windows, and Test Connection returns `valid: true`.
+- Loopback flow smoke: authorize → simulated callback → poll `done` → exchange reaches the upstream and fails cleanly on a fake code → session cleared (`poll` returns `unknown`).
+- Known limits: the loopback callback requires 9router to run on the same machine as the browser; enterprise (`X-Org-Code`) accounts are not implemented yet.
+
+### Baselines
+
+- `providers-baseline.json` / `alias-baseline.json` refreshed for the new provider (110 providers, 154 alias tokens); the golden URL/header snapshot gains the `xiaohuanxiong` entries.
+
+---
+
 # v0.6.47 (2026-12-08)
 
 Capability data: two models were published at the 200k default floor instead of their real 1M window, and because a combo advertises the smallest seat, one 200k seat dragged a whole combo down — clients capped a configured 1M to 200k and auto-compacted early.
