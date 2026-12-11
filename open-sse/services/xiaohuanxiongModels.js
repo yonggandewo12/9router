@@ -11,6 +11,16 @@ function baseUrl() {
     .replace(/\/+$/, "");
 }
 
+// The account catalog rounds/understates these three windows. Measured on the
+// live lane 2026-12-11: deepseek's own error says "[1, 1048576]", glm and
+// sensenova accepted ~1.02M tokens with an end-of-prompt needle and refused
+// ~1.05M. Keep the catalog value for every other model.
+const MEASURED_WINDOWS = {
+  "sn-deepseek-v4-1-flash-1017": 1048576,
+  "sn-glm-5-3-flash": 1048576,
+  "sn-sensenova-6-8-flash": 1048576,
+};
+
 function flatten(raw) {
   if (Array.isArray(raw)) return raw;
   // Live shape (2026-12-11): {code:0, data:{categories:[{type:"chat", models:[…]}]}}
@@ -35,7 +45,7 @@ function normalize(raw) {
     seen.add(id);
     const params = item?.params || {};
     const tags = Array.isArray(item?.tags) ? item.tags : [];
-    const contextWindow = params.context_window ?? item.contextWindow ?? item.context;
+    const contextWindow = MEASURED_WINDOWS[id] ?? params.context_window ?? item.contextWindow ?? item.context;
     const maxOutput = params.max_tokens ?? item.maxOutput;
     const capabilities = {
       ...(Number.isFinite(contextWindow) ? { contextWindow } : {}),

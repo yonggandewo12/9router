@@ -462,3 +462,28 @@ describe("custom-model ids that must not fall to the 200k floor", () => {
     expect(aggregateComboCapabilities(combo, null, seat).contextWindow).toBe(1000000);
   });
 });
+
+describe("xiaohuanxiong catalog models are not published at the 200k floor", () => {
+  it("resolves the three measured 1M windows", () => {
+    // Measured 2026-12-11 through the live browser-auth lane: deepseek refused
+    // above 1,048,576 with the upstream's own range error; glm and sensenova
+    // accepted ~1.02M tokens with an end-of-prompt needle and refused ~1.05M.
+    for (const id of ["sn-deepseek-v4-1-flash-1017", "sn-glm-5-3-flash", "sn-sensenova-6-8-flash"]) {
+      const caps = getCapabilitiesForModel("xiaohuanxiong", id);
+      expect(caps.contextWindow, id).toBe(1048576);
+      expect(caps.reasoning || caps.vision, id).toBe(true);
+    }
+    // The catalog's published 256000 for SenseNova is contradicted by the live
+    // probe (1,005,243 tokens accepted, needle found) — keep the measured value.
+    expect(getCapabilitiesForModel("xiaohuanxiong", "sn-sensenova-6-8-flash").maxOutput).toBe(64000);
+  });
+
+  it("aggregates temp-models to 1M instead of 200k", () => {
+    const seats = ["xhx/sn-sensenova-6-8-flash", "xhx/sn-deepseek-v4-1-flash-1017", "xhx/sn-glm-5-3-flash"];
+    const seat = (s) => {
+      const i = s.indexOf("/");
+      return getCapabilitiesForModel(s.slice(0, i) === "xhx" ? "xiaohuanxiong" : s.slice(0, i), s.slice(i + 1));
+    };
+    expect(aggregateComboCapabilities(seats, null, seat).contextWindow).toBe(1048576);
+  });
+});

@@ -18,7 +18,7 @@ export default {
   authModes: ["oauth"],
   hasOAuth: true,
   authHint:
-    "Use “通过浏览器登录” in the dashboard: a browser opens xiaohuanxiong.com, you sign in and confirm the desktop authorization, and 9router exchanges the one-time code for the session token. The upstream is OpenAI-compatible; add the model ids your account exposes as custom models if they are not listed.",
+    "Use “通过浏览器登录” in the dashboard: a browser opens xiaohuanxiong.com, you sign in and confirm the desktop authorization, and 9router exchanges the one-time code for the session token. The upstream is OpenAI-compatible; the model list is refreshed live from your account catalog.",
   display: {
     name: "商汤小浣熊 (Xiaohuanxiong)",
     icon: "auto_awesome",
@@ -30,5 +30,17 @@ export default {
     baseUrl: "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions",
     format: "openai",
   },
-  models: [],
+  models: [
+    { id: "raccoon-090dd3", name: "Raccoon-Work" },
+    { id: "raccoon-19b265", name: "Raccoon-Work-260817-A" },
+    { id: "raccoon-405a1c", name: "Raccoon-Work-260817-B" },
+    { id: "sn-sensenova-6-8-flash", name: "SenseNova-6.8-Flash" },
+    { id: "sn-sensenova-6-8-flash-lite", name: "SenseNova-6.8-Flash-Lite" },
+    { id: "sn-qwen4-max", name: "Qwen4-Max" },
+    { id: "sn-minimax-m4", name: "MiniMax-M4" },
+    { id: "sn-glm-5-3", name: "GLM-5.3" },
+    { id: "sn-kimi-k3-1-pro", name: "Kimi-K3.1-Pro" },
+    { id: "sn-glm-5-3-flash", name: "GLM-5.3-Flash" },
+    { id: "sn-deepseek-v4-1-flash-1017", name: "DeepSeek-V4.1-Flash-1017" },
+  ],
 };

@@ -453,6 +453,26 @@ export const PROVIDER_CAPABILITIES = {
     // catalog overlay, so maxOutput must be stated here too).
     "claude-haiku-5-5": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
   },
+  // 商汤小浣熊 ids come from the account's private catalog, so the static table
+  // is the only thing standing between them and the 200k default floor. Limits
+  // mirror the gateway's model_catalog params. Measured 2026-12-11 on the live
+  // lane: sn-deepseek-v4-1-flash-1017 refused 8M chars with "Range of input
+  // length should be [1, 1048576]"; sn-glm-5-3-flash and sn-sensenova-6-8-flash
+  // accepted ~1.02M tokens with an end-of-prompt needle and refused ~1.05M —
+  // all three are 1,048,576 (the catalog's 256000 for SenseNova is wrong).
+  "xiaohuanxiong": {
+    "raccoon-090dd3": { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 100000 },
+    "raccoon-19b265": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
+    "raccoon-405a1c": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
+    "sn-sensenova-6-8-flash": { vision: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 64000 },
+    "sn-sensenova-6-8-flash-lite": { vision: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 64000 },
+    "sn-qwen4-max": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
+    "sn-minimax-m4": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 262144 },
+    "sn-glm-5-3": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
+    "sn-kimi-k3-1-pro": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
+    "sn-glm-5-3-flash": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
+    "sn-deepseek-v4-1-flash-1017": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
+  },
   // GitHub Copilot routes Claude to its Anthropic-native /v1/messages shim, which applies
   // Anthropic's per-model thinking rules. claude-haiku-5.5 is adaptive-only there too: the
   // budget shape the global *claude*haiku* pattern sends comes back 400 "thinking.type.enabled"
