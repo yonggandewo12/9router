@@ -1,3 +1,37 @@
+# v0.6.50 (2026-12-14)
+
+The 商汤小浣熊 LLM lane was presenting the desktop app's *renderer* fingerprint, but the app sends `/llm/v2/chat/completions` from its bundled Python agent (AsyncOpenAI 2.8.0) with a completely different identity. Captured the real lane end to end and aligned the relay; also stopped the stream ledger from billing a character-count estimate over the upstream's exact usage trailer.
+
+## Fixes
+
+### 小浣熊 LLM lane mirrors the desktop agent, not the renderer
+
+- **Fingerprint replaced.** The previous headers (Electron UA, `Origin: raccoon-desktop://shell`, `Referer: ""`, `sec-ch-ua*`, `Sec-Fetch-*`, `X-Client-Page`) only belong to renderer telemetry (`setting_info`, `metrics`, catalog). The agent's chat calls carry the OpenAI SDK identity plus `x-client-*`: `User-Agent: AsyncOpenAI/Python 2.8.0`, `X-Stainless-*` (python / 2.8.0 / MacOS / arm64 / CPython 3.12.13 / async:asyncio), `x-client-name: @raccoon/office-desktop`, `x-client-version: v1.3.1`, `x-client-platform: desktop-macos-arm64`, `x-client-os-version: 27.2.1`, `x-client-channel: official`, `Accept: application/json`, `Accept-Encoding: gzip, deflate`, `Connection: keep-alive`. (`open-sse/providers/registry/xiaohuanxiong.js`)
+- **Per-request `X-RACCOON-*` headers**: `Session-ID` (stable per conversation), `Turn-ID` (one per `execute()`, reused across retries and URL fallbacks), `Title` (first user message as raw UTF-8 bytes in the latin1 header — a captured `你好 world` matched byte-for-byte). (`open-sse/executors/xiaohuanxiong.js`)
+- **Body parity**: `raccoon_thinking_level` (default `level_1`, an explicit client value wins) and `stream_options: {include_usage: true}` on streaming calls — the app sends both on every call.
+- **Evidence**: wire capture of the app's 61,794 B main call (21 tools) through its Python agent, then one aligned live request: HTTP 200 `text/event-stream`. Through the dev relay (20127): streaming 200 / TTFT 3 323 ms / `IN 9 · OUT 5`; non-stream 200 / 3 964 ms. `usageHistory` recorded 9/5 for both. Catalog endpoint with the relay's existing minimal headers: 200 with 11 models. Refresh/login headers are already code-identical to the app bundle (`app.asar`).
+
+### Streamed usage trailer is authoritative
+
+- OpenAI-style upstreams send the exact counts in a trailing `choices: []` chunk *after* the finish chunk. The passthrough path merged it with `Math.max` against the estimate already stamped on the finish chunk, so the ledger kept the estimate (prompt inflated by the 2 000-token client buffer). A full trailer now replaces the estimate; partial trailers still merge. (`open-sse/utils/stream.js`)
+- Measured on the dev relay before/after: stream ledger went from estimate-based to the upstream's `IN 9 · OUT 5`; non-stream was already exact.
+
+### Tests
+
+- `tests/unit/xiaohuanxiong-headers.test.js`: SDK identity and absence of renderer headers, per-request raccoon headers (stable session, fresh turn, retry-stable turn), UTF-8 title bytes, thinking/usage injection.
+- `tests/unit/stream-passthrough-usage.test.js`: a usage trailer after the finish chunk replaces the estimate.
+- Suite: 614 files, 6 383 passed (14 expected fail, 96 skipped), 0 failed.
+- Mutation checks, each verified by reverting and watching exactly these tests go red: drop Session-ID → 2, raw title → 1, drop thinking → 1, drop stream_options → 1, wrong UA → 2, drop Connection → 2, revert trailer overwrite → 1, revert turn-id reuse → 1.
+- Header-build overhead: 1.54 µs/request (hash + UUID + title bytes), transform 0.17 µs/request.
+
+### Notes / not covered
+
+- Refresh was not exercised live (it would rotate the stored refresh token); parity there is code-level from `app.asar`.
+- The main chat call carries no Cookie in the app capture and we do not synthesize one; TLS/JA3 remains Node OpenSSL rather than CPython.
+- `Session-ID` is derived from the first user message, `Title` is capped at 64 chars, `x-stainless-retry-count` stays 0, `x-client-os-version` is pinned to the captured 27.2.1, and undici fetch adds `accept-language: *` plus `sec-fetch-mode: cors` that the Python SDK does not send.
+
+---
+
 # v0.6.49 (2026-12-11)
 
 Capability data: three 商汤小浣熊 models whose real window is 1,048,576 were advertised at the 200k default floor, which dragged every combo containing them down to 200k.
