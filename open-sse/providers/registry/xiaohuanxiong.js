@@ -7,6 +7,35 @@
 // carries no hardcoded model list — add the ids the account exposes via the
 // dashboard's custom-model entry, or let a live catalog resolver supply them.
 
+// LLM-lane fingerprint reproduced from the desktop client (商汤小浣熊.app 1.3.1),
+// captured on the wire 2026-12-13. The app splits traffic across two surfaces:
+// renderer/telemetry calls (setting_info, metrics, …) use the Electron identity,
+// but /llm/v2/chat/completions is issued by the bundled Python agent
+// (AsyncOpenAI 2.8.0, CPython 3.12.13) and carries the SDK identity plus
+// x-client-* below — no Origin/Referer/Sec-Fetch/sec-ch-ua. Per-request
+// X-RACCOON-Session-ID/Turn-ID/Title are added by the executor.
+const LLM_CLIENT_HEADERS = {
+  "User-Agent": "AsyncOpenAI/Python 2.8.0",
+  "X-Stainless-Lang": "python",
+  "X-Stainless-Package-Version": "2.8.0",
+  "X-Stainless-OS": "MacOS",
+  "X-Stainless-Arch": "arm64",
+  "X-Stainless-Runtime": "CPython",
+  "X-Stainless-Runtime-Version": "3.12.13",
+  "X-Stainless-Async": "async:asyncio",
+  "X-Stainless-Raw-Response": "true",
+  "x-stainless-retry-count": "0",
+  "x-stainless-read-timeout": "1200.0",
+  "x-client-name": "@raccoon/office-desktop",
+  "x-client-version": "v1.3.1",
+  "x-client-platform": "desktop-macos-arm64",
+  "x-client-os-version": "27.2.1",
+  "x-client-channel": "official",
+  Accept: "application/json",
+  "Accept-Encoding": "gzip, deflate",
+  Connection: "keep-alive",
+};
+
 export default {
   id: "xiaohuanxiong",
   alias: "xhx",
@@ -29,6 +58,7 @@ export default {
   transport: {
     baseUrl: "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions",
     format: "openai",
+    headers: LLM_CLIENT_HEADERS,
   },
   models: [
     { id: "raccoon-090dd3", name: "Raccoon-Work" },

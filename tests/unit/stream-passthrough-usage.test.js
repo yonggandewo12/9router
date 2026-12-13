@@ -102,6 +102,24 @@ describe("passthrough usage on the finish chunk", () => {
     expect(completed).toMatchObject({ prompt_tokens: 100, completion_tokens: 50 });
   });
 
+  it("lets a usage trailer after the finish chunk replace the estimate", async () => {
+    let completed = null;
+    await runPassthrough(
+      [
+        chunk({ content: "x".repeat(400) }),
+        chunk({}, { finish_reason: "stop" }),
+        `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: 9, completion_tokens: 5, total_tokens: 14 } })}\n\n`,
+        "data: [DONE]\n\n",
+      ],
+      { onStreamComplete: (payload, usage) => { completed = usage; } },
+    );
+
+    // The finish chunk was stamped with an estimate before the trailer arrived;
+    // billing must take the authoritative counts instead of that estimate.
+    expect(completed).toMatchObject({ prompt_tokens: 9, completion_tokens: 5, total_tokens: 14 });
+    expect(completed.estimated).toBeFalsy();
+  });
+
   it("still estimates when the provider reports no usage", async () => {
     let completed = null;
     const { dataChunks } = await runPassthrough(

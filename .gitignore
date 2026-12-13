@@ -103,3 +103,6 @@ start-dev-silent.cjs
 debug.log
 .scratch/
 /.codeartsdoer/
+
+# Desktop app agent runtime data (created inside the repo by 商汤小浣熊)
+.box-agent/

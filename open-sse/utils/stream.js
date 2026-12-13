@@ -536,7 +536,15 @@ export function createSSEStream(options = {}) {
           // Accumulate only the normalized payload that is actually forwarded.
           outputAccumulator.push(payload, FORMATS.OPENAI);
           const extracted = extractUsage(payload);
-          if (extracted) usage = mergeUsage(usage, extracted);
+          if (extracted) {
+            // A usage-only trailer (choices: []) arrives after the finish chunk on
+            // OpenAI-style streams; its counts are authoritative and must replace
+            // the estimate the finish chunk was already stamped with.
+            const usageOnlyTrailer = (!Array.isArray(payload.choices) || payload.choices.length === 0)
+              && Number.isFinite(Number(extracted?.prompt_tokens))
+              && Number.isFinite(Number(extracted?.completion_tokens));
+            usage = usageOnlyTrailer ? extracted : mergeUsage(usage, extracted);
+          }
 
           noteResponsesPassthroughEvent(parsedEvent.event, payload);
           const responsesTerminal = isOpenAIResponsesTerminalEvent(parsedEvent.event, payload);
