@@ -43,6 +43,7 @@ function buildProviderEntry(r) {
     ...(r.authType ? { authType: r.authType } : {}),
     ...(r.authHint ? { authHint: r.authHint } : {}),
     ...(r.apiKeyOptionalWith ? { apiKeyOptionalWith: r.apiKeyOptionalWith } : {}),
+    ...(r.usageCredential ? { usageCredential: r.usageCredential } : {}),
     ...(r.credentialForm ? { credentialForm: r.credentialForm } : {}),
   };
 }

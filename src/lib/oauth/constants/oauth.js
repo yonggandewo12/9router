@@ -58,6 +58,9 @@ export function getOAuthClientMetadata() {
   return { ideType: 9, platform: getOAuthPlatformEnum(), pluginType: 2 };
 }
 
+// Google AI plan (per-user quota) — Authorization Code + PKCE, DPoP-bound refresh token
+export const GOOGLE_AI_PLAN_CONFIG = { ...PROVIDER_OAUTH["google-ai-plan"] };
+
 // OpenAI OAuth Configuration (Authorization Code Flow with PKCE)
 export const OPENAI_CONFIG = { ...PROVIDER_OAUTH["openai"] };
 
@@ -242,6 +245,8 @@ export const GLM_OAUTH_CONFIG = { ...PROVIDER_OAUTH["glm"] };
 // ZCode Start Plan — same CLI polling handshake as glm, but the poll's `token`
 // (the zcodejwt the client stores locally) is itself the model credential.
 export const ZCODE_OAUTH_CONFIG = { ...PROVIDER_OAUTH["zcode"] };
+// OpenCode Console device sign-in — shared by OpenCode Go and OpenCode Zen.
+export const OPENCODE_CONSOLE_CONFIG = { ...PROVIDER_OAUTH["opencode-go"] };
 
 // Zed hosted LLM aggregator — RSA keypair native-app auth (NOT OAuth).
 // Client generates ephemeral RSA-2048 keypair; user signs in at zed.dev/native_app_signin;

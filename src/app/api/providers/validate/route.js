@@ -9,6 +9,7 @@ import { buildCommandCodeHeaders } from "open-sse/shared/commandCodeHeaders.js";
 import { resolveQoderCredentials, resolveQoderModels } from "open-sse/services/qoderModels.js";
 import { probeBedrockCredentials } from "open-sse/executors/bedrock.js";
 import { ZCODE_SYSTEM_BLOCKS } from "open-sse/shared/zcode/systemPrompt.js";
+import { probeDesearchApiKey } from "open-sse/services/desearch.js";
 import {
   createNousApiKeyProbe,
   getNousApiKeyValidationError,
@@ -59,6 +60,7 @@ async function vertexProbeResult(res) {
   }
   return authProbeResult(res.status, { acceptedStatuses: [400, 404] });
 }
+import { createKimiApiKeyProbe, isKimiApiKeyAccepted } from "open-sse/services/kimi.js";
 
 // Probe a webSearch/webFetch provider using its searchConfig/fetchConfig.
 // Returns null when this provider is not handled by the web probe.
@@ -309,6 +311,10 @@ export async function POST(request) {
         return NextResponse.json(result);
       }
 
+      if (provider === "desearch") {
+        return NextResponse.json(await probeDesearchApiKey(apiKey));
+      }
+
       // Generic probe for webSearch/webFetch providers (config-driven)
       const webResult = await probeWebProvider(provider, apiKey);
       if (webResult !== null) {
@@ -395,7 +401,6 @@ export async function POST(request) {
         }
         case "glm":
         case "glm-cn":
-        case "kimi":
         case "minimax":
         case "minimax-cn":
         case "alicode-intl":
@@ -448,6 +453,13 @@ export async function POST(request) {
             signal: AbortSignal.timeout(8000),
           });
           applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
+        case "kimi": {
+          const probe = createKimiApiKeyProbe(apiKey);
+          const res = await fetch(probe.url, {
+            ...probe.options,
+            signal: AbortSignal.timeout(8000)
+          });
+          isValid = isKimiApiKeyAccepted(res.status);
           break;
         }
         case "volcengine-ark":

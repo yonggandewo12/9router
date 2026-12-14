@@ -21,6 +21,7 @@ import { resolveXiaohuanxiongModels } from "open-sse/services/xiaohuanxiongModel
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
 import { refreshCodebuddyToken, refreshCodebuddyIntlToken } from "open-sse/services/tokenRefresh/providers.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
+import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
@@ -47,6 +48,9 @@ const withModelCapabilities = (provider, models) => {
     return {
       ...model,
       contextLength: model.contextLength ?? caps.contextWindow,
+      // MiniMax advertises its own output limit per model; without it the
+      // generic rule hides the value the catalogue reports.
+      ...(provider === "minimax" ? { maxOutputTokens: model.maxOutputTokens ?? caps.maxOutput } : {}),
       isVL: model.isVL ?? caps.vision,
       isReasoning: model.isReasoning ?? caps.reasoning,
       ...(Array.isArray(levels) && levels.length > 0 ? { thinking_levels: levels } : {}),
@@ -324,8 +328,7 @@ export const PROVIDER_MODELS_CONFIG = {
       errorLabel: "Failed to fetch Codex models"
     })
   },
-  antigravity: {
-    // Live per-account catalog. fetchAvailableModels returns an object map
+  antigravity: {    // Live per-account catalog. fetchAvailableModels returns an object map
     // { models: { "<id>": { displayName, maxTokens, ... } } }.
     // Requires the Hub client fingerprint headers, otherwise Google returns 403.
     url: `${ANTIGRAVITY_IDE_BASE_URL}/v1internal:fetchAvailableModels`,
@@ -393,6 +396,12 @@ export const PROVIDER_MODELS_CONFIG = {
         models: getStaticProviderModels("commandcode"),
         warning: result.warning || "CommandCode returned no live models; falling back to static catalog.",
       };
+    },
+  },
+  minimax: {
+    customResolver: async (conn) => (await resolveMiniMaxModels(conn)) ?? {
+      models: getStaticProviderModels("minimax"),
+      warning: "MiniMax returned no live models; falling back to static catalog.",
     },
   },
   anthropic: {

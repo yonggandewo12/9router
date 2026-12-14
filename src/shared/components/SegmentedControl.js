@@ -25,6 +25,7 @@ export default function SegmentedControl({
   value,
   onChange,
   size = "md",
+  ariaLabel = "View",
   className,
 }) {
   const sizes = {
@@ -35,9 +36,10 @@ export default function SegmentedControl({
 
   return (
     <div
+      role="group"
+      aria-label={ariaLabel}
       className={cn(
-        "inline-flex items-center p-1 rounded-[10px] overflow-x-auto",
-        "bg-surface-2",
+        "inline-flex items-center p-1 rounded-full overflow-x-auto lg-inset",
         className
       )}
     >
@@ -45,12 +47,14 @@ export default function SegmentedControl({
         <button
           key={option.value}
           suppressHydrationWarning
+          type="button"
           onClick={() => onChange(option.value)}
+          aria-pressed={value === option.value}
           className={cn(
-            "shrink-0 px-4 rounded-[8px] font-medium transition-all",
+            "lg-btn shrink-0 px-4 rounded-full font-medium transition-all duration-300 [transition-timing-function:var(--lg-ease-spring)]",
             sizes[size],
             value === option.value
-              ? "bg-surface text-text-main shadow-sm"
+              ? "lg-segment-active bg-white/90 text-text-main dark:bg-white/12"
               : "text-text-muted hover:text-text-main"
           )}
         >

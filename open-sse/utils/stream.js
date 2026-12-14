@@ -749,8 +749,9 @@ export function createSSEStream(options = {}) {
 
           appendIncompleteResponsesFailure(controller);
           // Some clients require the OpenAI-style sentinel. Gemini-family clients
-          // reject it, and an upstream sentinel is never duplicated.
-          const isGeminiFamily = provider === "antigravity" || provider === "gemini" || provider === "vertex";
+          // (Antigravity, Vertex, Gemini, Google AI Plan) reject it with a 400, so
+          // they never get one, and an upstream sentinel is never duplicated.
+          const isGeminiFamily = provider === "antigravity" || provider === "gemini" || provider === "vertex" || provider === "google-ai-plan";
           if (!streamDoneSent && !isGeminiFamily) {
             const doneOutput = "data: [DONE]\n\n";
             reqLogger?.appendConvertedChunk?.(doneOutput);

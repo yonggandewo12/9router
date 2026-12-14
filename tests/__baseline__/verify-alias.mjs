@@ -33,6 +33,7 @@ const ALIAS_TOKENS = [
   "odg","opendesign","opendesign-go","dr","relay","deeprelay",
   "qc","qctp","qwencloud","qwen-cloud",
   "xhx","raccoon","sense-raccoon", // 商汤小浣熊 browser-login provider
+  "gaip","google-ai-plan",
 ];
 
 // Sort idToAlias by key — runtime accesses by key, order is irrelevant (content-based)

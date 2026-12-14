@@ -228,10 +228,13 @@ function injectClaudeSystem(body, prompt) {
           if (sys[i]?.cache_control) { lastCacheIdx = i; break; }
         }
       } catch (_) {}
+      // Land AFTER the breakpoint, never before it: a marker caches the prefix ending
+      // at its block, so splicing in front of it changes those bytes and turns every
+      // following request into a full-price cache re-write. Landing after the marker
+      // also keeps the Claude Code identity line at system[0], which OAuth-backed
+      // Anthropic nodes require for Opus/Sonnet (#5756) — inserting at the marker
+      // index instead pushed the identity to system[1] and returned a bare 429.
       try {
-        // Land AFTER the breakpoint, never before it: a marker caches the prefix
-        // ending at its block, so splicing in front of it changes those bytes and
-        // turns every following request into a full-price cache re-write.
         if (lastCacheIdx >= 0) sys.splice(lastCacheIdx + 1, 0, block);
         else sys.push(block);
       } catch (_) {}

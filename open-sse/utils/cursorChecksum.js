@@ -8,6 +8,7 @@
 import crypto from "crypto";
 import { v5 as uuidv5 } from "uuid";
 import { cursorArchName, cursorPlatformName } from "./cursorProtobuf.js";
+import { isEncryptedCursorSecret } from "./cursorSession.js";
 
 /**
  * Generate SHA-256 hash like generateHashed64Hex
@@ -94,6 +95,9 @@ export function generateCursorChecksum(machineId) {
  * @returns {Object} - Headers object
  */
 export function buildCursorHeaders(accessToken, machineId = null, ghostMode = true) {
+  if (isEncryptedCursorSecret(accessToken)) {
+    throw new Error("Cursor access token is still encrypted at rest (cursor-safe-storage). Import the decrypted session.");
+  }
   // Clean token if it has prefix
   const cleanToken = accessToken.includes("::")
     ? accessToken.split("::")[1]

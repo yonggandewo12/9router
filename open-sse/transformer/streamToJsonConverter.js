@@ -4,6 +4,7 @@
  * Used when client requests non-streaming but provider forces streaming (e.g., Codex)
  */
 import { MAX_SSE_JSON_BYTES, parseSSEEvent, splitSSEEventBuffer } from "../utils/streamHelpers.js";
+import { readResponsesJsonChunk } from "../utils/responsesJsonIdleTimeout.js";
 
 const EMPTY_RESPONSE = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
 
@@ -97,7 +98,7 @@ export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readResponsesJsonChunk(reader);
       if (done) break;
       totalBytes += value?.byteLength || 0;
       if (totalBytes > maxBytes) {

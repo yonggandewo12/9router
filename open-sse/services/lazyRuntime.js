@@ -17,8 +17,31 @@ import { getWritableDataDir } from "../utils/writableDataDir.js";
 // Keep in sync with package.json devDependencies.
 const LAZY_DEP_VERSIONS = {
   "playwright-core": "^1.62.1",
-  "wreq-js": "^3.2.0",
+  "wreq-js": "^3.3.0",
 };
+
+// Parse "^x.y.z" / "x.y.z" into a comparable tuple; null when unparseable.
+function parseVersion(raw) {
+  const m = String(raw || "").match(/(\d+)\.(\d+)\.(\d+)/);
+  return m ? m.slice(1).map(Number) : null;
+}
+
+// A runtime-dir copy older than the declared floor is reinstalled (e.g. wreq-js <3.3.0 leaks aborted streams).
+function isBelowFloor(installed, range) {
+  const have = parseVersion(installed);
+  const want = parseVersion(range);
+  if (!have || !want) return false;
+  for (let i = 0; i < 3; i++) if (have[i] !== want[i]) return have[i] < want[i];
+  return false;
+}
+
+function readRuntimeVersion(pkg) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(getRuntimeDir(), "node_modules", pkg, "package.json"), "utf8")).version;
+  } catch {
+    return null;
+  }
+}
 
 function getRuntimeDir() {
   return path.join(getWritableDataDir(), "runtime");
@@ -129,9 +152,14 @@ async function load(pkg) {
   } catch (error) {
     if (!isModuleMissing(error)) throw error;
   }
-  // 2) Already present in the runtime dir from a previous install.
+  // 2) Already present in the runtime dir from a previous install. A copy below the
+  // declared floor is skipped outright (not resolved first): the CJS resolver caches
+  // the old package.json main/exports, so resolving before the reinstall below would
+  // keep importing a file the reinstall deletes.
   const runtimeDir = getRuntimeDir();
-  const existing = resolvePackageEntry(runtimeDir, pkg);
+  const existing = isBelowFloor(readRuntimeVersion(pkg), LAZY_DEP_VERSIONS[pkg])
+    ? null
+    : resolvePackageEntry(runtimeDir, pkg);
   if (existing) {
     try {
       // webpackIgnore: without it the bundle replaces this with a chunk-map

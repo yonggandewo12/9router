@@ -62,6 +62,8 @@ function summarizeTlsCa(pem) {
 }
 const SENSITIVE_QUERY_KEY = /(api[_-]?key|access[_-]?key|token|secret|password|passwd|credential|authorization|signature|sig|session|^auth$|^key$)/i;
 
+// URL-ish fields ride the response back to the dashboard; a pasted proxy URL can
+// carry credentials in userinfo or query form, so strip both.
 function sanitizeUrlString(value) {
   try {
     const parsed = new URL(value);

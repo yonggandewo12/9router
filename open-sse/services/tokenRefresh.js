@@ -21,12 +21,15 @@ import {
   refreshWindsurfToken,
   refreshMiniMaxCodeToken,
   refreshNousToken,
+  refreshOpencodeToken,
+  refreshChatgptToken,
   classifyOAuthRefreshError,
 } from "./tokenRefresh/providers.js";
 import { refreshCodeartsFromCredentials } from "../shared/codearts/auth.js";
 import { refreshDevecoFromCredentials } from "../shared/deveco/auth.js";
 import { refreshQoderDeviceToken } from "../shared/qoder/refresh.js";
 import { fetchTokenRefresh } from "./tokenRefresh/request.js";
+import { refreshGoogleAiPlanToken } from "./googleAiPlanAuth.js";
 
 // Re-export all provider refresh functions (preserves public API for all consumers)
 export {
@@ -47,6 +50,8 @@ export {
   refreshWindsurfToken,
   refreshMiniMaxCodeToken,
   refreshNousToken,
+  refreshOpencodeToken,
+  refreshChatgptToken,
   classifyOAuthRefreshError,
 };
 
@@ -169,6 +174,9 @@ const REFRESH_HANDLERS = {
   github: (c, log) => refreshGitHubToken(c.refreshToken, log, connectionProxyOptions(c)),
   kiro: (c, log) => refreshKiroToken(c.refreshToken, c.providerSpecificData, log, connectionProxyOptions(c)),
   xai: (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
+  // DPoP-bound grant: the proof key lives in providerSpecificData.dpopJwk
+  "google-ai-plan": (c, log) => refreshGoogleAiPlanToken(c, log),
+  chatgpt: (c, log) => refreshChatgptToken(c, log),
   // Grok CLI shares xAI OAuth client + token endpoint (device-code tokens refresh the same way)
   "grok-cli": (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
   gcli: (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
@@ -200,6 +208,9 @@ const REFRESH_HANDLERS = {
   // the refresh POST rides the connection proxy like every other lane.
   qoder: (c, log) => refreshQoderDeviceToken(c, { log, proxyOptions: connectionProxyOptions(c), region: "intl" }),
   "qoder-cn": (c, log) => refreshQoderDeviceToken(c, { log, proxyOptions: connectionProxyOptions(c), region: "cn" }),
+  // Go and Zen share the OpenCode Console device grant + token pair.
+  "opencode-go": (c, log) => refreshOpencodeToken(c.refreshToken, log),
+  "opencode-zen": (c, log) => refreshOpencodeToken(c.refreshToken, log),
   vertex: vertexRefreshHandler,
   "vertex-partner": vertexRefreshHandler
 };

@@ -336,7 +336,7 @@ export function normalizeProxyUrl(proxyUrl) {
   }
 }
 
-function resolveConnectionProxy(targetUrl, proxyOptions) {
+export function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
   const enabled = proxyOptions?.enabled === true || proxyOptions?.connectionProxyEnabled === true;
   if (!enabled) return { url: null, bypassed: false };
 
@@ -621,7 +621,9 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
   // holds is exactly what the retry is trying to escape. Give the fresh variant its
   // own cache entry and the no-keep-alive TTL, mirroring the direct path's
   // getFreshRetryDispatcher — without this, forceFreshSocket is a no-op behind a
-  // proxy and the retry reuses the very connection that just died.
+  // proxy and the retry reuses the very connection that just died. The CA and the
+  // negotiated curve set are part of the key too, or a pinned endpoint's policy
+  // would be served to an unrelated host.
   const key = `${normalized}::${insecure ? "insecure" : "secure"}::${forceFreshSocket ? "fresh" : "pooled"}::ca=${tlsCacheKey(tlsCa)}::curve=${curveCacheKey(curve)}`;
   if (!proxyDispatchers.has(key)) {
     // Evict oldest entry if max size reached — and actually close it, or its
@@ -926,7 +928,7 @@ async function createBypassRequest(parsedUrl, realIP, options) {
  * back to proxyAwareFetch, otherwise the request leaves over the direct IP.
  */
 export function hasProxyEgress(targetUrl, proxyOptions = null) {
-  const connectionProxy = resolveConnectionProxy(targetUrl, proxyOptions);
+  const connectionProxy = resolveConnectionProxyUrl(targetUrl, proxyOptions);
   if (connectionProxy.bypassed) return false;
   if (normalizeString(proxyOptions?.vercelRelayUrl)) return true;
   if (connectionProxy.url) return true;
@@ -956,7 +958,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
 
   // Connection-level NO_PROXY is an explicit direct route. Resolve it before
   // relay/env handling so a bypass cannot accidentally leave through either.
-  const connectionProxy = resolveConnectionProxy(targetUrl, proxyOptions);
+  const connectionProxy = resolveConnectionProxyUrl(targetUrl, proxyOptions);
   const connectionProxyUrl = connectionProxy.url;
   const explicitDirect = connectionProxy.bypassed;
 
@@ -993,7 +995,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   // keep the undici path below.
   if (proxyUrl && options?.directFetch?.proxyCapable === true) {
     try {
-      const res = await options.directFetch(url, { ...options, proxyUrl }, proxyUrl);
+      const res = await options.directFetch(url, { ...options, proxyUrl, ...(forceFreshSocket ? { forceFreshSocket } : {}) }, proxyUrl);
       // Reported only after the adapter that holds the tunnel returned.
       const via = res?.headers?.get?.("x-9r-proxy-via");
       dbg("PROXY", `PROXY ROUTING VERIFIED | ${safeTargetHost(targetUrl)} | transport=adapter | proxy=${via || safeProxyHost(proxyUrl)} | status=${res?.status}`);

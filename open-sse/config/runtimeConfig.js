@@ -78,6 +78,9 @@ export const SEARXNG_URL = envUrl("SEARXNG_URL", "http://localhost:8888/search")
 // slow reasoning models aren't aborted mid-stream. Env: STREAM_STALL_TIMEOUT_MS.
 export const STREAM_STALL_TIMEOUT_MS = envMs("STREAM_STALL_TIMEOUT_MS", 360 * 1000);
 
+// Idle deadline for Responses SSE buffered into a non-streaming reply.
+export const RESPONSES_JSON_IDLE_TIMEOUT_MS = envMs("RESPONSES_JSON_IDLE_TIMEOUT_MS", 120 * 1000);
+
 // Time-to-first-token timeout (prompt prefill). Env: STREAM_FIRST_CHUNK_TIMEOUT_MS.
 export const STREAM_FIRST_CHUNK_TIMEOUT_MS = envMs("STREAM_FIRST_CHUNK_TIMEOUT_MS", 200 * 1000);
 
@@ -168,6 +171,9 @@ export const SSE_PEEK_BUFFER_LIMIT = envMs("SSE_PEEK_BUFFER_LIMIT", 256 * 1024);
 // below, and BaseExecutor's forceFreshSocket retry after a connect timeout or 502.
 // Residual cost on a silent-drop edge is one connect-timeout wait before that retry;
 // set UPSTREAM_KEEPALIVE_TIMEOUT_MS=4000 to get upstream's behaviour verbatim.
+// Idle TTL for the Claude Code TLS transport pool (api.anthropic.com). Env: CLAUDE_TLS_POOL_IDLE_TIMEOUT_MS.
+export const CLAUDE_TLS_POOL_IDLE_TIMEOUT_MS = envMs("CLAUDE_TLS_POOL_IDLE_TIMEOUT_MS", 90 * 1000);
+
 export function resolveKeepAliveTimeouts() {
   return {
     keepAliveTimeout: UPSTREAM_KEEPALIVE_TIMEOUT_MS,

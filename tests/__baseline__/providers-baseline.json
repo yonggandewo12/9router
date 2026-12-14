@@ -232,11 +232,11 @@
     "baseUrl": "https://chatgpt.com/backend-api/codex/responses",
     "format": "openai-responses",
     "forceStream": true,
-    "cliVersion": "0.167.1",
+    "cliVersion": "0.177.1",
     "headers": {
       "originator": "codex_cli_rs",
-      "User-Agent": "codex_cli_rs/0.167.1",
-      "version": "0.167.1"
+      "User-Agent": "codex_cli_rs/0.177.1",
+      "version": "0.177.1"
     },
     "usage": {
       "url": "https://chatgpt.com/backend-api/wham/usage",
@@ -787,6 +787,8 @@
       "url": "https://opencode.ai/inference/go/v1/usage"
     },
     "format": "openai",
+    "clientId": "opencode-cli",
+    "tokenUrl": "https://opencode.ai/console/auth/device/token",
     "transports": [
       {
         "format": "openai",
@@ -827,6 +829,8 @@
       "url": "https://opencode.ai/zen/v1/usage"
     },
     "format": "openai",
+    "clientId": "opencode-cli",
+    "tokenUrl": "https://opencode.ai/console/auth/device/token",
     "transports": [
       {
         "format": "openai",
@@ -1406,6 +1410,9 @@
       "header": "Authorization",
       "scheme": "bearer"
     },
+    "quirks": {
+      "reasoningAliasFields": true
+    },
     "timeoutMs": 180000,
     "retry": {
       "502": {
@@ -1536,6 +1543,68 @@
   },
   "xiaohuanxiong": {
     "baseUrl": "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions",
-    "format": "openai"
+    "format": "openai",
+    "headers": {
+      "User-Agent": "AsyncOpenAI/Python 2.8.0",
+      "X-Stainless-Lang": "python",
+      "X-Stainless-Package-Version": "2.8.0",
+      "X-Stainless-OS": "MacOS",
+      "X-Stainless-Arch": "arm64",
+      "X-Stainless-Runtime": "CPython",
+      "X-Stainless-Runtime-Version": "3.12.13",
+      "X-Stainless-Async": "async:asyncio",
+      "X-Stainless-Raw-Response": "true",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "1200.0",
+      "x-client-name": "@raccoon/office-desktop",
+      "x-client-version": "v1.3.1",
+      "x-client-platform": "desktop-macos-arm64",
+      "x-client-os-version": "27.2.1",
+      "x-client-channel": "official",
+      "Accept": "application/json",
+      "Accept-Encoding": "gzip, deflate",
+      "Connection": "keep-alive"
+    }
+  },
+  "google-ai-plan": {
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "format": "gemini",
+    "interactionsPath": "/interactions:createPerUserQuota",
+    "headers": {
+      "User-Agent": "opencode/2.5.1"
+    },
+    "usage": {
+      "quotaBaseUrl": "https://generativelanguage.googleapis.com/v1alpha/models"
+    },
+    "retry": {
+      "403": {
+        "attempts": 4
+      },
+      "502": {
+        "attempts": 2,
+        "delayMs": 2000
+      },
+      "503": {
+        "attempts": 2,
+        "delayMs": 2000
+      },
+      "504": {
+        "attempts": 2,
+        "delayMs": 2000
+      }
+    },
+    "clientId": "680186431664-n77kagmc2shlutibutg718vdv027dpl1.apps.googleusercontent.com",
+    "clientSecret": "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",
+    "tokenUrl": "https://oauth2.googleapis.com/token"
+  },
+  "chatgpt": {
+    "baseUrl": "https://api.openai.com/v1/responses",
+    "format": "openai-responses",
+    "forceStream": true,
+    "headers": {
+      "User-Agent": "9Router"
+    },
+    "clientId": "dynamic_agent_client",
+    "tokenUrl": "https://auth.openai.com/api/accounts/oauth/token"
   }
 }

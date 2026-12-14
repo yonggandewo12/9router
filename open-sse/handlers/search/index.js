@@ -111,11 +111,16 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
   log?.info?.("SEARCH", `${provider.id} | "${params.query.slice(0, 80)}" | type=${params.searchType}`);
 
   try {
+    // fetchImpl is the SSRF-guarded, TLS-policy-aware wrapper built above: it pins
+    // the DNS result, honours a configured proxy and trusts only the admin-set
+    // origin (self-hosted SearXNG on loopback stays reachable, client overrides do
+    // not get to aim the gateway at internal addresses).
     const resp = await fetchImpl(url, { ...init, headers: sanitizeHeaders(init.headers), signal: timeoutSignal });
     if (!resp.ok) {
       const errText = await readResponseTextLimited(resp);
-      log?.error?.("SEARCH", `${provider.id} ${resp.status}: ${errText.slice(0, 200)}`);
-      return { success: false, status: resp.status, error: `${provider.id} returned ${resp.status}: ${errText.slice(0, 200)}` };
+      const detail = (token ? errText.replaceAll(token, "[redacted]") : errText).slice(0, 200);
+      log?.error?.("SEARCH", `${provider.id} ${resp.status}: ${detail}`);
+      return { success: false, status: resp.status, error: `${provider.id} returned ${resp.status}: ${detail}` };
     }
     const data = await resp.json();
     const normalized = normalizeSearchResponse(provider.id, data, params.query, params.searchType);
@@ -148,8 +153,10 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
   } catch (err) {
     const isTimeout = err.name === "AbortError" || err.name === "TimeoutError";
     const status = isTimeout ? 504 : 502;
-    log?.error?.("SEARCH", `${provider.id} ${isTimeout ? "timeout" : "error"}: ${err.message}`);
-    return { success: false, status, error: `${provider.id} ${isTimeout ? "timeout" : "error"}: ${err.message}` };
+    const detail = token ? err.message.replaceAll(token, "[redacted]") : err.message;
+    const error = `${provider.id} ${isTimeout ? "timeout" : "error"}: ${detail}`;
+    log?.error?.("SEARCH", error);
+    return { success: false, status, error };
   }
 }
 

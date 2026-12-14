@@ -14,6 +14,7 @@ import { dbg } from "../utils/debugLog.js";
 import { readWithTimeout } from "../utils/streamRead.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
+import { readResponsesJsonChunk, ResponsesJsonIdleTimeoutError } from "../utils/responsesJsonIdleTimeout.js";
 import { RESPONSES_EVENT } from "../translator/schema/streamEvents.js";
 
 // SSE error patterns inside 200-OK bodies. Some retry same account first; capacity rotates accounts.
@@ -21,10 +22,19 @@ const CODEX_SSE_RETRY_PATTERNS = ["server_is_overloaded", "service_unavailable_e
 const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = ["selected model is at capacity", "model_at_capacity"];
 // Handshake events carry no generated output. Holding them keeps the downstream response
 // uncommitted so an overload rejection inside the 200 stream can fail over to another account.
+// Codex sends `response.metadata` (moderation metadata) between response.in_progress and an
+// in-stream server_is_overloaded error; treating it as output committed an empty 200.
 const CODEX_SSE_HANDSHAKE_EVENT_TYPES = new Set([
-  "response.created", "response.in_progress", "codex.rate_limits", "codex.response.metadata",
+  "response.created", "response.in_progress", "response.metadata", "codex.rate_limits", "codex.response.metadata",
 ]);
 const CODEX_SSE_BOOTSTRAP_MAX_EVENTS = 16;
+// While a request waits in Codex's queue it sends `: keep-alive` comments (about every 6s) and
+// `keepalive` data events. These heartbeats carry no output and do not count toward
+// CODEX_SSE_BOOTSTRAP_MAX_EVENTS: counting them released the stream after a ~79s wait, before the
+// overload arrived. The hold is bounded by time instead, kept below the 5-minute request timeout
+// some clients use. Past either limit the stream is released untouched.
+const CODEX_SSE_HEARTBEAT_EVENT_TYPES = new Set(["keepalive"]);
+const CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS = 4 * 60 * 1000;
 // Any of these events means the upstream is producing model output, so the peek can stop
 // scanning for an error envelope. Reasoning counts: a thinking turn can stream for seconds
 // before its first visible text, and buffering that whole phase only delays the client.
@@ -101,8 +111,7 @@ function stripStoredItemReferences(body, preserveLitePrefix = false) {
 function normalizeCodexTools(body) {
   if (!Array.isArray(body.tools)) return;
   const validNames = new Set();
-  // Codex's schema validator has no Unicode property escapes; a `pattern`
-  // carrying `\p{...}` 400s the whole request on every account (#3922).
+  // Unsupported schema constraints cause a 400 on every Codex account (#3922, #6040).
   const patternStats = { removed: 0 };
   body.tools = body.tools.filter((tool) => {
     if (!tool || typeof tool !== "object" || Array.isArray(tool)) return false;
@@ -143,7 +152,7 @@ function normalizeCodexTools(body) {
     return true;
   });
   if (patternStats.removed > 0) {
-    dbg("CODEX", `stripped ${patternStats.removed} unsupported tool schema pattern(s)`);
+    dbg("CODEX", `stripped ${patternStats.removed} unsupported tool schema constraint(s)`);
   }
   // Drop tool_choice if it references an unknown function name
   if (body.tool_choice && typeof body.tool_choice === "object" && !Array.isArray(body.tool_choice)) {
@@ -246,9 +255,9 @@ function codexOverloadPattern(errorBody) {
     || null;
 }
 
-// Classify a buffered frame: comment (no data yet), handshake (no generated output),
-// overload (rotate account), terminal (non-overload failure, forwarded in-stream),
-// or output (commit the stream).
+// Classify a buffered frame: comment (no data yet), heartbeat (queue keepalive event),
+// handshake (no generated output), overload (rotate account), terminal (non-overload failure,
+// forwarded in-stream), or output (commit the stream).
 function classifyCodexBootstrapFrame(frame) {
   const lines = frame.split("\n");
   const dataLines = lines.filter((line) => line.startsWith("data:"));
@@ -268,6 +277,7 @@ function classifyCodexBootstrapFrame(frame) {
     if (matched) return { kind: "overload", matched, message: extractSseErrorMessage(frame, matched) };
     return { kind: "terminal" };
   }
+  if (CODEX_SSE_HEARTBEAT_EVENT_TYPES.has(eventType)) return { kind: "heartbeat" };
   if (CODEX_SSE_HANDSHAKE_EVENT_TYPES.has(eventType)) return { kind: "handshake" };
   return { kind: "output" };
 }
@@ -387,20 +397,25 @@ export class CodexExecutor extends BaseExecutor {
     // Reuses 503 retry config — same semantic: upstream temporarily unavailable
     const retryConfig = { ...DEFAULT_RETRY_CONFIG, ...this.config.retry };
     const { attempts, delayMs } = resolveRetryEntry(retryConfig[503]);
-    // A single eligible account has nothing to fail over to: release the first event at once.
-    // With several accounts, hold the handshake to catch an in-stream overload before commit.
+    // The handshake is always held so an in-stream overload is seen before the stream commits.
+    // With several accounts it fails over at once. With one eligible account (often the last one
+    // left after the others failed over on the same overload) it is retried on that account below:
+    // forwarding it in-stream reached clients as an empty 200.
     const accountCount = args.credentials?.availableAccountCount;
-    const peekMode = accountCount != null && Number(accountCount) <= 1 ? "eager" : "bootstrap";
+    const singleAccount = accountCount != null && Number(accountCount) <= 1;
     let attempt = 0;
     while (true) {
       const result = await super.execute({ ...args, hookCtx });
       let peek;
       try {
-        peek = await this._peekSseTransientError(result.response, args.signal, peekMode);
+        peek = await this._peekSseTransientError(result.response, args.signal, args.clientRequestedStreaming === false);
       } catch (e) {
         if (e?.name === "AbortError") throw e;
         args.log?.warn?.("RETRY", `CODEX | SSE peek ${e?.message || "failed"}`);
         result.response = codexSseErrorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, e?.message || CODEX_MODEL_CAPACITY_MESSAGE);
+      }
+      if (peek.timeoutError) {
+        result.response = codexSseErrorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, peek.timeoutError.message);
         return result;
       }
       if (!peek.matched) {
@@ -414,7 +429,7 @@ export class CodexExecutor extends BaseExecutor {
         }
         return result;
       }
-      if (peek.startupOverload) {
+      if (peek.startupOverload && !singleAccount) {
         args.log?.warn?.("RETRY", `CODEX | SSE startup overload "${peek.message}" → account failover`);
         result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE);
         return result;
@@ -437,12 +452,14 @@ export class CodexExecutor extends BaseExecutor {
   }
 
   // Peek first N bytes of SSE body to detect upstream transient errors.
-  // Returns { matched, message, accountFallback, startupOverload, replacementBody }.
+  // Returns the peek result, or { timeoutError } if a buffered JSON request stalls.
   // Caller must use replacementBody when no error matched (original body has been read).
   // Throws on a stalled/cancelled peek: the abandoned read() stays pending, so the body
   // can no longer be re-locked safely — a late chunk would be handed to that orphan and
   // dropped. A completed read (network reset) is fine to re-assemble.
-  async _peekSseTransientError(response, signal, mode = "bootstrap") {
+  // buffersJson: a non-streaming request buffers the whole JSON body, which gets the
+  // idle-timeout reader instead of a bare read().
+  async _peekSseTransientError(response, signal = null, buffersJson = false) {
     if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody: null };
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -450,10 +467,10 @@ export class CodexExecutor extends BaseExecutor {
     const contentType = response.headers?.get?.("content-type") || "";
     // Codex always streams Responses SSE; only a JSON body (e.g. /responses/compact) skips bootstrap.
     const isSse = !contentType || contentType.includes("text/event-stream");
-    const bootstrap = mode !== "eager";
     const bootstrapState = { pending: "" };
     let text = "";
     let bufferedHandshakes = 0;
+    const holdStartedAt = Date.now();
     let matched = null;
     let message = null;
     let accountFallback = false;
@@ -463,7 +480,9 @@ export class CodexExecutor extends BaseExecutor {
         // This peek runs before pipeWithDisconnect arms its stall watchdog, so an
         // unbounded read() here is a request (and a socket) held open forever by an
         // upstream that answers with headers and then goes quiet.
-        const { done, value } = await readWithTimeout(reader, signal, STREAM_FIRST_CHUNK_TIMEOUT_MS, CODEX_PEEK_STALL_MESSAGE);
+        const { done, value } = await (isSse && buffersJson
+          ? readResponsesJsonChunk(reader)
+          : readWithTimeout(reader, signal, STREAM_FIRST_CHUNK_TIMEOUT_MS, CODEX_PEEK_STALL_MESSAGE));
         if (done) {
           if (isSse) {
             const tail = bootstrapState.pending + decoder.decode();
@@ -493,16 +512,14 @@ export class CodexExecutor extends BaseExecutor {
               release = true;
               break;
             }
-            if (!bootstrap) {
-              // Eager: commit at the first data-bearing event. Comments carry no data and
-              // keep the peek open, matching a client reading the stream directly.
-              if (classified.kind === "comment") continue;
-              release = true;
-              break;
-            }
-            if (classified.kind === "comment" || classified.kind === "handshake") {
-              // Bound the uncommitted window; past the limit the stream is released untouched.
-              if (++bufferedHandshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS) {
+            if (classified.kind === "comment" || classified.kind === "heartbeat" || classified.kind === "handshake") {
+              // Bound the uncommitted window; past either limit the stream is released untouched.
+              // Queue heartbeats only count against the time limit.
+              if (classified.kind === "handshake" && ++bufferedHandshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS) {
+                release = true;
+                break;
+              }
+              if (Date.now() - holdStartedAt > CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS) {
                 release = true;
                 break;
               }
@@ -533,6 +550,10 @@ export class CodexExecutor extends BaseExecutor {
       }
     } catch (e) {
       if (e?.message === CODEX_PEEK_STALL_MESSAGE || e?.name === "AbortError") throw e;
+      if (e instanceof ResponsesJsonIdleTimeoutError) {
+        reader.releaseLock();
+        return { timeoutError: e };
+      }
       dbg("CODEX", `peek read error: ${e.message}`);
     }
 
@@ -560,7 +581,7 @@ export class CodexExecutor extends BaseExecutor {
         } catch (e) { controller.error(e); }
       },
       cancel(reason) {
-        try { upstreamReader?.cancel(reason); } catch { /* noop */ }
+        return upstreamReader?.cancel(reason);
       },
     });
     return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody };
