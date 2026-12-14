@@ -1,3 +1,31 @@
+# v0.6.51 (2026-12-14)
+
+The account catalog swapped SenseNova 6.8 for `sn-sensenova-6-9-flash`. With no capability row for the new id, every combo containing it aggregated to the 200,000 default floor — `free-model-1M` advertised 200k.
+
+## Fixes
+
+### sn-sensenova-6-9-flash publishes its measured 1M window
+
+- **Measured 1,048,576**: through 9router the upstream accepted 1,048,575 prompt tokens and refused 1,048,576 (it counts `prompt_tokens - 2000`). The catalog's 1,000,000 is the usual rounding; the real ceiling matches the other 1M SenseNova/DeepSeek/GLM seats. (`open-sse/providers/capabilities.js`: `contextWindow 1048576`, `maxOutput 100000`, vision + reasoning)
+- **The live resolver can no longer re-publish 1,000,000**: `sn-sensenova-6-9-flash` joined `MEASURED_WINDOWS`. (`open-sse/services/xiaohuanxiongModels.js`)
+- **Registry seed added**: `sn-sensenova-6-9-flash` is in the static model list; without it the caps/registry drift guard fails with `xiaohuanxiong: sn-sensenova-6-9-flash`. 6.8 stays as a legacy seed for combos created before the catalog swap. (`open-sse/providers/registry/xiaohuanxiong.js`)
+- **End-to-end**: `/v1/models` now reports `context_length: 1048576` and `max_completion_tokens: 100000` for both `free-model-1M` and `xhx/sn-sensenova-6-9-flash` (was 200000).
+
+### Tests
+
+- `tests/unit/capabilities.test.js`: 6.9 joins the measured seats; the combo aggregate fixture still resolves 1,048,576.
+- `tests/unit/xiaohuanxiong-oauth.test.js`: the live resolver turns the catalog's 1,000,000 into the measured 1,048,576.
+- Suite: 614 files, 6,383 passed (14 expected fail, 96 skipped), 0 failed.
+- Mutation checks (each revert fails exactly one file): drop the caps row → 1, drop the measured override → 1, drop the registry row → 1, publish the unmeasured 1,000,000 → 1.
+
+### Notes
+
+- The 1,048,576 probe ran through 9router on 2026-12-14; this release re-verified the catalog shape and the published `/v1/models` numbers, not the probe itself.
+- Unknown catalog models still fall back to the 200k combo floor until a capability row exists; a live-catalog-aware combo aggregation would remove that class of bug but is not part of this fix.
+- Capability lookup overhead 0.085 µs/call; no hot-path change.
+
+---
+
 # v0.6.50 (2026-12-14)
 
 The 商汤小浣熊 LLM lane was presenting the desktop app's *renderer* fingerprint, but the app sends `/llm/v2/chat/completions` from its bundled Python agent (AsyncOpenAI 2.8.0) with a completely different identity. Captured the real lane end to end and aligned the relay; also stopped the stream ledger from billing a character-count estimate over the upstream's exact usage trailer.
