@@ -1,3 +1,43 @@
+# v0.6.52 (2026-12-15)
+
+Merged upstream `467e8ed7` (68 commits, their v0.6.1–v0.6.2): the ChatGPT plan (`cgt`) and Google AI Ultra plan (`gaip`) providers, Desearch, Codex GPT 6.3 Astra plus a queue hold that survives `keepalive` heartbeats, Cursor AgentService proxy tunnelling and IDE session import, Kiro reasoning-effort → thinking budget, MiniMax dual-catalog live discovery, per-key USD/token limits with expiry, an Ollama multi-byte stream fix, and the dashboard's liquid-glass restyle. 312 files changed upstream; 95 of them were also changed on this branch, and 47 needed hand resolution.
+
+## Features (from upstream)
+
+- **New providers**: `chatgpt` (`cgt`) for ChatGPT plans, `google-ai-plan` (`gaip`) serving Gemini from an AI Ultra allowance, and `desearch` as an API-key web-search lane.
+- **Codex**: GPT 6.3 Astra (`gpt-6.3-astra`, `gpt-6.3-astra[1m]`), identity bumped to 0.177.1, and queued requests stay failover-eligible for up to four minutes so a late overload no longer surfaces as an empty 200.
+- **API keys**: per-key usage limits (USD or tokens per day/week/month) plus optional expiry — `/v1` answers `401 key_expired`.
+- **Quota**: a 429 lock is released as soon as a usage read proves the limit reset (Codex and Claude), instead of waiting out the lock.
+
+## Fixes
+
+### Fork behaviour the merge would have silently dropped
+
+- **Cursor strict-proxy guard**: upstream's `strictAgentProxyUrl` returns a URL string, this fork's `resolveConnectionProxyUrl` returns `{ url, bypassed }`, so a strict proxy that resolved to *nothing* still looked resolvable and the HTTP/2 duplex opened a direct socket — the exact host-IP leak `#4333` exists to prevent. Unwrapped to `?.url || null`; the 6 policy tests and 12 transport tests are green again. (`open-sse/executors/cursor.js`)
+- **Stale-socket replay behind a proxy**: the replay was gated on `!proxyUrl`, which made `forceFreshSocket` a no-op through a CONNECT tunnel. It now also fires for a proxied request, but only for what cannot be double-billed (GET/HEAD/OPTIONS or an `Idempotency-Key` POST); a plain chat POST stays retried by `BaseExecutor`, which owns account locking. (`open-sse/utils/proxyFetch.js`)
+- **Responses idle timeout is routable**: a stalled buffered body now propagates out of the SSE→JSON converter so the caller answers 504 instead of a generic 502, and the failure ledger still records the partial usage. (`open-sse/transformer/streamToJsonConverter.js`, `open-sse/handlers/chatCore/sseToJsonHandler.js`)
+- **Gemini Live STT**: adopted upstream's transport (top-level `setupComplete`, `inputAudioTranscription` as a Setup field, AUDIO modality for non-transcribe seats, ffmpeg PCM decode) and re-applied this fork's cancellation contract — 499 for a pre-aborted call, an abort mid-read, and an abort with the socket open. 23 tests. (`open-sse/handlers/geminiLiveStt.js`)
+- **Antigravity onboarding** now runs when the account has no Cloud Code project (upstream's first-use 403 fix) and every onboard call is threaded through `proxyAwareFetch`, so a pooled egress policy still applies. (`src/lib/oauth/providers/antigravity.js`)
+- **Search keeps its redirect budget**: `maxRedirects` from the provider config is carried through the SSRF-guarded wrapper, so a key-bearing endpoint that answers 3xx is not followed to an arbitrary origin. (`open-sse/handlers/search/index.js`)
+- **MiniMax** keeps both contracts: upstream's dual-catalog resolver (OpenAI + Anthropic endpoints) and this fork's `<providerId>/<id>` config that the provider page's one-click import strips. (`src/app/api/providers/[id]/models/route.js`)
+- **CLI alias copy**: `chatgpt → cgt` and `google-ai-plan → gaip` added to `cli/src/cli/utils/modelSelector.js`, without which `9router-proxy connect` lists no models for those connections.
+- **Kept deliberately**: CI workflows (upstream touched none), the `9router-app`/`9router-proxy` names and 0.6.52 version line (not upstream's `9router` 0.6.2), the measured 60s/600s keep-alive pair, the v0.6.51 usage-trailer overwrite, and the v0.6.50 小浣熊 LLM fingerprint.
+
+### Tests
+
+- Suite on the merged tree: 621 files, **6,603 passed, 0 failed** (14 expected fail, 99 skipped).
+- Baselines regenerated from the merge and verified: 112 providers (**0 removed** vs v0.6.51, +`chatgpt`, +`google-ai-plan`), 156 alias tokens byte-for-byte, OAuth URLs byte-for-byte.
+- Golden URL/header snapshot: 176 entries — only the four new chatgpt/google-ai-plan ones were added, no drift on existing lanes.
+- Live smoke through `npm run dev` (20127) after the merge: `free-model-1M` still publishes `context_length: 1048576` / `max_completion_tokens: 100000`; a streaming `xhx/raccoon-090dd3` call returned 200 in 7.5 s and `usageHistory` recorded the upstream's exact `9/5` tokens.
+
+### Notes / not covered
+
+- Cursor AgentService proxy tunnelling, ChatGPT / Google AI Plan sign-in, Desearch and MiniMax live discovery are merged and unit-covered but were **not** exercised against real accounts in this session.
+- Gemini Live STT now uses upstream's WS path (`/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`); this fork's `/ws/api/v1beta/models/<model>:bidiGenerateContent` form and the goAway socket-rotation resume are gone — re-probe a live session before trusting the older shape again.
+- The upstream test that asserted a 4s proxy keep-alive cap now reads `resolveKeepAliveTimeouts()`, and the proxied-replay test sends an `Idempotency-Key`, both to match this fork's documented policy.
+
+---
+
 # v0.6.51 (2026-12-14)
 
 The account catalog swapped SenseNova 6.8 for `sn-sensenova-6-9-flash`. With no capability row for the new id, every combo containing it aggregated to the 200,000 default floor — `free-model-1M` advertised 200k.
