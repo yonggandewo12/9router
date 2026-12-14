@@ -832,13 +832,13 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
     }
 
     // Stale keep-alive recovery: a pooled socket died before returning headers. Replay
-    // once on the fresh-socket dispatcher instead of waiting out the connect timeout.
-    // A caller-supplied dispatcher is excluded: the image fetch pins a validated IP
-    // through it, and swapping in the shared agent would re-resolve DNS and could
-    // land on the private address that pinning exists to refuse.
+    // once on the fresh-socket dispatcher instead of waiting out the connect timeout —
+    // including through the proxy, where forceFreshSocket gets its own no-keep-alive
+    // tunnel for exactly this case. A caller-supplied dispatcher is excluded: the image
+    // fetch pins a validated IP through it, and swapping in the shared agent would
+    // re-resolve DNS and could land on the private address that pinning exists to refuse.
     if (
-      !proxyUrl
-      && !options.dispatcher
+      !options.dispatcher
       && !forceFreshSocket
       && !options.directFetch
       && !options.signal?.aborted

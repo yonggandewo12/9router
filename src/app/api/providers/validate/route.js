@@ -453,6 +453,8 @@ export async function POST(request) {
             signal: AbortSignal.timeout(8000),
           });
           applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
+          break;
+        }
         case "kimi": {
           const probe = createKimiApiKeyProbe(apiKey);
           const res = await fetch(probe.url, {

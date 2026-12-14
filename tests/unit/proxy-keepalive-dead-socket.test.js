@@ -277,9 +277,13 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
     await mod.proxyAwareFetch("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }, proxyOptions);
     await mod.proxyAwareFetch("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }, { ...proxyOptions, forceFreshSocket: true });
 
+    // This fork keeps the measured 60s/600s idle pair instead of upstream's 4s cap
+    // (see runtimeConfig.resolveKeepAliveTimeouts), so the expectation reads the
+    // same accessor the dispatcher does rather than a hardcoded number.
+    const { keepAliveTimeout, keepAliveMaxTimeout } = await import("../../open-sse/config/runtimeConfig.js").then(m => m.resolveKeepAliveTimeouts());
     expect(created).toHaveLength(2);
-    expect(created[0].keepAliveTimeout).toBe(4_000);
-    expect(created[0].keepAliveMaxTimeout).toBe(4_000);
+    expect(created[0].keepAliveTimeout).toBe(keepAliveTimeout);
+    expect(created[0].keepAliveMaxTimeout).toBe(keepAliveMaxTimeout);
     expect(created[1].keepAliveTimeout).toBe(1);
     expect(created[1].keepAliveMaxTimeout).toBe(1);
     expect(fetchMock.mock.calls[0][1].dispatcher).toBe(fetchMock.mock.calls[1][1].dispatcher);
@@ -300,9 +304,12 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
     const { proxyAwareFetch, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
     resetDirectDispatchersForTests();
 
+    // The transport only replays what cannot be double-billed: GET/HEAD/OPTIONS or a
+    // POST the caller marked idempotent. A plain chat POST is retried by BaseExecutor
+    // (which owns account locking), never silently re-sent here.
     const res = await proxyAwareFetch(
       "https://api.anthropic.com/v1/messages",
-      { method: "POST", body: "{}" },
+      { method: "POST", headers: { "Idempotency-Key": "probe-1" }, body: "{}" },
       { enabled: true, url: "http://127.0.0.1:8888", strictProxy: true }
     );
 

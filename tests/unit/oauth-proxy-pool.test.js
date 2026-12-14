@@ -8,10 +8,15 @@
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
-const proxyAwareFetch = vi.fn(async () => ({
+// Antigravity now onboards accounts that have no Cloud Code project (upstream's
+// first-use 403 fix): the mock settles that poll on the first attempt so the test
+// still asserts threading, not the retry schedule.
+const proxyAwareFetch = vi.fn(async (url) => ({
   ok: true,
   status: 200,
-  json: async () => ({}),
+  json: async () => (String(url).includes("onboardUser")
+    ? { done: true, response: { cloudaicompanionProject: { id: "proj-1" } } }
+    : {}),
   text: async () => "{}",
 }));
 

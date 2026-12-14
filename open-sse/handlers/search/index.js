@@ -115,7 +115,15 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
     // the DNS result, honours a configured proxy and trusts only the admin-set
     // origin (self-hosted SearXNG on loopback stays reachable, client overrides do
     // not get to aim the gateway at internal addresses).
-    const resp = await fetchImpl(url, { ...init, headers: sanitizeHeaders(init.headers), signal: timeoutSignal });
+    const resp = await fetchImpl(url, {
+      ...init,
+      headers: sanitizeHeaders(init.headers),
+      signal: timeoutSignal,
+      // The provider's own endpoint is admin-configured and may be internal
+      // (self-hosted SearXNG on loopback); its redirect budget is declared there,
+      // and every hop still goes through the SSRF guard.
+      maxRedirects: providerConfig.maxRedirects,
+    });
     if (!resp.ok) {
       const errText = await readResponseTextLimited(resp);
       const detail = (token ? errText.replaceAll(token, "[redacted]") : errText).slice(0, 200);
@@ -186,10 +194,16 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
     : configuredOrigin({ baseUrl: storedBaseUrl || providerConfig.baseUrl });
   const fetchImpl = async (target, init = {}) => {
     const requestSignal = signal && init.signal ? AbortSignal.any([signal, init.signal]) : signal || init.signal;
-    const requestInit = { ...init, signal: requestSignal };
+    // `maxRedirects` is ours (a fetch init field the guard consumes), not the
+    // transport's: a key-bearing search endpoint that answers 3xx must not be
+    // followed to an attacker-chosen origin.
+    const { maxRedirects, ...rest } = init || {};
+    const requestInit = { ...rest, signal: requestSignal };
+    const redirectBudget = Number.isFinite(maxRedirects) ? { maxRedirects } : {};
     if (needsProxyAwareFetch(proxyOptions)) {
       const { proxyAwareFetch } = await import("../../utils/proxyFetch.js");
       return fetchPublic(target, requestInit, {
+        ...redirectBudget,
         // The pinned transport outranks proxyAwareFetch's own TLS handling, so the
         // node's CA/skip-verify has to be handed to fetchPublic directly.
         tls: tlsPolicyFromProxyOptions(proxyOptions),
@@ -197,7 +211,7 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
         fetchImpl: (url, init) => proxyAwareFetch(url, init, proxyOptions),
       });
     }
-    return fetchPublic(target, requestInit, { tls: tlsPolicyFromProxyOptions(proxyOptions), trustedOrigins });
+    return fetchPublic(target, requestInit, { tls: tlsPolicyFromProxyOptions(proxyOptions), trustedOrigins, ...redirectBudget });
   };
 
   // 1. Sanitize query

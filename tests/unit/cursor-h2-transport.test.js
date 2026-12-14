@@ -124,7 +124,7 @@ describe("Cursor legacy HTTP/2 transport (makeHttp2Request)", () => {
 describe("Cursor AgentService HTTP/2 session (openAgentHttp2Stream)", () => {
   it("settles the head wait when the session is closed before any response", async () => {
     const executor = new CursorExecutor();
-    const session = executor.openAgentHttp2Stream(AGENT_URL, {}, null);
+    const session = await executor.openAgentHttp2Stream(AGENT_URL, {}, null);
     session.close();
 
     await expect(session.responseHeaders).rejects.toThrow(/stream closed/i);
@@ -134,7 +134,7 @@ describe("Cursor AgentService HTTP/2 session (openAgentHttp2Stream)", () => {
   it("settles the head wait when the caller aborts", async () => {
     const executor = new CursorExecutor();
     const controller = new AbortController();
-    const session = executor.openAgentHttp2Stream(AGENT_URL, {}, controller.signal);
+    const session = await executor.openAgentHttp2Stream(AGENT_URL, {}, controller.signal);
     controller.abort();
 
     await expect(session.responseHeaders).rejects.toThrow(/aborted/i);
@@ -143,14 +143,14 @@ describe("Cursor AgentService HTTP/2 session (openAgentHttp2Stream)", () => {
   it("gives up on a response head that never arrives", async () => {
     const executor = new CursorExecutor();
     executor.config = { ...executor.config, timeoutMs: 25 };
-    const session = executor.openAgentHttp2Stream(AGENT_URL, {}, null);
+    const session = await executor.openAgentHttp2Stream(AGENT_URL, {}, null);
 
     await expect(session.responseHeaders).rejects.toThrow(/no response head/i);
   });
 
   it("fails a mid-stream read when the socket drops without END_STREAM", async () => {
     const executor = new CursorExecutor();
-    const session = executor.openAgentHttp2Stream(AGENT_URL, {}, null);
+    const session = await executor.openAgentHttp2Stream(AGENT_URL, {}, null);
     const { req } = lastSession();
     req.emit("response", { ":status": 200 });
     await session.responseHeaders;
@@ -163,7 +163,7 @@ describe("Cursor AgentService HTTP/2 session (openAgentHttp2Stream)", () => {
 
   it("treats the close that follows a clean end as teardown, not an error", async () => {
     const executor = new CursorExecutor();
-    const session = executor.openAgentHttp2Stream(AGENT_URL, {}, null);
+    const session = await executor.openAgentHttp2Stream(AGENT_URL, {}, null);
     const { req } = lastSession();
     req.emit("response", { ":status": 200 });
     await session.responseHeaders;

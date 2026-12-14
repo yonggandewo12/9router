@@ -404,7 +404,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       console.error("[ChatCore] Responses API SSE→JSON failed:", err);
       if (err instanceof ResponsesJsonIdleTimeoutError) {
         saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status: HTTP_STATUS.GATEWAY_TIMEOUT, tokens: conversionUsage });
-        appendLog({ status: `FAILED ${HTTP_STATUS.GATEWAY_TIMEOUT}` });
+        log?.line?.(reqTag, "❌", `Responses stream stalled: ${err.message}`);
         return createErrorResult(HTTP_STATUS.GATEWAY_TIMEOUT, err.message);
       }
       saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status: HTTP_STATUS.BAD_GATEWAY, tokens: conversionUsage });

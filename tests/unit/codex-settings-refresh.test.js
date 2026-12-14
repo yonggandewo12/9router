@@ -23,8 +23,9 @@ describe("Codex settings refresh", () => {
   it("keeps an unmatched active URL in the custom endpoint slot", async () => {
     const selectorSource = await readSource("../../src/app/(dashboard)/dashboard/cli-tools/components/BaseUrlSelect.js");
 
-    expect(selectorSource).toContain("if (current) {");
-    expect(selectorSource).toContain("setCustomInput(current);");
-    expect(selectorSource).toContain("onChange(current);");
+    // The configured URL is adopted even when no preset matches it, and the label
+    // falls back to the raw value so the slot never renders empty.
+    expect(selectorSource).toContain("onChange(match ? match.url : desired)");
+    expect(selectorSource).toContain("selected?.label || value");
   });
 });

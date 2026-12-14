@@ -278,7 +278,9 @@ function strictAgentProxyUrl(proxyOptions, targetUrl) {
   if (proxyOptions?.strictProxy !== true) return null;
   if (proxyOptions?.vercelRelayUrl) return null;
   if (!proxyIntended(proxyOptions)) return null;
-  return resolveConnectionProxyUrl(targetUrl, { ...proxyOptions, enabled: true });
+  // This fork's resolver answers { url, bypassed }; only a non-empty url means the
+  // strict policy is actually satisfiable for this target.
+  return resolveConnectionProxyUrl(targetUrl, { ...proxyOptions, enabled: true })?.url || null;
 }
 
 const proxyIntentFailed = (proxyOptions, targetUrl) => {

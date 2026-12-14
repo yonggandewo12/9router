@@ -413,6 +413,7 @@ export class CodexExecutor extends BaseExecutor {
         if (e?.name === "AbortError") throw e;
         args.log?.warn?.("RETRY", `CODEX | SSE peek ${e?.message || "failed"}`);
         result.response = codexSseErrorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, e?.message || CODEX_MODEL_CAPACITY_MESSAGE);
+        return result;
       }
       if (peek.timeoutError) {
         result.response = codexSseErrorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, peek.timeoutError.message);

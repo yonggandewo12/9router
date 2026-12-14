@@ -4,7 +4,7 @@
  * Used when client requests non-streaming but provider forces streaming (e.g., Codex)
  */
 import { MAX_SSE_JSON_BYTES, parseSSEEvent, splitSSEEventBuffer } from "../utils/streamHelpers.js";
-import { readResponsesJsonChunk } from "../utils/responsesJsonIdleTimeout.js";
+import { readResponsesJsonChunk, ResponsesJsonIdleTimeoutError } from "../utils/responsesJsonIdleTimeout.js";
 
 const EMPTY_RESPONSE = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
 
@@ -84,6 +84,7 @@ export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_
   let buffer = "";
   let totalBytes = 0;
   let readError = null;
+  let idleError = null;
 
   const state = {
     responseId: "",
@@ -115,13 +116,22 @@ export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_
     buffer += decoder.decode();
     if (buffer.trim()) processSSEMessage(buffer, state);
   } catch (error) {
-    readError = { message: error?.message || "Failed to read Responses stream" };
+    if (error instanceof ResponsesJsonIdleTimeoutError) {
+      // A stalled buffered body is the upstream's failure to answer, not a bad
+      // conversion: let it reach the caller so it reports 504 (retryable/routable)
+      // instead of the generic 502 an unparseable body deserves.
+      idleError = error;
+    } else {
+      readError = { message: error?.message || "Failed to read Responses stream" };
+    }
   } finally {
     if (readError || state.status !== "in_progress") {
       try { await reader.cancel(readError || state.error); } catch { /* best effort */ }
     }
     reader.releaseLock();
   }
+
+  if (idleError) throw idleError;
 
   if (readError) {
     state.status = "failed";

@@ -1,4 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+// This fork routes every upstream call through proxyAwareFetch (the connection's
+// egress policy), so the globalThis.fetch spy below would never see the request.
+vi.mock("../../open-sse/utils/proxyFetch.js", async () => {
+  const actual = await vi.importActual("../../open-sse/utils/proxyFetch.js");
+  return { ...actual, proxyAwareFetch: (url, init, proxyOptions) => globalThis.fetch(url, init) };
+});
 import {
   resolveKiroModels,
   clearKiroModelCache,

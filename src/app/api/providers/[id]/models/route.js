@@ -399,6 +399,13 @@ export const PROVIDER_MODELS_CONFIG = {
     },
   },
   minimax: {
+    // Live-verified 2026-09-28: /v1/models only accepts `Authorization: Bearer`
+    // (x-api-key alone is 401 1004), and a CN key is rejected by api.minimax.io
+    // (401 2049) — the two regions keep separate catalogs. The plain OpenAI-shaped
+    // config below keeps the "<providerId>/<id>" import contract intact; the
+    // resolver wins at request time because it also reads the Anthropic endpoint,
+    // whose ids the OpenAI one hides.
+    ...createOpenAIModelsConfig("https://api.minimax.io/v1/models", "minimax"),
     customResolver: async (conn) => (await resolveMiniMaxModels(conn)) ?? {
       models: getStaticProviderModels("minimax"),
       warning: "MiniMax returned no live models; falling back to static catalog.",
@@ -443,10 +450,11 @@ export const PROVIDER_MODELS_CONFIG = {
   byteplus: createOpenAIModelsConfig("https://ark.ap-southeast.bytepluses.com/api/coding/v3/models"),
 
   // OpenAI-compatible API key providers
-  // Live-verified 2026-09-28: /v1/models only accepts `Authorization: Bearer`
-  // (x-api-key alone is 401 1004), and a CN key is rejected by api.minimax.io
-  // (401 2049) — the two regions keep separate catalogs.
-  minimax: createOpenAIModelsConfig("https://api.minimax.io/v1/models", "minimax"),
+  // `minimax` is served by the dual-catalog customResolver above (its Anthropic
+  // endpoint lists models the OpenAI one hides). Live-verified 2026-09-28:
+  // /v1/models only accepts `Authorization: Bearer` (x-api-key alone is 401 1004),
+  // and a CN key is rejected by api.minimax.io (401 2049) — the two regions keep
+  // separate catalogs.
   "minimax-cn": createOpenAIModelsConfig("https://api.minimaxi.com/v1/models", "minimax-cn"),
   deepseek: createOpenAIModelsConfig("https://api.deepseek.com/models"),
   groq: createOpenAIModelsConfig("https://api.groq.com/openai/v1/models"),

@@ -378,6 +378,7 @@ export const PROVIDER_CAPABILITIES = {
     "GLM-5.3": { reasoning: true, vision: false, contextWindow: 1000000, maxOutput: 4096 },
     "MiniMax-M3": { reasoning: true, vision: false, contextWindow: 200000, maxOutput: 4096 },
     "Qwen3.5-397B-A17B": { reasoning: true, vision: false, contextWindow: 100000, maxOutput: 4096 },
+  },
   minimax: {
     "MiniMax-M4": { tools: true, vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 262144 },
   },
