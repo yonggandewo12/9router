@@ -98,11 +98,12 @@ describe("xiaohuanxiong live model catalog", () => {
       json: async () => ({ code: 0, data: { categories: [{ type: "chat", models: [
         { model_name: "sn-sensenova-6-8-flash", params: { context_window: 256000 } },
         { model_name: "sn-glm-5-3-flash", params: { context_window: 1000000 } },
+        { model_name: "sn-sensenova-6-9-flash", params: { context_window: 1000000 } },
       ] }] } }),
     });
     vi.doMock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: fetchMock }));
     const result = await resolveXiaohuanxiongModels({ accessToken: "token" });
-    expect(result.models.map((m) => m.capabilities.contextWindow)).toEqual([1048576, 1048576]);
+    expect(result.models.map((m) => m.capabilities.contextWindow)).toEqual([1048576, 1048576, 1048576]);
   });
 
   it("normalizes the account catalog without hardcoding a payload shape", async () => {

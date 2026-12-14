@@ -66,6 +66,7 @@ export default {
     { id: "raccoon-405a1c", name: "Raccoon-Work-260817-B" },
     { id: "sn-sensenova-6-8-flash", name: "SenseNova-6.8-Flash" },
     { id: "sn-sensenova-6-8-flash-lite", name: "SenseNova-6.8-Flash-Lite" },
+    { id: "sn-sensenova-6-9-flash", name: "SenseNova-6.9-Flash" },
     { id: "sn-qwen4-max", name: "Qwen4-Max" },
     { id: "sn-minimax-m4", name: "MiniMax-M4" },
     { id: "sn-glm-5-3", name: "GLM-5.3" },

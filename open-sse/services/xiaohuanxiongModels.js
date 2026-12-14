@@ -11,14 +11,17 @@ function baseUrl() {
     .replace(/\/+$/, "");
 }
 
-// The account catalog rounds/understates these three windows. Measured on the
-// live lane 2026-12-11: deepseek's own error says "[1, 1048576]", glm and
-// sensenova accepted ~1.02M tokens with an end-of-prompt needle and refused
-// ~1.05M. Keep the catalog value for every other model.
+// The account catalog rounds/understates these windows. Measured on the live
+// lane 2026-12-11 (the 6.9 seat re-measured 2026-12-14): deepseek's own error
+// says "[1, 1048576]", glm and the SenseNova seats accepted ~1.02M tokens with
+// an end-of-prompt needle and refused ~1.05M. Keep the catalog value elsewhere.
 const MEASURED_WINDOWS = {
   "sn-deepseek-v4-1-flash-1017": 1048576,
   "sn-glm-5-3-flash": 1048576,
   "sn-sensenova-6-8-flash": 1048576,
+  // Re-measured 2026-12-14 through 9router: the upstream accepted 1,048,575
+  // prompt tokens and refused 1,048,576 (counted as prompt_tokens - 2000).
+  "sn-sensenova-6-9-flash": 1048576,
 };
 
 function flatten(raw) {

@@ -466,6 +466,8 @@ export const PROVIDER_CAPABILITIES = {
     "raccoon-405a1c": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
     "sn-sensenova-6-8-flash": { vision: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 64000 },
     "sn-sensenova-6-8-flash-lite": { vision: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 64000 },
+    // Measured 2026-12-14 through 9router: 1,048,575 accepted, 1,048,576 refused.
+    "sn-sensenova-6-9-flash": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
     "sn-qwen4-max": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },
     "sn-minimax-m4": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 262144 },
     "sn-glm-5-3": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 100000 },

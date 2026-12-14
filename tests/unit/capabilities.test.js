@@ -468,7 +468,9 @@ describe("xiaohuanxiong catalog models are not published at the 200k floor", () 
     // Measured 2026-12-11 through the live browser-auth lane: deepseek refused
     // above 1,048,576 with the upstream's own range error; glm and sensenova
     // accepted ~1.02M tokens with an end-of-prompt needle and refused ~1.05M.
-    for (const id of ["sn-deepseek-v4-1-flash-1017", "sn-glm-5-3-flash", "sn-sensenova-6-8-flash"]) {
+    // sn-sensenova-6-9-flash re-measured 2026-12-14 through 9router: 1,048,575
+    // accepted, 1,048,576 refused (upstream counts `prompt_tokens - 2000`).
+    for (const id of ["sn-deepseek-v4-1-flash-1017", "sn-glm-5-3-flash", "sn-sensenova-6-8-flash", "sn-sensenova-6-9-flash"]) {
       const caps = getCapabilitiesForModel("xiaohuanxiong", id);
       expect(caps.contextWindow, id).toBe(1048576);
       expect(caps.reasoning || caps.vision, id).toBe(true);
