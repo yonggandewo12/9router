@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { getSettings, validateApiKey } from "@/lib/localDb";
+import { getSettings, validateApiKey, getApiKeyByKey } from "@/lib/localDb";
+import { isKeyExpired } from "@/shared/utils/keyLimits";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { verifyDashboardAuthToken } from "@/lib/auth/dashboardSession";
 import { hasTrustedPeerHeaders } from "@/lib/auth/trustedPeer";
@@ -170,6 +171,21 @@ async function hasValidApiKey(request) {
   return await validateApiKey(apiKey);
 }
 
+// validateApiKey reports an expired key as simply invalid. Remote /v1 callers get
+// the typed 401 key_expired body here (local requests reach the handler, which
+// answers the same way) so the reason is diagnosable.
+async function expiredKeyResponse(request) {
+  const apiKey = extractApiKey(request);
+  if (!apiKey) return null;
+  const record = await getApiKeyByKey(apiKey).catch(() => null);
+  if (!record || !isKeyExpired(record)) return null;
+  const name = record.name || record.id;
+  return NextResponse.json({
+    type: "error",
+    error: { type: "authentication_error", code: "key_expired", message: `API key "${name}" expired at ${record.expiresAt}.` },
+  }, { status: 401, headers: { "x-should-retry": "false", "Access-Control-Allow-Origin": "*" } });
+}
+
 async function canAccessPublicLlmApi(request) {
   if (isLocalRequest(request)) return true;
   if (await hasValidCliToken(request)) return true;
@@ -239,6 +255,8 @@ export async function proxy(request) {
 
   if (isPublicLlmApi(pathname)) {
     if (await canAccessPublicLlmApi(request)) return NextResponse.next();
+    const expired = await expiredKeyResponse(request);
+    if (expired) return expired;
     return NextResponse.json({ error: "API key required for remote API access" }, { status: 401 });
   }
 

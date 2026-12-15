@@ -237,6 +237,10 @@ function getSafeGeminiNativeErrorText(error) {
 }
 
 async function forwardGeminiNativeRequest(request, body, model, action) {
+  // Limits/expiry before validateGeminiNativeClientKey(), which reports an expired
+  // key as plainly invalid and hides the typed 401 key_expired / 429 quota body.
+  const keyAccess = await getKeyAccessContext(request);
+  if (keyAccess?.denied) return keyAccess.denied;
   const authError = await validateGeminiNativeClientKey(request);
   if (authError) return authError;
 
@@ -247,7 +251,7 @@ async function forwardGeminiNativeRequest(request, body, model, action) {
 
   // Per-key access control: this path calls Gemini directly (not via handleChat),
   // so restricted keys are checked here, before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), model, "gemini", modelId);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, model, "gemini", modelId);
   if (keyAccessDenied) return keyAccessDenied;
   const excludeConnectionIds = new Set();
   const bodyText = JSON.stringify(body);

@@ -212,4 +212,20 @@ describe("CursorExecutor auto model resolution", () => {
     expect(Buffer.from(requested.get(1)[0].value).toString()).toBe("gpt-5.2");
     expect(resolveCursorModels).not.toHaveBeenCalled();
   });
+
+  it("hands the connection proxy to the live catalog behind auto models", async () => {
+    resolveCursorModels.mockResolvedValue({ models: [{ id: "claude-4.6-opus", defaultOn: true, supportsAgent: true }] });
+    const executor = new CursorExecutor();
+    stubAgentSession(executor, []);
+    const proxyOptions = { strictProxy: true, enabled: true, url: "http://127.0.0.1:9" };
+    await executor.executeAgent({
+      model: "auto",
+      body: { messages: [{ role: "user", content: "hi" }] },
+      stream: true,
+      credentials,
+      proxyOptions,
+    });
+
+    expect(resolveCursorModels).toHaveBeenCalledWith(credentials, expect.objectContaining({ proxyOptions }));
+  });
 });

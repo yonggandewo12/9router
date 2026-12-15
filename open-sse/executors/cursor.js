@@ -834,7 +834,9 @@ export class CursorExecutor extends BaseExecutor {
     // account's default agent-capable model from the live catalog before Run.
     let runModel = model;
     if (model === "default" || model === "auto") {
-      const catalog = await resolveCursorModels(credentials, { signal, log });
+      // The catalog is direct HTTP/2: hand it the connection proxy so a strict
+      // policy fails closed instead of opening a socket from the host IP.
+      const catalog = await resolveCursorModels(credentials, { signal, log, proxyOptions });
       const selection = resolveAutoModelSelection(catalog?.models);
       if (selection) {
         log?.info?.("CURSOR", `auto model resolved: ${model} → ${selection.modelId} (${selection.matchedBy})`);
@@ -1224,6 +1226,13 @@ export class CursorExecutor extends BaseExecutor {
       try {
         return await this.executeAgent({ model, body, stream, credentials, signal, log, proxyOptions });
       } catch (error) {
+        // A client that hung up is a cancellation, not an upstream failure: chatCore
+        // maps a thrown AbortError to 499 without locking or cooling the account.
+        if (signal?.aborted || error?.name === "AbortError") {
+          const abortError = new Error(error?.message || "Request aborted");
+          abortError.name = "AbortError";
+          throw abortError;
+        }
         return {
           response: new Response(JSON.stringify({
             error: { message: error.message, type: "connection_error", code: "" },
@@ -1265,6 +1274,13 @@ export class CursorExecutor extends BaseExecutor {
 
       return { response: transformedResponse, url, headers, transformedBody: body };
     } catch (error) {
+      // Same contract as the AgentService branch: a cancelled client must surface
+      // as AbortError (499), not a 500 that locks the account.
+      if (signal?.aborted || error?.name === "AbortError") {
+        const abortError = new Error(error?.message || "Request aborted");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
       const errorResponse = new Response(JSON.stringify({
         error: {
           message: error.message,

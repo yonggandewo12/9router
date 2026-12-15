@@ -401,7 +401,18 @@ export function extractApiKey(request) {
     return xApiKey;
   }
 
-  return null;
+  // Gemini-style transports (x-goog-api-key / ?key=) are accepted by the middleware
+  // and the per-key gate; read them here too so usage is attributed to the key and
+  // its limits keep counting.
+  const googleApiKey = request.headers.get("x-goog-api-key");
+  if (googleApiKey) {
+    return googleApiKey;
+  }
+  try {
+    return new URL(request.url).searchParams.get("key") || null;
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -55,6 +55,11 @@ export async function handleEmbeddings(request) {
     log.debug("AUTH", "No API key provided (local mode)");
   }
 
+  // Limits/expiry are answered before validateApiKey(), which reports an expired
+  // key as plainly invalid; the key still needs the typed 401/429 body.
+  const keyAccess = await getKeyAccessContext(request);
+  if (keyAccess?.denied) return keyAccess.denied;
+
   // Enforce API key if enabled in settings
   const settings = await getSettings();
   if (settings.requireApiKey) {
@@ -88,7 +93,7 @@ export async function handleEmbeddings(request) {
   const { provider, model } = modelInfo;
 
   // Per-key access control: checked before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), modelStr, provider, model);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
 
   if (modelStr !== `${provider}/${model}`) {

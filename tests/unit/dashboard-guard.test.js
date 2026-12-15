@@ -5,9 +5,11 @@ const mocks = vi.hoisted(() => ({
   jsonResponse: vi.fn((body, init) => ({
     status: init?.status || 200,
     body,
+    headers: init?.headers || {},
   })),
   getSettings: vi.fn(),
   validateApiKey: vi.fn(),
+  getApiKeyByKey: vi.fn(),
   getConsistentMachineId: vi.fn(),
   verifyDashboardAuthToken: vi.fn(),
 }));
@@ -23,6 +25,7 @@ vi.mock("next/server", () => ({
 vi.mock("@/lib/localDb", () => ({
   getSettings: mocks.getSettings,
   validateApiKey: mocks.validateApiKey,
+  getApiKeyByKey: mocks.getApiKeyByKey,
 }));
 
 vi.mock("@/shared/utils/machineId", () => ({
@@ -59,6 +62,7 @@ describe("dashboard guard public LLM API access", () => {
     process.env.NINEROUTER_PEER_TOKEN = PEER_TOKEN;
     mocks.getSettings.mockResolvedValue({ requireLogin: true });
     mocks.validateApiKey.mockResolvedValue(false);
+    mocks.getApiKeyByKey.mockResolvedValue(null);
     mocks.getConsistentMachineId.mockResolvedValue("cli-token");
     mocks.verifyDashboardAuthToken.mockResolvedValue(false);
   });
@@ -92,6 +96,32 @@ describe("dashboard guard public LLM API access", () => {
 
   it("rejects remote rewritten public LLM API without API key", async () => {
     const response = await proxy(request("/api/v1/chat/completions", { host: "router.example.com" }));
+
+    expect(response.status).toBe(401);
+    expect(response.body.error).toBe("API key required for remote API access");
+  });
+
+  it("answers remote callers with the typed key_expired 401 for an expired key", async () => {
+    mocks.getApiKeyByKey.mockResolvedValue({ id: "k1", name: "old-key", expiresAt: "2020-01-01T00:00:00.000Z" });
+    const response = await proxy(request("/v1/chat/completions", {
+      host: "router.example.com",
+      Authorization: "Bearer sk-expired",
+    }));
+
+    expect(response.status).toBe(401);
+    expect(response.body).toMatchObject({
+      type: "error",
+      error: { type: "authentication_error", code: "key_expired" },
+    });
+    expect(response.headers).toMatchObject({ "x-should-retry": "false" });
+  });
+
+  it("keeps the generic 401 for an unknown or non-expired inactive key", async () => {
+    mocks.getApiKeyByKey.mockResolvedValue({ id: "k2", name: "paused", expiresAt: null });
+    const response = await proxy(request("/v1/chat/completions", {
+      host: "router.example.com",
+      Authorization: "Bearer sk-paused",
+    }));
 
     expect(response.status).toBe(401);
     expect(response.body.error).toBe("API key required for remote API access");
@@ -222,6 +252,7 @@ describe("dashboard guard local-only access", () => {
     process.env.NINEROUTER_PEER_TOKEN = PEER_TOKEN;
     mocks.getSettings.mockResolvedValue({ requireLogin: true });
     mocks.validateApiKey.mockResolvedValue(false);
+    mocks.getApiKeyByKey.mockResolvedValue(null);
     mocks.getConsistentMachineId.mockResolvedValue("cli-token");
     mocks.verifyDashboardAuthToken.mockResolvedValue(false);
   });
@@ -293,6 +324,7 @@ describe("dashboard guard host-credential import routes", () => {
     process.env.NINEROUTER_PEER_TOKEN = PEER_TOKEN;
     mocks.getSettings.mockResolvedValue({ requireLogin: true });
     mocks.validateApiKey.mockResolvedValue(false);
+    mocks.getApiKeyByKey.mockResolvedValue(null);
     mocks.getConsistentMachineId.mockResolvedValue("cli-token");
     mocks.verifyDashboardAuthToken.mockResolvedValue(false);
   });

@@ -175,8 +175,8 @@ const REFRESH_HANDLERS = {
   kiro: (c, log) => refreshKiroToken(c.refreshToken, c.providerSpecificData, log, connectionProxyOptions(c)),
   xai: (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
   // DPoP-bound grant: the proof key lives in providerSpecificData.dpopJwk
-  "google-ai-plan": (c, log) => refreshGoogleAiPlanToken(c, log),
-  chatgpt: (c, log) => refreshChatgptToken(c, log),
+  "google-ai-plan": (c, log) => refreshGoogleAiPlanToken(c, log, connectionProxyOptions(c)),
+  chatgpt: (c, log) => refreshChatgptToken(c, log, connectionProxyOptions(c)),
   // Grok CLI shares xAI OAuth client + token endpoint (device-code tokens refresh the same way)
   "grok-cli": (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
   gcli: (c, log) => refreshXaiToken(c.refreshToken, log, connectionProxyOptions(c)),
@@ -209,8 +209,8 @@ const REFRESH_HANDLERS = {
   qoder: (c, log) => refreshQoderDeviceToken(c, { log, proxyOptions: connectionProxyOptions(c), region: "intl" }),
   "qoder-cn": (c, log) => refreshQoderDeviceToken(c, { log, proxyOptions: connectionProxyOptions(c), region: "cn" }),
   // Go and Zen share the OpenCode Console device grant + token pair.
-  "opencode-go": (c, log) => refreshOpencodeToken(c.refreshToken, log),
-  "opencode-zen": (c, log) => refreshOpencodeToken(c.refreshToken, log),
+  "opencode-go": (c, log) => refreshOpencodeToken(c.refreshToken, log, connectionProxyOptions(c)),
+  "opencode-zen": (c, log) => refreshOpencodeToken(c.refreshToken, log, connectionProxyOptions(c)),
   vertex: vertexRefreshHandler,
   "vertex-partner": vertexRefreshHandler
 };

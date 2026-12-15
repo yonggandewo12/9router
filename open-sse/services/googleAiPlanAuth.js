@@ -1,13 +1,13 @@
 // Google AI plan (per-user quota) token endpoint client: every code exchange and
 // refresh carries a DPoP proof signed by the key the grant is bound to.
 import { PROVIDERS } from "../config/providers.js";
+import { fetchTokenRefresh } from "./tokenRefresh/request.js";
 import { dedupRefresh } from "./tokenRefresh/dedup.js";
 import { isDpopPrivateJwk, randomJti, sha256Base64Url, signDpopProof } from "../utils/dpop.js";
 
 export const GOOGLE_AI_PLAN_PROVIDER = "google-ai-plan";
 // Token endpoint refusals that end the grant; any other failure keeps it
 const DEAD_GRANT_CODES = new Set(["invalid_grant", "unauthorized_client"]);
-const TOKEN_REQUEST_TIMEOUT_MS = 30_000;
 
 // Offset (s) from Google's clock, learned from a refused proof's Date header
 let clockOffsetS = 0;
@@ -21,9 +21,11 @@ function clientConfig() {
   return { clientId: cfg.clientId, clientSecret: cfg.clientSecret, tokenUrl: cfg.tokenUrl };
 }
 
-async function postToken(form, proof) {
+async function postToken(form, proof, proxyOptions = null) {
   const { clientId, clientSecret, tokenUrl } = clientConfig();
-  const response = await fetch(tokenUrl, {
+  // The token POST must leave by the connection's egress: a strict-proxy plan
+  // account cannot mint its token over the host IP.
+  const response = await fetchTokenRefresh(tokenUrl, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
@@ -31,9 +33,8 @@ async function postToken(form, proof) {
       DPoP: proof,
     },
     body: new URLSearchParams({ ...form, client_id: clientId, client_secret: clientSecret }),
-    signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
     redirect: "error",
-  });
+  }, proxyOptions);
   const text = await response.text().catch(() => "");
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { json = null; }
@@ -58,7 +59,7 @@ function isValidTokenResponse(json) {
  * Exchange an authorization code. The proof's jti is the code's SHA-256 (a random
  * one burns the code) and carries no nonce; a single-use code is never retried.
  */
-export async function exchangeGoogleAiPlanCode({ code, codeVerifier, redirectUri, key }) {
+export async function exchangeGoogleAiPlanCode({ code, codeVerifier, redirectUri, key, proxyOptions = null }) {
   const proof = await signDpopProof({
     key,
     url: clientConfig().tokenUrl,
@@ -70,7 +71,7 @@ export async function exchangeGoogleAiPlanCode({ code, codeVerifier, redirectUri
     code,
     code_verifier: codeVerifier,
     redirect_uri: redirectUri,
-  }, proof);
+  }, proof, proxyOptions);
   if (!result.ok || !isValidTokenResponse(result.json)) {
     throw new Error(`Google sign-in failed (${result.status} ${result.errorDescription || result.error || "invalid token response"})`);
   }
@@ -82,7 +83,7 @@ export async function exchangeGoogleAiPlanCode({ code, codeVerifier, redirectUri
  * (fresh nonce) and once on a clock-skew `invalid_dpop_proof` (Google's Date header).
  * Returns { accessToken, refreshToken, expiresIn, providerSpecificData } | { error } | null.
  */
-export async function refreshGoogleAiPlanToken(credentials, log) {
+export async function refreshGoogleAiPlanToken(credentials, log, proxyOptions = null) {
   const refreshToken = credentials?.refreshToken;
   if (!refreshToken) return null;
   const psd = credentials.providerSpecificData || {};
@@ -98,7 +99,7 @@ export async function refreshGoogleAiPlanToken(credentials, log) {
     try {
       while (true) {
         const proof = await signDpopProof({ key: psd.dpopJwk, url: clientConfig().tokenUrl, jti: randomJti(), iat: nowS(), nonce });
-        const result = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken }, proof);
+        const result = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken }, proof, proxyOptions);
         const nextNonce = result.nonce || nonce;
 
         if (result.ok && isValidTokenResponse(result.json)) {

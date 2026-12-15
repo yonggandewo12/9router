@@ -216,6 +216,7 @@ export async function enforceKeyAccessProvider(ctx, requested, comboModels) {
  */
 export async function enforceKeyAccessVideoPoll(ctx, provider) {
   if (!ctx) return null;
+  if (ctx.denied) return ctx.denied;
   const sets = await getAllowSets(ctx);
   const p = lower(provider || "");
   return sets.providers.has(p) || sets.modelProviders.has(p)

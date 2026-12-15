@@ -80,10 +80,12 @@ const googleAiPlan = {
     }
     return `${config.authorizeUrl}?${params.toString()}`;
   },
-  exchangeToken: async (config, code, redirectUri, codeVerifier, state) => {
-    // One device key per sign-in: Google binds the refresh token to it
+  exchangeToken: async (config, code, redirectUri, codeVerifier, state, meta = {}) => {
+    // A connection-level proxy also has to carry the code exchange and the
+    // sign-in check, not only later inference traffic.
+    const proxyOptions = meta?.proxyOptions || null;
     const key = await generateDpopKey();
-    const tokens = await exchangeGoogleAiPlanCode({ code, codeVerifier, redirectUri, key });
+    const tokens = await exchangeGoogleAiPlanCode({ code, codeVerifier, redirectUri, key, proxyOptions });
 
     if (!tokens.id_token) throw new Error("Google didn't return the expected tokens. Sign in again.");
     // Legacy attempts (process restarted between authorize and exchange) fall back
@@ -105,7 +107,7 @@ const googleAiPlan = {
     const refreshed = await refreshGoogleAiPlanToken({
       refreshToken: tokens.refresh_token,
       providerSpecificData: { dpopJwk: key },
-    });
+    }, null, proxyOptions);
     if (!refreshed?.accessToken) throw new Error("Google sign-in check failed (token refresh). Sign in again.");
 
     return {

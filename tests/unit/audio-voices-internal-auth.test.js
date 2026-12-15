@@ -8,6 +8,7 @@ vi.mock("open-sse/handlers/ttsCore.js", () => ({
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => ({ requireLogin: true }),
   validateApiKey: async (key) => key === "valid-router-key",
+  getApiKeyByKey: async () => null,
 }));
 vi.mock("@/shared/utils/machineId", () => ({ getConsistentMachineId: async () => "internal-cli-key" }));
 vi.mock("@/lib/auth/dashboardSession", () => ({ verifyDashboardAuthToken: async () => false }));

@@ -45,6 +45,11 @@ export async function handleSystemone(request) {
     log.debug("AUTH", "No API key provided (local mode)");
   }
 
+  // Limits/expiry before validateApiKey(), which would report an expired key as
+  // plainly invalid and hide the typed 401 key_expired / 429 quota_exceeded body.
+  const keyAccess = await getKeyAccessContext(request);
+  if (keyAccess?.denied) return keyAccess.denied;
+
   // Enforce API key if enabled in settings
   const settings = await getSettings();
   if (settings.requireApiKey) {
@@ -96,7 +101,7 @@ export async function handleSystemone(request) {
   }
 
   // Per-key access control: checked before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), modelStr, provider, model);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
 
   if (modelStr !== `${provider}/${model}`) {

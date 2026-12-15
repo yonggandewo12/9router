@@ -805,12 +805,12 @@ export async function refreshMiniMaxCodeToken(provider, refreshToken, log, proxy
 
 // OpenCode Console device grant — shared refresh for OpenCode Go and Zen.
 // The console rotates both tokens; a rejected refresh means the sign-in is gone.
-export async function refreshOpencodeToken(refreshToken, log) {
+export async function refreshOpencodeToken(refreshToken, log, proxyOptions = null) {
   const tokenUrl = PROVIDER_OAUTH["opencode-go"]?.tokenUrl;
   if (!tokenUrl || !refreshToken) return null;
   return dedupRefresh("opencode-console", refreshToken, async () => {
     try {
-      const response = await fetch(tokenUrl, {
+      const response = await fetchTokenRefresh(tokenUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -822,8 +822,7 @@ export async function refreshOpencodeToken(refreshToken, log) {
           refresh_token: refreshToken,
           client_id: PROVIDER_OAUTH["opencode-go"]?.clientId,
         }),
-        signal: AbortSignal.timeout(30000),
-      });
+      }, proxyOptions);
       const data = await response.json().catch(() => null);
       if (!response.ok || data?.error) {
         if (response.status === 400 && data?.error === "invalid_grant") {
@@ -998,7 +997,7 @@ function chatgptEarliestRefreshMs(value) {
   return 0;
 }
 
-export async function refreshChatgptToken(credentials, log) {
+export async function refreshChatgptToken(credentials, log, proxyOptions = null) {
   const clientId = credentials?.providerSpecificData?.clientId;
   if (typeof clientId !== "string" || !clientId.startsWith("oaiapp_") || !credentials?.refreshToken) {
     log?.warn?.("TOKEN_REFRESH", "ChatGPT refresh needs the issued client id; re-login required");
@@ -1021,10 +1020,9 @@ export async function refreshChatgptToken(credentials, log) {
 
   try {
     const { CHATGPT_RESOURCE, CHATGPT_TOKEN_URL } = await import("../../config/chatgpt.js");
-    const response = await fetch(CHATGPT_TOKEN_URL, {
+    const response = await fetchTokenRefresh(CHATGPT_TOKEN_URL, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(30_000),
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: new URLSearchParams({
         grant_type: "refresh_token",
@@ -1032,7 +1030,7 @@ export async function refreshChatgptToken(credentials, log) {
         refresh_token: credentials.refreshToken,
         resource: CHATGPT_RESOURCE,
       }),
-    });
+    }, proxyOptions);
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       const code = typeof body?.error === "string" ? body.error : body?.error?.code;

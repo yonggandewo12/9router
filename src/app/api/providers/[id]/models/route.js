@@ -406,9 +406,14 @@ export const PROVIDER_MODELS_CONFIG = {
     // resolver wins at request time because it also reads the Anthropic endpoint,
     // whose ids the OpenAI one hides.
     ...createOpenAIModelsConfig("https://api.minimax.io/v1/models", "minimax"),
-    customResolver: async (conn) => (await resolveMiniMaxModels(conn)) ?? {
-      models: getStaticProviderModels("minimax"),
-      warning: "MiniMax returned no live models; falling back to static catalog.",
+    customResolver: async (conn) => {
+      const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
+      const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+      const fetchImpl = (url, init) => proxyAwareFetch(url, init, proxyOptions);
+      return (await resolveMiniMaxModels(conn, fetchImpl)) ?? {
+        models: getStaticProviderModels("minimax"),
+        warning: "MiniMax returned no live models; falling back to static catalog.",
+      };
     },
   },
   anthropic: {

@@ -630,8 +630,8 @@ export class GoogleAiPlanExecutor extends BaseExecutor {
     return PERMISSION_PROPAGATION_DELAYS_MS[attempt - 1] ?? false;
   }
 
-  async refreshCredentials(credentials, log) {
-    const result = await refreshGoogleAiPlanToken(credentials, log);
+  async refreshCredentials(credentials, log, proxyOptions = null) {
+    const result = await refreshGoogleAiPlanToken(credentials, log, proxyOptions);
     if (!result?.accessToken) return result;
     // Keep the DPoP key on the in-memory credentials after Object.assign
     return { ...result, providerSpecificData: { ...(credentials.providerSpecificData || {}), ...result.providerSpecificData } };

@@ -71,7 +71,7 @@ function processSSEMessage(msg, state) {
  * @param {{maxBytes?: number}} [options]
  * @returns {Promise<Object>} Final JSON response in Responses API format
  */
-export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_JSON_BYTES } = {}) {
+export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_JSON_BYTES, signal = null } = {}) {
   if (!stream || typeof stream.getReader !== "function") {
     return {
       id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000),
@@ -85,6 +85,7 @@ export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_
   let totalBytes = 0;
   let readError = null;
   let idleError = null;
+  let abortError = null;
 
   const state = {
     responseId: "",
@@ -99,7 +100,7 @@ export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_
 
   try {
     while (true) {
-      const { done, value } = await readResponsesJsonChunk(reader);
+      const { done, value } = await readResponsesJsonChunk(reader, signal);
       if (done) break;
       totalBytes += value?.byteLength || 0;
       if (totalBytes > maxBytes) {
@@ -121,6 +122,10 @@ export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_
       // conversion: let it reach the caller so it reports 504 (retryable/routable)
       // instead of the generic 502 an unparseable body deserves.
       idleError = error;
+    } else if (error?.name === "AbortError") {
+      // The client hung up while the body was being buffered; the chunk reader
+      // already cancelled the upstream stream. Caller answers 499.
+      abortError = error;
     } else {
       readError = { message: error?.message || "Failed to read Responses stream" };
     }
@@ -131,6 +136,7 @@ export async function convertResponsesStreamToJson(stream, { maxBytes = MAX_SSE_
     reader.releaseLock();
   }
 
+  if (abortError) throw abortError;
   if (idleError) throw idleError;
 
   if (readError) {

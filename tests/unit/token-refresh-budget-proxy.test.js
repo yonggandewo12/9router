@@ -16,6 +16,9 @@ import {
   refreshKiroToken,
 } from "../../open-sse/services/tokenRefresh/providers.js";
 import { refreshVertexToken, refreshTokenByProvider } from "../../open-sse/services/tokenRefresh.js";
+import { generateDpopKey } from "../../open-sse/utils/dpop.js";
+import { ChatGptExecutor } from "../../open-sse/executors/chatgpt.js";
+import { GoogleAiPlanExecutor } from "../../open-sse/executors/google-ai-plan.js";
 
 const proxyOptions = {
   connectionProxyEnabled: true,
@@ -183,5 +186,56 @@ describe("token refresh proxy and deadlines", () => {
     mocks.fetch.mockResolvedValue(response({ access_token: "vertex-at", expires_in: 3600 }));
     await expect(refreshVertexToken(sa, null, proxyOptions)).resolves.toMatchObject({ accessToken: "vertex-at" });
     expect(mocks.fetch.mock.calls[0][2]).toEqual(proxyOptions);
+  });
+
+  it("threads connection proxy options through a ChatGPT plan refresh", async () => {
+    mocks.fetch.mockResolvedValue(response({ access_token: "cg-at", refresh_token: "cg-rt-2", expires_in: 3600 }));
+    // The stored connection carries no proxy fields: the executor's proxyOptions
+    // argument is what has to reach the token POST.
+    const credentials = {
+      refreshToken: "rt-chatgpt-proxy",
+      providerSpecificData: { clientId: "oaiapp_test" },
+    };
+    const result = await new ChatGptExecutor().refreshCredentials(credentials, null, proxyOptions);
+    expect(result).toMatchObject({ accessToken: "cg-at" });
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    expect(mocks.fetch.mock.calls[0][2]).toMatchObject({
+      connectionProxyEnabled: true,
+      connectionProxyUrl: "http://127.0.0.1:8080",
+      strictProxy: true,
+    });
+  });
+
+  it("threads connection proxy options through a Google AI plan refresh", async () => {
+    const dpopJwk = await generateDpopKey();
+    mocks.fetch.mockResolvedValue(response({ access_token: "gaip-at", refresh_token: "gaip-rt-2", expires_in: 3600 }));
+    const credentials = {
+      refreshToken: "rt-gaip-proxy",
+      providerSpecificData: { dpopJwk },
+    };
+    const result = await new GoogleAiPlanExecutor().refreshCredentials(credentials, null, proxyOptions);
+    expect(result).toMatchObject({ accessToken: "gaip-at" });
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    expect(mocks.fetch.mock.calls[0][2]).toMatchObject({
+      connectionProxyEnabled: true,
+      connectionProxyUrl: "http://127.0.0.1:8080",
+      strictProxy: true,
+    });
+  });
+
+  it("threads connection proxy options through an OpenCode Console refresh", async () => {
+    mocks.fetch.mockResolvedValue(response({ access_token: "oc-at", refresh_token: "oc-rt-2", expires_in: 3600 }));
+    const credentials = {
+      refreshToken: "rt-opencode-proxy",
+      providerSpecificData: { connectionProxyEnabled: true, connectionProxyUrl: "http://127.0.0.1:8080", strictProxy: true },
+    };
+    const result = await refreshTokenByProvider("opencode-go", credentials, null, proxyOptions);
+    expect(result).toMatchObject({ accessToken: "oc-at" });
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    expect(mocks.fetch.mock.calls[0][2]).toMatchObject({
+      connectionProxyEnabled: true,
+      connectionProxyUrl: "http://127.0.0.1:8080",
+      strictProxy: true,
+    });
   });
 });

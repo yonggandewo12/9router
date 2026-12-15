@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const db = vi.hoisted(() => ({ connection: null }));
+const db = vi.hoisted(() => ({ connection: null, proxyCalls: [] }));
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: async () => [db.connection],
   getCombos: async () => [],
@@ -9,6 +9,15 @@ vi.mock("@/lib/localDb", () => ({
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/models", () => ({ getProviderConnectionById: async () => db.connection }));
+// The routes probe the catalogs through the connection-aware transport; run it
+// against the test's global fetch stub and record the proxy options handed over.
+vi.mock("open-sse/utils/proxyFetch.js", async (importOriginal) => ({
+  ...(await importOriginal()),
+  proxyAwareFetch: (url, init, proxyOptions) => {
+    db.proxyCalls.push(proxyOptions);
+    return globalThis.fetch(url, init);
+  },
+}));
 
 import { resolveMiniMaxModels } from "../../open-sse/services/minimaxModels.js";
 import { buildModelsList } from "@/app/api/v1/models/route.js";
@@ -21,6 +30,7 @@ const connection = (id) => ({ id, provider: "minimax", apiKey: `fixture-${id}`, 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  db.proxyCalls.length = 0;
 });
 
 describe("MiniMax live discovery", () => {
@@ -63,11 +73,18 @@ describe("MiniMax live discovery", () => {
     expect(ids).not.toContain("MiniMax-B");
   });
 
-  it("publishes live IDs in both route lists and honors the explicit gateway model selection", async () => {
-    db.connection = connection("routes");
+  it("publishes live IDs in both route lists through the connection proxy and honors the explicit gateway model selection", async () => {
+    db.connection = {
+      ...connection("routes"),
+      providerSpecificData: { connectionProxyEnabled: true, connectionProxyUrl: "http://127.0.0.1:9" },
+    };
     vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "MiniMax-Newly-Listed" }] }));
     const gateway = await buildModelsList(["llm"]);
     expect(gateway.some(({ id }) => id === "minimax/MiniMax-Newly-Listed")).toBe(true);
+    expect(db.proxyCalls.length).toBeGreaterThan(0);
+    expect(db.proxyCalls.every((opts) => opts?.connectionProxyEnabled === true
+      && opts?.connectionProxyUrl === "http://127.0.0.1:9")).toBe(true);
+    db.proxyCalls.length = 0;
     const req = new Request("http://localhost/api/providers/routes/models");
     const reply = await getDashboardModels(req, { params: Promise.resolve({ id: "routes" }) });
     expect(reply.status).toBe(200);

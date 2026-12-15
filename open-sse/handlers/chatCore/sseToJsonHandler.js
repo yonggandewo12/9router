@@ -277,7 +277,7 @@ export async function readSSEToOpenAIResponse(stream, fallbackModel, { maxBytes 
  * Handle case: provider forced streaming but client wants JSON.
  * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
  */
-export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, perf, reqTag, log, maxSSEBytes = MAX_SSE_JSON_BYTES }) {
+export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, perf, reqTag, log, signal = null, maxSSEBytes = MAX_SSE_JSON_BYTES }) {
   const contentType = providerResponse.headers.get("content-type") || "";
   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
   if (!isSSE) return null; // not handled here
@@ -298,7 +298,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   const isCodexResponsesApi = isResponsesProvider(provider) || targetFormat === FORMATS.OPENAI_RESPONSES;
   if (isCodexResponsesApi) {
     try {
-      const jsonResponse = await convertResponsesStreamToJson(providerResponse.body, { maxBytes: maxSSEBytes });
+      const jsonResponse = await convertResponsesStreamToJson(providerResponse.body, { maxBytes: maxSSEBytes, signal });
       const usage = jsonResponse.usage || {};
       const canonicalUsage = responsesUsageToCanonical(usage);
       conversionUsage = canonicalUsage;
@@ -401,6 +401,12 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
 
       return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalResp, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
     } catch (err) {
+      if (err?.name === "AbortError") {
+        // Client cancellation is not a conversion failure: 499 keeps it out of the
+        // retry/quota path and leaves no failure row (saveFailureUsage skips 499).
+        log?.line?.(reqTag, "⏹", "Responses stream cancelled by the client");
+        return createErrorResult(HTTP_STATUS.CLIENT_CLOSED_REQUEST, "Request aborted");
+      }
       console.error("[ChatCore] Responses API SSE→JSON failed:", err);
       if (err instanceof ResponsesJsonIdleTimeoutError) {
         saveFailureUsage({ provider, model, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, status: HTTP_STATUS.GATEWAY_TIMEOUT, tokens: conversionUsage });

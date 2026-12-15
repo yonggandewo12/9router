@@ -23,6 +23,7 @@ vi.mock("next/server", () => ({
 vi.mock("@/lib/localDb", () => ({
   getSettings: mocks.getSettings,
   validateApiKey: mocks.validateApiKey,
+  getApiKeyByKey: async () => null,
 }));
 
 vi.mock("@/shared/utils/machineId", () => ({

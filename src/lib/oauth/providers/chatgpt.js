@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
+import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import {
   CHATGPT_AGENT_NAME,
   CHATGPT_AUTHORIZE_URL,
@@ -20,6 +21,15 @@ import {
 
 const jwks = createRemoteJWKSet(new URL(CHATGPT_JWKS_URL));
 
+// A sign-in bound to a proxy must fetch its signing keys through that proxy too;
+// jose's default fetcher leaves over the host interface.
+function jwksFor(proxyOptions) {
+  if (!proxyOptions) return jwks;
+  return createRemoteJWKSet(new URL(CHATGPT_JWKS_URL), {
+    [customFetch]: (url, init) => proxyAwareFetch(url, init, proxyOptions),
+  });
+}
+
 const ISSUED_CLIENT_ID = /^oaiapp_[A-Za-z0-9_-]+$/;
 
 function issuedClientId(value) {
@@ -35,9 +45,9 @@ function verifyClientId(returned) {
   return returned;
 }
 
-async function verifyIdentity(idToken, clientId, nonce) {
+async function verifyIdentity(idToken, clientId, nonce, proxyOptions = null) {
   if (!idToken) throw new Error("ChatGPT sign-in returned no identity token");
-  const { payload } = await jwtVerify(idToken, jwks, {
+  const { payload } = await jwtVerify(idToken, jwksFor(proxyOptions), {
     issuer: CHATGPT_ISSUER,
     audience: clientId,
     algorithms: ["RS256"],
@@ -96,7 +106,8 @@ const chatgpt = {
 
   exchangeToken: async (config, code, redirectUri, codeVerifier, state, meta) => {
     const clientId = verifyClientId(issuedClientId(meta?.clientId) || config.issuedClientId);
-    const response = await fetch(config.tokenUrl, {
+    const proxyOptions = meta?.proxyOptions || null;
+    const response = await proxyAwareFetch(config.tokenUrl, {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
@@ -109,7 +120,7 @@ const chatgpt = {
         redirect_uri: redirectUri,
         resource: config.resource,
       }),
-    });
+    }, proxyOptions);
     if (!response.ok) {
       // Token endpoint bodies can contain credentials; surface only the OAuth
       // error code/description so a rejected exchange is diagnosable.
@@ -146,7 +157,7 @@ const chatgpt = {
     }
     const tokens = await response.json();
     if (!tokens?.access_token) throw new Error("ChatGPT sign-in returned no access token");
-    const verified = await verifyIdentity(tokens.id_token, clientId, meta?.nonce);
+    const verified = await verifyIdentity(tokens.id_token, clientId, meta?.nonce, proxyOptions);
     return { ...tokens, _clientId: clientId, _verified: verified };
   },
 

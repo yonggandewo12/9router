@@ -128,7 +128,13 @@ const LIVE_MODEL_RESOLVERS = {
     const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
     return resolveXiaohuanxiongModels(conn, { proxyOptions });
   },
-  minimax: (conn) => resolveMiniMaxModels(conn),
+  // The live catalog uses two MiniMax endpoints; a connection proxy must carry
+  // both probes (strict connections in particular may not resolve from the host IP).
+  minimax: async (conn) => {
+    const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
+    const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+    return resolveMiniMaxModels(conn, (url, init) => proxyAwareFetch(url, init, proxyOptions));
+  },
   opencode: async (conn) => {
     try {
       const res = await fetch("https://opencode.ai/zen/v1/models", {

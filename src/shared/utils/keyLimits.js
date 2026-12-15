@@ -66,6 +66,11 @@ function parseLimit(input) {
   const { type, value, reset } = input;
   if (!TYPE_VALUES.includes(type)) return { ok: false, error: `limit.type must be one of: ${TYPE_VALUES.join(", ")}` };
   if (!RESET_VALUES.includes(reset)) return { ok: false, error: `limit.reset must be one of: ${RESET_VALUES.join(", ")}` };
+  // Number() would coerce true→1 and [5]→5; an API typo must not become a
+  // one-dollar/one-token limit.
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim() !== "")) {
+    return { ok: false, error: "Limit must be a number" };
+  }
   const n = Number(value);
   const max = KEY_LIMIT_MAX[type];
   if (!Number.isFinite(n) || n <= 0 || n > max) return { ok: false, error: `Limit must be greater than 0 and at most ${max}` };

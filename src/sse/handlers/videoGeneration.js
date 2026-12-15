@@ -47,6 +47,10 @@ const CREATE_ROTATION_STATUSES = new Set([
 ]);
 
 async function requireValidApiKey(request) {
+  // Limits/expiry before validateApiKey(), which reports an expired key as
+  // plainly invalid and would hide the typed 401 key_expired / 429 body.
+  const keyAccess = await getKeyAccessContext(request);
+  if (keyAccess?.denied) return keyAccess.denied;
   const apiKey = extractApiKey(request);
   const settings = await getSettings();
   if (settings.requireApiKey) {

@@ -482,7 +482,7 @@ export class CodexExecutor extends BaseExecutor {
         // unbounded read() here is a request (and a socket) held open forever by an
         // upstream that answers with headers and then goes quiet.
         const { done, value } = await (isSse && buffersJson
-          ? readResponsesJsonChunk(reader)
+          ? readResponsesJsonChunk(reader, signal)
           : readWithTimeout(reader, signal, STREAM_FIRST_CHUNK_TIMEOUT_MS, CODEX_PEEK_STALL_MESSAGE));
         if (done) {
           if (isSse) {
@@ -550,7 +550,12 @@ export class CodexExecutor extends BaseExecutor {
         if (CODEX_SSE_USER_OUTPUT_PATTERNS.some(p => lowerText.includes(p))) break;
       }
     } catch (e) {
-      if (e?.message === CODEX_PEEK_STALL_MESSAGE || e?.name === "AbortError") throw e;
+      if (e?.message === CODEX_PEEK_STALL_MESSAGE || e?.name === "AbortError") {
+        // The caller replaces this response with an error; release the upstream body
+        // (its pending read holds the socket) instead of leaving it until undici times out.
+        try { Promise.resolve(reader.cancel(e)).catch(() => {}); } catch { /* noop */ }
+        throw e;
+      }
       if (e instanceof ResponsesJsonIdleTimeoutError) {
         reader.releaseLock();
         return { timeoutError: e };
