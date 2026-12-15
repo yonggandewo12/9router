@@ -1,3 +1,24 @@
+# v0.6.54 (2026-12-15)
+
+Follow-up over v0.6.53: the upstream merge conflict in `ModelSelectModal` had dropped three imports/definitions, so opening Add Model (combos / vision adapter / provider pickers) threw a `ReferenceError` and fell into Next's global error page. A full logic review of the merge pass also closed the remaining proxy, backup and key-gate gaps listed below.
+
+## Fixes
+
+- **Add Model picker restored**: `ModelSelectModal` imports `translate`, `TYPED_KINDS` and `buildStandardProviderModels` again instead of the stale inline copy; the fork's `listsKind`/`providerSupportsKind` live-catalog gating is preserved.
+- **TTS config-driven providers no longer accept endpoint overrides from the request body**: `synthesizeViaConfig` forwards only the caller's `fetchImpl` (and the parsed `voice`) instead of spreading `options`, so `baseUrl`/`apiKey`/`text`/`modelId` in a `/v1/audio/speech` body cannot override the provider config or leak stored keys.
+- **OAuth sign-in honours the provider proxy pool end to end**: a shared `resolveOAuthProxySelection` is used by the ChatGPT pasted-code exchange and by the server-side loopback callbacks for ChatGPT and Google AI Plan, passing `meta.proxyOptions` and persisting `proxyPoolId` on the connection.
+- **DB backup keeps API-key limits and expiry**: `exportDb`/`importDb` now round-trip `limit` and `expiresAt` with the same validation as the keys API; older backups without them restore unrestricted and non-expiring.
+- **`/v1/models` gate**: both `/v1/models` and `/v1/models/{kind}` return `keyAccess.denied` (`401 key_expired` / `429 quota_exceeded`) before building or filtering the model list.
+- **UI cleanups**: renamed the local `useCustom` helpers in `ApiKeySelect`/`BaseUrlSelect` to `applyCustom` (fixes the two `react-hooks/rules-of-hooks` lint errors), use the existing translated `Model` key in combos, and surface xiaohuanxiong live-catalog errors like zed.
+
+## Tests
+
+- Full suite: **6,628 passed** (+3 tests over v0.6.53); the only failures are `translator/real/commandcode.real.test.js`'s two live upstream calls returning 400 — those files are untouched by this merge and depend on the local `~/.commandcode/auth.json`.
+- Added regression tests for TTS body-override blocking, DB limit/expiry backup round-trip, `/v1/models` denied gate, and OAuth proxy selection.
+- Gates: ESLint 0 errors, `npm run build` green, alias / oauth-urls / providers baseline verifiers equal.
+
+---
+
 # v0.6.53 (2026-12-15)
 
 Second-pass review over the v0.6.52 merge. The suite was green, but the merged tree still handled several cancellation and egress cases wrongly: a client hanging up during a buffered Responses stream or a Cursor turn was reported as a provider failure (504/500 + account cooldown), the new token-refresh and MiniMax live-catalog lanes left over the host IP instead of the connection proxy, and the new per-key expiry could never emit its typed `401 key_expired` under the default `requireApiKey=true`.
