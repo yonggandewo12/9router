@@ -1,3 +1,33 @@
+# v0.6.53 (2026-12-15)
+
+Second-pass review over the v0.6.52 merge. The suite was green, but the merged tree still handled several cancellation and egress cases wrongly: a client hanging up during a buffered Responses stream or a Cursor turn was reported as a provider failure (504/500 + account cooldown), the new token-refresh and MiniMax live-catalog lanes left over the host IP instead of the connection proxy, and the new per-key expiry could never emit its typed `401 key_expired` under the default `requireApiKey=true`.
+
+## Fixes
+
+- **Client cancellation stays out of the account path**:
+  - `readResponsesJsonChunk` takes the caller's abort signal; the Codex SSE peek (non-streaming clients, up to the 4-minute queue hold) and `convertResponsesStreamToJson` abort immediately when the client hangs up and cancel the upstream body, and the forced-SSE→JSON path answers `499` instead of `502`. A stalled Codex peek also cancels the abandoned upstream stream instead of leaving its socket until undici's timeout.
+  - Cursor: an abort during an AgentService (or transcript) request rethrows `AbortError` to chatCore → `499`, so stop no longer produces a `500 connection_error` that locks/rotates the account for 30 s.
+  - Cursor `auto`/`default` model resolution hands `proxyOptions` to the live catalog, so a strict-proxy connection fails closed instead of opening a direct catalog socket from the host IP.
+- **Key expiry/limits are answered in their typed form on every entry point**:
+  - `401 key_expired` was unreachable whenever `requireApiKey` was on (the default): `validateApiKey` rejects an expired key as plainly invalid before the limit gate runs. Every handler (chat, embeddings, tts, stt, search, fetch, image, video, systemone, Gemini-native) answers the gate's `401 key_expired` / `429 quota_exceeded` before the validity check, and the dashboard guard returns the same typed body to remote `/v1` callers.
+  - `extractApiKey` also reads `x-goog-api-key` / `?key=` (the middleware and the gate already accepted them), so those requests are attributed to the key and their spend counts toward USD/token limits.
+  - `enforceKeyAccessVideoPoll` honours a denied context instead of falling through to the allow-list check.
+  - `parseLimit` rejects booleans/arrays instead of coercing `true→1` / `[5]→5`.
+- **New token-refresh and catalog lanes ride the connection proxy** (the invariant documented in `tokenRefresh.js`): `refreshChatgptToken`, the Google AI Plan code exchange + refresh, and `refreshOpencodeToken` go through `fetchTokenRefresh(..., proxyOptions)`, with `proxyOptions` threaded by the chatgpt / google-ai-plan executors, and the ChatGPT sign-in's token exchange and JWKS fetch follow `meta.proxyOptions`. MiniMax live catalog probes from `/v1/models` and `/api/providers/:id/models` pass a proxy-aware `fetchImpl`.
+- **Docs**: corrected the v0.6.52 note — an idle-timeout 504 files the failure row with no partial usage (the converter throws before returning any).
+
+## Tests
+
+- Full suite: 626 files / **6,627 passed / 0 failed** (14 expected fail, 99 skipped); +5 files / +24 tests over v0.6.52.
+- Mutation-checked all new guards (11 mutations, all killed): chat expiry hoist, Codex peek signal, converter abort signal, Cursor abort rethrow (both transports), Cursor auto-model `proxyOptions`, ChatGPT & Google AI Plan executor proxy forwarding, video-poll denied, MiniMax route proxy wiring, guard expired-key body, `extractApiKey` google header, `parseLimit` type guard.
+
+### Notes / not covered
+
+- Known limitations left in upstream's per-key limits: TTS/STT/search/fetch/video requests do not write `usageHistory` rows, so USD/token budgets only count chat-family spend; limits are checked against usage at request start, so concurrent streams can overshoot; a relay-only connection (Vercel relay) still routes Cursor AgentService direct (upstream's documented exemption).
+- Proxy-threaded sign-in/refresh was verified in unit tests (transport called with the resolved proxy options) — not against live ChatGPT/Google accounts.
+
+---
+
 # v0.6.52 (2026-12-15)
 
 Merged upstream `467e8ed7` (68 commits, their v0.6.1–v0.6.2): the ChatGPT plan (`cgt`) and Google AI Ultra plan (`gaip`) providers, Desearch, Codex GPT 6.3 Astra plus a queue hold that survives `keepalive` heartbeats, Cursor AgentService proxy tunnelling and IDE session import, Kiro reasoning-effort → thinking budget, MiniMax dual-catalog live discovery, per-key USD/token limits with expiry, an Ollama multi-byte stream fix, and the dashboard's liquid-glass restyle. 312 files changed upstream; 95 of them were also changed on this branch, and 47 needed hand resolution.
@@ -15,7 +45,7 @@ Merged upstream `467e8ed7` (68 commits, their v0.6.1–v0.6.2): the ChatGPT plan
 
 - **Cursor strict-proxy guard**: upstream's `strictAgentProxyUrl` returns a URL string, this fork's `resolveConnectionProxyUrl` returns `{ url, bypassed }`, so a strict proxy that resolved to *nothing* still looked resolvable and the HTTP/2 duplex opened a direct socket — the exact host-IP leak `#4333` exists to prevent. Unwrapped to `?.url || null`; the 6 policy tests and 12 transport tests are green again. (`open-sse/executors/cursor.js`)
 - **Stale-socket replay behind a proxy**: the replay was gated on `!proxyUrl`, which made `forceFreshSocket` a no-op through a CONNECT tunnel. It now also fires for a proxied request, but only for what cannot be double-billed (GET/HEAD/OPTIONS or an `Idempotency-Key` POST); a plain chat POST stays retried by `BaseExecutor`, which owns account locking. (`open-sse/utils/proxyFetch.js`)
-- **Responses idle timeout is routable**: a stalled buffered body now propagates out of the SSE→JSON converter so the caller answers 504 instead of a generic 502, and the failure ledger still records the partial usage. (`open-sse/transformer/streamToJsonConverter.js`, `open-sse/handlers/chatCore/sseToJsonHandler.js`)
+- **Responses idle timeout is routable**: a stalled buffered body now propagates out of the SSE→JSON converter so the caller answers 504 instead of a generic 502, and the failure ledger files the 504 row (no partial usage exists — the converter throws before returning any). (`open-sse/transformer/streamToJsonConverter.js`, `open-sse/handlers/chatCore/sseToJsonHandler.js`)
 - **Gemini Live STT**: adopted upstream's transport (top-level `setupComplete`, `inputAudioTranscription` as a Setup field, AUDIO modality for non-transcribe seats, ffmpeg PCM decode) and re-applied this fork's cancellation contract — 499 for a pre-aborted call, an abort mid-read, and an abort with the socket open. 23 tests. (`open-sse/handlers/geminiLiveStt.js`)
 - **Antigravity onboarding** now runs when the account has no Cloud Code project (upstream's first-use 403 fix) and every onboard call is threaded through `proxyAwareFetch`, so a pooled egress policy still applies. (`src/lib/oauth/providers/antigravity.js`)
 - **Search keeps its redirect budget**: `maxRedirects` from the provider config is carried through the SSRF-guarded wrapper, so a key-bearing endpoint that answers 3xx is not followed to an arbitrary origin. (`open-sse/handlers/search/index.js`)
