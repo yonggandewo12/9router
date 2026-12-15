@@ -45,6 +45,7 @@ export async function GET(request, { params }) {
     const identifier = path.filter(Boolean).join("/");
     const kindFilter = path.length === 1 ? KIND_SLUG_MAP[identifier] : null;
     const keyAccess = await getKeyAccessContext(request);
+    if (keyAccess?.denied) return keyAccess.denied;
 
     if (kindFilter) {
       const data = await filterModelsListForKey(keyAccess, await buildModelsList(kindFilter));

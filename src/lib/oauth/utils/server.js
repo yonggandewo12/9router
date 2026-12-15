@@ -3,6 +3,56 @@ import { URL } from "url";
 import { CODEARTS_CONFIG, CODEX_CONFIG, DEVECO_CONFIG, TRAE_CONFIG, WINDSURF_CONFIG, ZED_HOSTED_CONFIG } from "../constants/oauth.js";
 import { codeartsCallbackUrl } from "open-sse/shared/codearts/auth.js";
 import { CHATGPT_FIXED_PORT } from "open-sse/config/chatgpt.js";
+import { resolveProviderId } from "@/shared/constants/providers.js";
+
+// Resolve the connection proxy pool for an OAuth exchange the same way the
+// /api/oauth/[provider]/exchange route does, so server-side loopback callbacks
+// (ChatGPT, Google AI Plan) honour settings.providerStrategies too.
+export async function resolveOAuthProxySelection(provider) {
+  let proxyPoolId = null;
+  try {
+    const [{ getSettings, getProxyPools }, { pickProxyPoolId }] = await Promise.all([
+      import("@/lib/localDb"),
+      import("@/lib/network/connectionProxy"),
+    ]);
+    const settingsData = await getSettings();
+    const override = (settingsData.providerStrategies || {})[resolveProviderId(provider)] || {};
+    if (override.rotateStrategy && override.rotateStrategy !== "none") {
+      const pools = await getProxyPools({ isActive: true });
+      proxyPoolId = pickProxyPoolId(pools.filter(p => p.proxyUrl).map(p => p.id), override.rotateStrategy, provider) || null;
+    } else {
+      proxyPoolId = override.proxyPoolId || null;
+    }
+  } catch {
+    proxyPoolId = null;
+  }
+
+  let proxyOptions = null;
+  if (proxyPoolId) {
+    const { resolveConnectionProxyConfig } = await import("@/lib/network/connectionProxy");
+    const cfg = await resolveConnectionProxyConfig({ proxyPoolId });
+    proxyOptions = {
+      connectionProxyEnabled: cfg.connectionProxyEnabled === true,
+      connectionProxyUrl: cfg.connectionProxyUrl || "",
+      connectionNoProxy: cfg.connectionNoProxy || "",
+      vercelRelayUrl: cfg.vercelRelayUrl || "",
+      strictProxy: cfg.strictProxy === true,
+    };
+  }
+  return { proxyPoolId, proxyOptions };
+}
+
+async function persistOAuthProxyPool(connection, proxyPoolId, label) {
+  if (!proxyPoolId || !connection?.id) return;
+  try {
+    const { updateProviderConnection } = await import("@/models");
+    await updateProviderConnection(connection.id, {
+      providerSpecificData: { ...(connection.providerSpecificData || {}), proxyPoolId },
+    });
+  } catch (e) {
+    console.log(`Failed to persist proxy pool on ${label} connection:`, e?.message);
+  }
+}
 
 // Loopback origin guard for local callback proxies.
 // Legit OAuth redirects are top-level navigations (no `Origin` header); a cross-site
@@ -1509,13 +1559,15 @@ export function startGoogleAiPlanProxy() {
 
         const { exchangeTokens } = await import("../providers.js");
         const { createProviderConnection } = await import("@/models");
+        const { proxyPoolId, proxyOptions } = await resolveOAuthProxySelection("google-ai-plan");
 
         const tokenData = await exchangeTokens(
           "google-ai-plan",
           code,
           session.redirectUri,
           session.codeVerifier,
-          state
+          state,
+          proxyOptions ? { proxyOptions } : undefined
         );
         const expiresAt = tokenData.expiresIn
           ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
@@ -1529,6 +1581,7 @@ export function startGoogleAiPlanProxy() {
               expiresAt,
               testStatus: "active",
             });
+        await persistOAuthProxyPool(connection, proxyPoolId, "google-ai-plan");
 
         session.status = "done";
         session.connectionId = connection.id;
@@ -1676,6 +1729,7 @@ export function startChatGptProxy() {
 
         const { exchangeTokens } = await import("../providers.js");
         const { createProviderConnection, getProviderConnectionById, updateProviderConnection } = await import("@/models");
+        const { proxyPoolId, proxyOptions } = await resolveOAuthProxySelection("chatgpt");
 
         const tokenData = await exchangeTokens(
           "chatgpt",
@@ -1683,7 +1737,7 @@ export function startChatGptProxy() {
           session.redirectUri,
           session.codeVerifier,
           state,
-          { clientId, nonce: session.nonce }
+          { clientId, nonce: session.nonce, ...(proxyOptions ? { proxyOptions } : {}) }
         );
         const expiresAt = tokenData.expiresIn
           ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
@@ -1717,6 +1771,7 @@ export function startChatGptProxy() {
             testStatus,
           });
         }
+        await persistOAuthProxyPool(connection, proxyPoolId, "chatgpt");
 
         session.status = "done";
         session.connectionId = connection.id;

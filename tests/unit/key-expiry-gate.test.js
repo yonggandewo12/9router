@@ -54,6 +54,8 @@ const { handleChat } = await import("../../src/sse/handlers/chat.js");
 const { handleTts } = await import("../../src/sse/handlers/tts.js");
 const { handleVideoGet } = await import("../../src/sse/handlers/videoGeneration.js");
 const geminiRoute = await import("../../src/app/api/v1beta/models/[...path]/route.js");
+const modelsRoute = await import("../../src/app/api/v1/models/route.js");
+const modelDetailRoute = await import("../../src/app/api/v1/models/[...model]/route.js");
 const { enforceKeyAccessVideoPoll } = await import("../../src/sse/services/keyAccess.js");
 
 const post = (path, body, key, extra = {}) => new Request(`http://localhost${path}`, {
@@ -108,6 +110,20 @@ describe("typed key expiry answers under requireApiKey=true", () => {
       }),
       { params: Promise.resolve({ path: ["gemini-2.5-flash:generateContent"] }) },
     );
+    await expectKeyExpired(res);
+  });
+
+  it("/v1/models: an expired key gets 401 key_expired before listing models", async () => {
+    const res = await modelsRoute.GET(new Request("http://localhost/v1/models", {
+      headers: { Authorization: "Bearer sk-expired" },
+    }));
+    await expectKeyExpired(res);
+  });
+
+  it("/v1/models/{kind}: an expired key gets 401 key_expired", async () => {
+    const res = await modelDetailRoute.GET(new Request("http://localhost/v1/models/tts", {
+      headers: { Authorization: "Bearer sk-expired" },
+    }), { params: Promise.resolve({ model: ["tts"] }) });
     await expectKeyExpired(res);
   });
 

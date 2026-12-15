@@ -4,6 +4,7 @@ import { stringifyJson, parseJson } from "./helpers/jsonCol.js";
 import { invalidateSettingsCache } from "./repos/settingsRepo.js";
 import { keyAccessFromColumns, keyAccessToColumns, validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
+import { validateKeyLimitInput } from "@/shared/utils/keyLimits.js";
 
 // Settings
 export {
@@ -80,7 +81,20 @@ export async function exportDb() {
     providerConnections: db.all(`SELECT * FROM providerConnections`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, provider: r.provider, authType: r.authType, name: r.name, email: r.email, priority: r.priority, isActive: r.isActive === 1, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     providerNodes: db.all(`SELECT * FROM providerNodes`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, type: r.type, name: r.name, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     proxyPools: db.all(`SELECT * FROM proxyPools`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, isActive: r.isActive === 1, testStatus: r.testStatus, createdAt: r.createdAt, updatedAt: r.updatedAt })),
-    apiKeys: db.all(`SELECT * FROM apiKeys`).map((r) => ({ id: r.id, key: r.key, name: r.name, note: r.note || null, machineId: r.machineId, isActive: r.isActive === 1, createdAt: r.createdAt, access: keyAccessFromColumns(r.accessRestricted, r.accessAllow) })),
+    apiKeys: db.all(`SELECT * FROM apiKeys`).map((r) => ({
+      id: r.id,
+      key: r.key,
+      name: r.name,
+      note: r.note || null,
+      machineId: r.machineId,
+      isActive: r.isActive === 1,
+      createdAt: r.createdAt,
+      access: keyAccessFromColumns(r.accessRestricted, r.accessAllow),
+      limit: r.limitType && r.limitValue > 0
+        ? { type: r.limitType, value: r.limitValue, reset: r.limitReset || "never" }
+        : null,
+      expiresAt: r.expiresAt || null,
+    })),
     combos: db.all(`SELECT * FROM combos`).map((r) => ({ id: r.id, name: r.name, kind: r.kind, models: parseJson(r.models, []), createdAt: r.createdAt, updatedAt: r.updatedAt })),
     modelAliases: {},
     customModels: [],
@@ -151,10 +165,24 @@ export async function importDb(payload) {
         if (!checked.ok) throw new Error(`apiKeys ${k.id}: ${checked.error}`);
         access = checked.value;
       }
+      // Limits/expiry restore alongside access; older backups without them
+      // stay unrestricted and non-expiring.
+      const limitInput = {};
+      if (k.limit !== undefined) limitInput.limit = k.limit;
+      if (k.expiresAt !== undefined) limitInput.expiresAt = k.expiresAt;
+      let limit = null;
+      let expiresAt = null;
+      if (k.limit !== undefined || k.expiresAt !== undefined) {
+        const checked = validateKeyLimitInput(limitInput);
+        if (!checked.ok) throw new Error(`apiKeys ${k.id}: ${checked.error}`);
+        limit = checked.value.limit ?? null;
+        expiresAt = checked.value.expiresAt ?? null;
+      }
       const cols = keyAccessToColumns(access);
       db.run(
-        `INSERT OR REPLACE INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, accessRestricted, accessAllow) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [k.id, k.key, k.name || null, k.note || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString(), cols.accessRestricted, cols.accessAllow]
+        `INSERT OR REPLACE INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, accessRestricted, accessAllow, limitType, limitValue, limitReset, expiresAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [k.id, k.key, k.name || null, k.note || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString(), cols.accessRestricted, cols.accessAllow,
+          limit ? limit.type : null, limit ? limit.value : null, limit ? limit.reset : null, expiresAt]
       );
     }
     for (const c of payload.combos || []) {

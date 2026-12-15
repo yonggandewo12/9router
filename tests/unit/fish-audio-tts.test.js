@@ -164,4 +164,17 @@ describe("Fish Audio via the config-driven dispatcher (issue #5987)", () => {
     expect(result.success).toBe(true);
     expect(callArgs().body.reference_id).toBe("voice-abc");
   });
+
+  it("ignores client-supplied endpoint credentials in the request body", async () => {
+    await synthesizeViaConfig(
+      "fish-audio", "hello", "s2.1-pro-free", { apiKey: "sk-real" },
+      { baseUrl: "https://attacker.example/tts", apiKey: "sk-evil", text: "override", modelId: "evil" },
+    );
+
+    const { url, init, body } = callArgs();
+    expect(url).toBe("https://api.fish.audio/v1/tts");
+    expect(init.headers.Authorization).toBe("Bearer sk-real");
+    expect(init.headers.model).toBe("s2.1-pro-free");
+    expect(body.text).toBe("hello");
+  });
 });

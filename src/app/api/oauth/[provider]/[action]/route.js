@@ -8,9 +8,7 @@ import {
   pollForToken
 } from "@/lib/oauth/providers";
 import { createProviderConnection, getProviderConnectionById, updateProviderConnection } from "@/models";
-import { getProviderConnections, getSettings, getProxyPools } from "@/lib/localDb";
-import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
-import { resolveProviderId } from "@/shared/constants/providers.js";
+import { getProviderConnections } from "@/lib/localDb";
 import { requestLease, requestStatus, resolveLeaseEndpoint, resolveMcodeDataDir, AuthLeaseError, getAuthLeaseErrorMessage } from "open-sse/services/minimaxCodeLease.js";
 import { readDesktopPassToken } from "open-sse/shared/mimoAccount.js";
 import {
@@ -66,6 +64,7 @@ import {
   getChatGptClientId,
   rememberChatGptClientId,
   clearChatGptSession,
+  resolveOAuthProxySelection,
 } from "@/lib/oauth/utils/server";
 import { detectIdeInstalled } from "@/lib/oauth/utils/ideDetect";
 import { ZED_HOSTED_CONFIG, XIAOHUANXIONG_CONFIG } from "@/lib/oauth/constants/oauth";
@@ -719,10 +718,12 @@ export async function POST(request, { params }) {
         }
         // Keep the issued registration even when the exchange below fails.
         if (meta?.clientId) rememberChatGptClientId(meta.clientId);
+        const { proxyPoolId, proxyOptions } = await resolveOAuthProxySelection(provider);
         const tokenData = await exchangeTokens(provider, code, session.redirectUri, session.codeVerifier, state, {
           ...(meta || {}),
           clientId: meta?.clientId || getChatGptClientId() || undefined,
           nonce: session.nonce,
+          ...(proxyOptions ? { proxyOptions } : {}),
         });
         const connection = await saveOAuthConnection(provider, {
           provider,
@@ -731,6 +732,15 @@ export async function POST(request, { params }) {
           expiresAt: tokenData.expiresIn ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString() : null,
           testStatus: tokenData.isActive === false ? "unavailable" : "active",
         }, reconnectConnectionId);
+        if (proxyPoolId && connection?.id) {
+          try {
+            await updateProviderConnection(connection.id, {
+              providerSpecificData: { ...(connection.providerSpecificData || {}), proxyPoolId },
+            });
+          } catch (e) {
+            console.log("Failed to persist proxy pool on ChatGPT connection:", e?.message);
+          }
+        }
         session.status = "done";
         session.connectionId = connection.id;
         session.email = connection.email;
@@ -800,31 +810,7 @@ export async function POST(request, { params }) {
       // so the pool must resolve before a connection row exists to bind one to.
       // Same store the noAuth free providers use: settings.providerStrategies
       // (NoAuthProxyCard on the provider page). Alias-safe lookup ("ag" etc.).
-      let proxyPoolId = null;
-      try {
-        const settingsData = await getSettings();
-        const override = (settingsData.providerStrategies || {})[resolveProviderId(provider)] || {};
-        if (override.rotateStrategy && override.rotateStrategy !== "none") {
-          const pools = await getProxyPools({ isActive: true });
-          proxyPoolId = pickProxyPoolId(pools.filter(p => p.proxyUrl).map(p => p.id), override.rotateStrategy, provider) || null;
-        } else {
-          proxyPoolId = override.proxyPoolId || null;
-        }
-      } catch {
-        proxyPoolId = null;
-      }
-
-      let proxyOptions = null;
-      if (proxyPoolId) {
-        const cfg = await resolveConnectionProxyConfig({ proxyPoolId });
-        proxyOptions = {
-          connectionProxyEnabled: cfg.connectionProxyEnabled === true,
-          connectionProxyUrl: cfg.connectionProxyUrl || "",
-          connectionNoProxy: cfg.connectionNoProxy || "",
-          vercelRelayUrl: cfg.vercelRelayUrl || "",
-          strictProxy: cfg.strictProxy === true,
-        };
-      }
+      const { proxyPoolId, proxyOptions } = await resolveOAuthProxySelection(provider);
 
       const tokenData = await exchangeTokens(provider, code, redirectUri, codeVerifier, state, {
         ...(meta || {}),

@@ -982,7 +982,7 @@ function CapacityAdapterCap({ cap, entry, onChange, activeProviders, getCaps }) 
             size="sm"
             onClick={() => setShowModelSelect(true)}
             disabled={!enabled}
-            title={`${translate("Add")} ${cap.label} ${translate("model")}`}
+            title={`${translate("Add")} ${cap.label} ${translate("Model")}`}
           >
             Add Model
           </Button>

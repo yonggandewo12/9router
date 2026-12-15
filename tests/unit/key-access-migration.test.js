@@ -101,4 +101,29 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     // The failed import rolled back: the previous rows are still there.
     expect((await db.getApiKeys()).length).toBe(2);
   });
+
+  it("export/import round-trips key limits and expiry", async () => {
+    writeLegacyDb(tempDir);
+    const { db } = await boot();
+    const limit = { type: "tokens", value: 5000, reset: "weekly" };
+    const expiresAt = "2099-01-01T00:00:00.000Z";
+    await db.updateApiKey("k1", { limit, expiresAt });
+
+    const dump = await db.exportDb();
+    const exported = dump.apiKeys.find((k) => k.id === "k1");
+    expect(exported.limit).toEqual(limit);
+    expect(exported.expiresAt).toBe(expiresAt);
+
+    // Wipe the limit on the restored copy, then import the dump: both come back.
+    await db.updateApiKey("k1", { limit: null, expiresAt: null });
+    expect((await db.getApiKeyById("k1")).limit).toBe(null);
+    await db.importDb(dump);
+    expect((await db.getApiKeyById("k1")).limit).toEqual(limit);
+    expect((await db.getApiKeyById("k1")).expiresAt).toBe(expiresAt);
+
+    const legacy = { ...dump, apiKeys: dump.apiKeys.map(({ limit: _l, expiresAt: _e, ...rest }) => rest) };
+    await db.importDb(legacy);
+    expect((await db.getApiKeyById("k1")).limit).toBe(null);
+    expect((await db.getApiKeyById("k1")).expiresAt).toBe(null);
+  });
 });

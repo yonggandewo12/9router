@@ -50,10 +50,11 @@ export async function synthesizeViaConfig(provider, text, model, credentials, op
   const defaultModel = ttsModels[0]?.id || "";
   const bodyVoice = typeof options?.voice === "string" ? options.voice : "";
   const { modelId, voiceId } = parseModelVoice(model, defaultModel, bodyVoice, ttsModels);
-  // `voice` is consumed by parseModelVoice above; the rest of the options are the
-  // caller's transport (fetchImpl / signal), which handlers spread into their fetch.
-  const { voice, ...transport } = options;
-  return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId, voiceId, ...transport });
+  // `voice` is consumed by parseModelVoice above. Only the caller's transport
+  // (fetchImpl) is forwarded: options may carry the raw request body, and
+  // spreading it would let client fields override baseUrl/apiKey/text/modelId.
+  const { voice, fetchImpl } = options || {};
+  return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId, voiceId, fetchImpl });
 }
 
 // Voice fetchers (used by /api/media-providers/tts/voices route)
