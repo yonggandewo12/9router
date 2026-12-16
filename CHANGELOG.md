@@ -1,3 +1,29 @@
+# v0.6.55 (2026-12-16)
+
+Merged upstream `44e0aa4f` (v0.6.3, 11 commits) and completed the merge-pass review. Upstream brings prompt presets with example conversation pairs, a redesigned dashboard key editor, a new activity-driven usage topology, a subsetted Material Symbols icon font, Claude tool-card fixes and more; this release also repairs the pending-request lifecycle around the merged stream code and restores the `flush()` finalization guard.
+
+## Features (from upstream)
+
+- **Custom prompt presets**: the token saver now stores multiple presets (`customPromptConfig`) with an optional system prompt and user/assistant example pairs injected ahead of the original messages, migrated from the legacy single `customPrompt`.
+- **Dashboard refresh**: endpoint key access/limit editor with dirty-draft handling, usage topology fed by server activity frames, grouped usage stats, embedded subsetted Material Symbols font, provider connection status toggles, and `scripts/build-icon-font.mjs` for regenerating the icon subset.
+- **Claude CLI tools / CommandCode**: updated tool cards and settings handling, quiet settings refresh, and live CommandCode tests skip only on upstream account-state refusals.
+
+## Fixes
+
+- **Pending request lifecycle**: the stream no longer releases pending counters itself (which could decrement another in-flight turn sharing the account+model group); `chatCore` owns the single release via `onTerminal`/`onFinish`, `streamController.handleError` calls `onError` before `onFinish` so failures keep the error highlight, and incomplete Responses / in-band error terminals pass `failed=true` to `onTerminal`.
+- **Non-streaming and forced-SSE failures**: both handlers now call `trackDone(failed=true)` for `createErrorResult` paths and thrown errors; client aborts (`499`) stay non-failed.
+- **Stream finalization**: restored the `flush()` `finalized` guard dropped by the merge, preventing duplicate `response.failed`/`[DONE]` synthesis after an early finalize.
+- **Settings hardening**: `PATCH /api/settings` enforces `CUSTOM_PROMPT_MAX_CHARS` on each preset's system prompt; provider test ping's restricted-key lookup is optional-chain safe.
+- **Deps / i18n**: declared `fontverter` and `harfbuzzjs` directly for the icon subset script, and added the 23 new prompt-preset strings to `zh-CN`.
+
+## Tests
+
+- Full suite: 629 files passed, **6,656 passed / 0 failed** (14 expected fail, 103 skipped); +28 tests over v0.6.54.
+- Added regression coverage for incomplete Responses failed release, `handleError` ordering, and non-streaming `trackDone(true)`.
+- Gates: ESLint 0 errors, `npm run build` green, alias / oauth-urls / providers baseline verifiers equal, key dashboard pages verified in the browser.
+
+---
+
 # v0.6.54 (2026-12-15)
 
 Follow-up over v0.6.53: the upstream merge conflict in `ModelSelectModal` had dropped three imports/definitions, so opening Add Model (combos / vision adapter / provider pickers) threw a `ReferenceError` and fell into Next's global error page. A full logic review of the merge pass also closed the remaining proxy, backup and key-gate gaps listed below.
