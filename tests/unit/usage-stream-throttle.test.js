@@ -20,6 +20,7 @@ vi.mock("@/lib/usageDb", async () => {
       fx.lightCalls++;
       return { activeRequests: 1, recentRequests: [], errorProvider: null };
     },
+    getActiveProviders: () => [],
   };
 });
 

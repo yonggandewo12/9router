@@ -1,4 +1,4 @@
-import { getUsageStats, statsEmitter, getActiveRequests } from "@/lib/usageDb";
+import { getUsageStats, statsEmitter, getActiveRequests, getActiveProviders } from "@/lib/usageDb";
 
 export const dynamic = "force-dynamic";
 
@@ -17,6 +17,7 @@ export async function GET() {
     keepalive: null,
     send: null,
     sendPending: null,
+    sendActivity: null,
     cachedStats: null,
     timers: new Set(),
     fullInFlight: false,
@@ -43,6 +44,7 @@ export async function GET() {
       statsEmitter.off("update", state.send);
       statsEmitter.off("pending", state.sendPending);
     }
+    if (state.sendActivity) statsEmitter.off("activity", state.sendActivity);
   };
 
   const stream = new ReadableStream({
@@ -55,6 +57,18 @@ export async function GET() {
           close();
         }
       };
+
+      // The small activity frame must not wait for batched usage totals.
+      state.sendActivity = () => {
+        if (state.closed) return;
+        try {
+          controller.enqueue(encoder.encode(`event: activity\ndata: ${JSON.stringify(getActiveProviders())}\n\n`));
+        } catch {
+          close();
+        }
+      };
+      statsEmitter.on("activity", state.sendActivity);
+      state.sendActivity();
 
       // Cheap: only activeRequests + recentRequests change, the rest is cached.
       let lightTimer = null;

@@ -1,19 +1,17 @@
 /**
- * The pending-request counters drive the dashboard's "active requests" panel. Two
- * bugs made them lie:
- *   - one watchdog per (connection, model) instead of per request, so any sibling
- *     finishing cancelled it and a genuinely stuck count stayed stuck forever;
- *   - when it did fire it zeroed the whole model key, wiping the counts of healthy
- *     requests on other accounts that share the model.
- * The old 60s ceiling also fired during ordinary long streams, so a healthy request
- * disappeared from the panel a minute in.
+ * The pending-request counters drive the dashboard's "active requests" panel and
+ * the live topology activity frames. The handle returned by trackPendingRequest
+ * releases exactly one count, its watchdog is per request (so a sibling
+ * finishing cannot cancel it), and `touch()` keeps a long stream alive past the
+ * idle ceiling. A watchdog that fires releases only its own request, never the
+ * whole model key shared with healthy requests on other accounts.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const PENDING_TIMEOUT_MS = 10 * 60 * 1000;
+const PENDING_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 
 const originalDataDir = process.env.DATA_DIR;
 let tempDir;
@@ -35,12 +33,13 @@ afterAll(() => {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  // Finish every request still tracked so no fake timer leaks into the next test.
+  for (const group of global._pendingGroups?.values() || []) {
+    for (const finish of [...group.requests]) finish(true);
+  }
+  global._pendingGroups?.clear();
   for (const key of Object.keys(global._pendingRequests.byModel)) delete global._pendingRequests.byModel[key];
   for (const key of Object.keys(global._pendingRequests.byAccount)) delete global._pendingRequests.byAccount[key];
-  for (const key of Object.keys(global._pendingTimers)) {
-    for (const timer of global._pendingTimers[key] || []) clearTimeout(timer);
-    delete global._pendingTimers[key];
-  }
 });
 
 afterEach(() => {
@@ -51,39 +50,50 @@ const MODEL_KEY = "m (p)";
 
 describe("pending request counters", () => {
   it("counts concurrent requests and releases exactly one per completion", () => {
-    db.trackPendingRequest("m", "p", "connA", true);
+    const first = db.trackPendingRequest("m", "p", "connA", true);
     db.trackPendingRequest("m", "p", "connA", true);
     expect(global._pendingRequests.byAccount.connA[MODEL_KEY]).toBe(2);
 
-    db.trackPendingRequest("m", "p", "connA", false);
+    first.finish();
     expect(global._pendingRequests.byAccount.connA[MODEL_KEY]).toBe(1);
 
+    // Legacy start/stop callers (no handle) finish the remaining request.
     db.trackPendingRequest("m", "p", "connA", false);
     expect(global._pendingRequests.byAccount.connA).toBeUndefined();
     expect(global._pendingRequests.byModel[MODEL_KEY]).toBeUndefined();
   });
 
-  it("keeps a watchdog for the request that is still in flight", () => {
-    db.trackPendingRequest("m", "p", "connA", true);  // never finishes
-    db.trackPendingRequest("m", "p", "connA", true);  // finishes normally
-    db.trackPendingRequest("m", "p", "connA", false);
+  it("releases a request that goes idle past the ceiling", () => {
+    db.trackPendingRequest("m", "p", "connA", true); // never finishes
     expect(global._pendingRequests.byAccount.connA[MODEL_KEY]).toBe(1);
 
-    vi.advanceTimersByTime(PENDING_TIMEOUT_MS + 10);
+    vi.advanceTimersByTime(PENDING_IDLE_TIMEOUT_MS + 10);
 
-    // The stuck one is still released, one count at a time.
     expect(global._pendingRequests.byAccount.connA).toBeUndefined();
     expect(global._pendingRequests.byModel[MODEL_KEY]).toBeUndefined();
+  });
+
+  it("keeps a long stream alive while it is still producing activity", () => {
+    const handle = db.trackPendingRequest("m", "p", "connA", true);
+
+    vi.advanceTimersByTime(PENDING_IDLE_TIMEOUT_MS - 1000);
+    handle.touch();
+    vi.advanceTimersByTime(PENDING_IDLE_TIMEOUT_MS - 1000);
+    // Past the original deadline, but the touch refreshed it.
+    expect(global._pendingRequests.byAccount.connA[MODEL_KEY]).toBe(1);
+
+    vi.advanceTimersByTime(2000);
+    expect(global._pendingRequests.byAccount.connA).toBeUndefined();
   });
 
   it("does not wipe another account's healthy count when one request is stuck", () => {
-    db.trackPendingRequest("m", "p", "connA", true);  // stuck from t=0
-    vi.advanceTimersByTime(PENDING_TIMEOUT_MS / 2);
-    db.trackPendingRequest("m", "p", "connB", true);  // healthy, same model, started later
+    db.trackPendingRequest("m", "p", "connA", true); // stuck from t=0
+    vi.advanceTimersByTime(PENDING_IDLE_TIMEOUT_MS / 2);
+    db.trackPendingRequest("m", "p", "connB", true); // healthy, same model, started later
     expect(global._pendingRequests.byModel[MODEL_KEY]).toBe(2);
 
     // connA's watchdog comes due; connB's is only half elapsed.
-    vi.advanceTimersByTime(PENDING_TIMEOUT_MS / 2 + 10);
+    vi.advanceTimersByTime(PENDING_IDLE_TIMEOUT_MS / 2 + 10);
 
     expect(global._pendingRequests.byAccount.connA).toBeUndefined();
     expect(global._pendingRequests.byAccount.connB[MODEL_KEY]).toBe(1);
@@ -93,13 +103,11 @@ describe("pending request counters", () => {
     expect(global._pendingRequests.byModel[MODEL_KEY]).toBeUndefined();
   });
 
-  it("does not let a watchdog take the process down with it", () => {
-    db.trackPendingRequest("m", "p", "connA", true);
-    const [timer] = global._pendingTimers[`connA|${MODEL_KEY}`] || [];
-    // unref() leaves no readable flag on every runtime, so assert it did not throw
-    // and that the handle is the timer we armed.
-    expect(timer).toBeTruthy();
-    db.trackPendingRequest("m", "p", "connA", false);
-    expect(global._pendingTimers[`connA|${MODEL_KEY}`]).toBeUndefined();
+  it("finishing twice releases one count and clears the group", () => {
+    const handle = db.trackPendingRequest("m", "p", "connA", true);
+    handle.finish();
+    handle.finish();
+    expect(global._pendingRequests.byAccount.connA).toBeUndefined();
+    expect(global._pendingGroups.size).toBe(0);
   });
 });

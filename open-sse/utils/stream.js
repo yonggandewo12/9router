@@ -29,6 +29,7 @@ const STREAM_MODE = {
 // that saw finish_reason without usage must not hold the client's terminal event
 // forever when the upstream stalls with no usage trailer and no [DONE].
 const PENDING_COMPLETION_FLUSH_MS = 3000;
+const CLAUDE_MESSAGE_STOP = "message_stop";
 
 function valueLength(value) {
   if (typeof value === "string") return value.length;
@@ -178,6 +179,7 @@ export function createSSEStream(options = {}) {
     connectionId = null,
     body = null,
     onStreamComplete = null,
+    onTerminal = null,
     apiKey = null,
     credentials = null,
     abortSignal = null
@@ -262,6 +264,7 @@ export function createSSEStream(options = {}) {
     if (finalized) return;
     finalized = true;
     releasePending(Boolean(streamError));
+    onTerminal?.();
 
     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
     let finalUsage = isPassthrough ? usage : state?.usage;
@@ -531,6 +534,9 @@ export function createSSEStream(options = {}) {
             }
           }
 
+          // Stop the activity indicator without closing the transport or finalizing
+          // usage early (Claude passthrough carries its terminal as message_stop).
+          if (payload?.type === CLAUDE_MESSAGE_STOP) onTerminal?.();
           if (!hasValuableContent(payload, FORMATS.OPENAI)) continue;
 
           // Accumulate only the normalized payload that is actually forwarded.
@@ -594,6 +600,9 @@ export function createSSEStream(options = {}) {
         if (isOpenAIResponsesStream && isOpenAIResponsesTerminalEvent(openAIResponsesEventName, parsed)) {
           openAIResponsesTerminalSeen = true;
         }
+
+        // Stop the activity indicator without closing the transport or finalizing usage early.
+        if (parsed.done || parsed.type === CLAUDE_MESSAGE_STOP || openAIResponsesTerminalSeen) onTerminal?.();
 
         // For Ollama: done=true is the final chunk with finish_reason/usage, must translate
         // For other formats: done=true is the [DONE] sentinel, skip
@@ -702,7 +711,6 @@ export function createSSEStream(options = {}) {
     flush(controller) {
       const evtSummary = Object.entries(eventTypeCounts).map(([k, v]) => `${k}=${v}`).join(",") || "none";
       dbg("SSE", `flush | provider=${provider} | model=${model} | recvLines=${sseLineCount} | emitted=${sseEmittedCount} | events=[${evtSummary}]`);
-      if (finalized) return;
       try {
         const remaining = decoder.decode();
         if (remaining) buffer += remaining;
@@ -856,7 +864,7 @@ export function createSSEStream(options = {}) {
   return transformStream;
 }
 
-export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, abortSignal = null) {
+export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, onTerminal = null, abortSignal = null) {
   return createSSEStream({
     mode: STREAM_MODE.TRANSLATE,
     targetFormat,
@@ -869,13 +877,14 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
     connectionId,
     body,
     onStreamComplete,
+    onTerminal,
     apiKey,
     credentials,
     abortSignal
   });
 }
 
-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, abortSignal = null) {
+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, onTerminal = null, abortSignal = null) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
     provider,
@@ -885,6 +894,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
     connectionId,
     body,
     onStreamComplete,
+    onTerminal,
     apiKey,
     abortSignal
   });

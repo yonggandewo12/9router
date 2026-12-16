@@ -282,8 +282,13 @@ function assistantTextLength(responseBody) {
 // `saveFailureUsage` write the usageHistory row the Usage panel and cost totals read
 // (this fork's convention), while `appendLog` is upstream's per-request log line, passed
 // in by chatCore. Optional so a caller without a log sink still bills correctly.
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog = null, pxpipe, perf, reqTag, log }) {
-  trackDone();
+// `trackDone` releases the pending-request count in a finally, so a throw cannot
+// leave the dashboard showing a request that already failed.
+export async function handleNonStreamingResponse(options) {
+  return readNonStreamingResponse(options).finally(options.trackDone);
+}
+
+async function readNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, appendLog = null, pxpipe, perf, reqTag, log }) {
   const contentType = providerResponse.headers.get("content-type") || "";
   let responseBody;
 
