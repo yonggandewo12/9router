@@ -77,7 +77,6 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
     handleError: (error) => {
       if (disconnected) return;
       disconnected = true;
-      onFinish?.();
       cleanupParent();
 
       if (abortTimeout) {
@@ -87,11 +86,15 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
 
       if (error.name === "AbortError") {
         logStream("⚡", "ABORTED");
+        onFinish?.();
         return;
       }
 
       logStream("✗", `ERROR: ${error.message}${error.stack ? `\n    ${error.stack}` : ""}`, true);
+      // onError first: its pending release carries the failure flag; onFinish
+      // must not claim the one-shot releaser with failed=false before it.
       onError?.(error);
+      onFinish?.();
     },
 
     abort: () => abortController.abort()

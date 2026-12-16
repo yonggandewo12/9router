@@ -283,7 +283,16 @@ export async function handleForcedSSEToJson(options) {
   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
   if (!isSSE) return null; // not handled here
 
-  return readForcedSSE(options).finally(options.trackDone);
+  let result;
+  try {
+    result = await readForcedSSE(options);
+  } catch (error) {
+    options.trackDone?.(true);
+    throw error;
+  }
+  const failed = result?.success === false && result.status !== HTTP_STATUS.CLIENT_CLOSED_REQUEST;
+  options.trackDone?.(failed);
+  return result;
 }
 
 async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, perf, reqTag, log, signal = null, maxSSEBytes = MAX_SSE_JSON_BYTES }) {

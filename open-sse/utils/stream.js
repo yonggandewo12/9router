@@ -2,9 +2,8 @@ import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS } from "../translator/formats.js";
 import { PROVIDERS } from "../config/providers.js";
 import { liftReasoningAliases, extractReasoningText } from "../translator/concerns/reasoning.js";
-import { trackPendingRequest } from "@/lib/usageDb.js";
 import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, addBufferToUsage, filterUsageForFormat, canonicalizeUsage, COLORS } from "./usageTracking.js";
-import { parseSSEEvent, splitSSEEventBuffer, splitLineBuffer, hasValuableContent, fixInvalidId, formatSSE, ensureStreamToolCallIds, buildStreamErrorBytes, createPendingReleaser } from "./streamHelpers.js";
+import { parseSSEEvent, splitSSEEventBuffer, splitLineBuffer, hasValuableContent, fixInvalidId, formatSSE, ensureStreamToolCallIds, buildStreamErrorBytes } from "./streamHelpers.js";
 import { restoreToolNames } from "./opencodeFingerprint.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
@@ -241,10 +240,6 @@ export function createSSEStream(options = {}) {
   let finalized = false;
   let completionFlushTimer = null;
 
-  const releasePending = createPendingReleaser(abortSignal, (failed) => {
-    trackPendingRequest(model, provider, connectionId, false, failed);
-  });
-
   if (mode === STREAM_MODE.TRANSLATE && targetFormat === FORMATS.OPENAI && sourceFormat === FORMATS.CLAUDE) {
     state.deferClaudeTerminalForUsage = true;
   }
@@ -263,8 +258,11 @@ export function createSSEStream(options = {}) {
     if (abortSignal && abortListener) { abortSignal.removeEventListener("abort", abortListener); abortListener = null; }
     if (finalized) return;
     finalized = true;
-    releasePending(Boolean(streamError));
-    onTerminal?.();
+    // The pending-request handle belongs to chatCore; finishing it here with a
+    // per-stream stop would release whichever request the shared group yields
+    // first, which is another in-flight turn on the same account+model. The
+    // failure flag keeps the dashboard's error highlight.
+    onTerminal?.(Boolean(streamError));
 
     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
     let finalUsage = isPassthrough ? usage : state?.usage;
@@ -411,6 +409,10 @@ export function createSSEStream(options = {}) {
     reqLogger?.appendConvertedChunk?.(output);
     controller.enqueue(sharedEncoder.encode(output));
     sseEmittedCount++;
+    if (item.type === CLAUDE_MESSAGE_STOP ||
+        (sourceFormat === FORMATS.OPENAI_RESPONSES && isOpenAIResponsesTerminalEvent(item.event, item.data ?? item))) {
+      onTerminal?.(Boolean(streamError));
+    }
   };
 
   // Emit the deferred response.completed now — at [DONE], or when the watchdog
@@ -536,7 +538,7 @@ export function createSSEStream(options = {}) {
 
           // Stop the activity indicator without closing the transport or finalizing
           // usage early (Claude passthrough carries its terminal as message_stop).
-          if (payload?.type === CLAUDE_MESSAGE_STOP) onTerminal?.();
+          if (payload?.type === CLAUDE_MESSAGE_STOP) onTerminal?.(Boolean(streamError));
           if (!hasValuableContent(payload, FORMATS.OPENAI)) continue;
 
           // Accumulate only the normalized payload that is actually forwarded.
@@ -601,8 +603,10 @@ export function createSSEStream(options = {}) {
           openAIResponsesTerminalSeen = true;
         }
 
-        // Stop the activity indicator without closing the transport or finalizing usage early.
-        if (parsed.done || parsed.type === CLAUDE_MESSAGE_STOP || openAIResponsesTerminalSeen) onTerminal?.();
+        // Stop the activity indicator without closing the transport or finalizing
+        // usage early. parsed.done is left to finalizeStream below so a synthesized
+        // incomplete-Responses failure still reaches onTerminal with failed=true.
+        if (parsed.type === CLAUDE_MESSAGE_STOP || openAIResponsesTerminalSeen) onTerminal?.(Boolean(streamError));
 
         // For Ollama: done=true is the final chunk with finish_reason/usage, must translate
         // For other formats: done=true is the [DONE] sentinel, skip
@@ -711,6 +715,7 @@ export function createSSEStream(options = {}) {
     flush(controller) {
       const evtSummary = Object.entries(eventTypeCounts).map(([k, v]) => `${k}=${v}`).join(",") || "none";
       dbg("SSE", `flush | provider=${provider} | model=${model} | recvLines=${sseLineCount} | emitted=${sseEmittedCount} | events=[${evtSummary}]`);
+      if (finalized) return;
       try {
         const remaining = decoder.decode();
         if (remaining) buffer += remaining;

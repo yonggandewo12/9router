@@ -442,6 +442,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       if (onDisconnect) onDisconnect(reason);
     },
     onError: () => releasePending(true),
+    // Completion without a terminal stream event (forced SSE, non-stream) still
+    // releases the count; releasePending is idempotent.
+    onFinish: () => releasePending(),
     onActivity: () => pending?.touch(),
     log, provider, model, reqTag, signal
   });
@@ -622,7 +625,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }
 
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, perf, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
-  const trackDone = () => releasePending();
+  // Called by the stream on terminal events with the failure flag, so a mid-stream
+  // failure still highlights the provider without releasing a sibling's count.
+  const trackDone = (failed = false) => releasePending(failed);
   pending?.touch();
 
   // Provider forced streaming but client wants JSON. The Responses wire always

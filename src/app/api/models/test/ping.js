@@ -53,7 +53,7 @@ async function getInternalHeaders(model) {
     apiKey = (unrestricted || activeKeys[0])?.key || null;
     if (!unrestricted) {
       for (const key of activeKeys) {
-        if (await isRestrictedKeyModelAllowed({ allow: key.access.allow || [] }, model)) {
+        if (await isRestrictedKeyModelAllowed({ allow: key.access?.allow || [] }, model)) {
           apiKey = key.key;
           break;
         }

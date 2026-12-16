@@ -285,7 +285,18 @@ function assistantTextLength(responseBody) {
 // `trackDone` releases the pending-request count in a finally, so a throw cannot
 // leave the dashboard showing a request that already failed.
 export async function handleNonStreamingResponse(options) {
-  return readNonStreamingResponse(options).finally(options.trackDone);
+  let result;
+  try {
+    result = await readNonStreamingResponse(options);
+  } catch (error) {
+    options.trackDone?.(true);
+    throw error;
+  }
+  // createErrorResult paths (bad JSON/SSE, upstream error frame) fail the turn
+  // without throwing; a client abort (499) is not a provider failure.
+  const failed = result?.success === false && result.status !== HTTP_STATUS.CLIENT_CLOSED_REQUEST;
+  options.trackDone?.(failed);
+  return result;
 }
 
 async function readNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, appendLog = null, pxpipe, perf, reqTag, log }) {

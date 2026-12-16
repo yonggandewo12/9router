@@ -223,7 +223,9 @@ describe("A-domain normalized stream accounting", () => {
   });
 
   it("releases pending usage once when an error terminal is followed by flush", async () => {
-    trackPendingRequest.mockClear();
+    // The pending handle belongs to chatCore; the stream reports its single
+    // terminal release (with the failure flag) through onTerminal.
+    const terminal = vi.fn();
     await drive([
       data({ type: "text-delta", text: "partial" }),
       data({ type: "error", error: "failed" }),
@@ -235,9 +237,41 @@ describe("A-domain normalized stream accounting", () => {
       model: "test-model",
       connectionId: "conn-1",
       body: { messages: [] },
+      onTerminal: terminal,
     });
-    const releases = trackPendingRequest.mock.calls.filter((call) => call[3] === false);
-    expect(releases).toHaveLength(1);
+    expect(terminal).toHaveBeenCalledTimes(1);
+    expect(terminal).toHaveBeenLastCalledWith(true);
+  });
+
+  it("reports an incomplete Responses stream as a failed terminal release", async () => {
+    const terminal = vi.fn();
+    await drive([
+      data({ type: "response.created", response: { id: "resp_test" } }),
+      "data: [DONE]\n\n",
+    ], {
+      mode: "translate",
+      targetFormat: "openai-responses",
+      sourceFormat: "openai-responses",
+      provider: "test",
+      model: "test-model",
+      connectionId: "conn-1",
+      body: { messages: [] },
+      onTerminal: terminal,
+    });
+    expect(terminal).toHaveBeenCalledTimes(1);
+    expect(terminal).toHaveBeenLastCalledWith(true);
+  });
+
+  it("calls onError before onFinish so handleError keeps the failure flag", () => {
+    const calls = [];
+    const controller = createStreamController({
+      provider: "test",
+      model: "test-model",
+      onError: () => calls.push("error"),
+      onFinish: () => calls.push("finish"),
+    });
+    controller.handleError(new Error("upstream broke"));
+    expect(calls).toEqual(["error", "finish"]);
   });
 
   it("records CommandCode finish-step usage without a second conversion or estimation", async () => {
@@ -323,6 +357,7 @@ describe("A-domain normalized stream accounting", () => {
   it("releases a stalled attempt only once when abort and error teardown race", async () => {
     trackPendingRequest.mockClear();
     const completed = vi.fn();
+    const terminal = vi.fn();
     const controller = createStreamController({ provider: "test", model: "test-model" });
     const upstream = new ReadableStream({
       start(streamController) {
@@ -340,6 +375,7 @@ describe("A-domain normalized stream accounting", () => {
       body: { messages: [] },
       abortSignal: controller.signal,
       onStreamComplete: completed,
+      onTerminal: terminal,
     });
     const output = pipeWithDisconnect(
       { body: upstream },
@@ -356,7 +392,8 @@ describe("A-domain normalized stream accounting", () => {
 
     expect(completed).toHaveBeenCalledTimes(1);
     expect(completed.mock.calls[0][3].aborted).toBe(true);
-    expect(trackPendingRequest.mock.calls.filter((call) => call[3] === false)).toHaveLength(1);
+    // Abort and error teardown race, but the terminal release fires exactly once.
+    expect(terminal).toHaveBeenCalledTimes(1);
   });
 });
 

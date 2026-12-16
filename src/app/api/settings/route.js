@@ -50,6 +50,9 @@ function validatePromptConfig(config) {
     if (names.has(key)) return "Preset names must be unique";
     names.add(key);
     if (typeof preset.system !== "string" || !Array.isArray(preset.pairs)) return "Invalid prompt preset";
+    if (preset.system.length > CUSTOM_PROMPT_MAX_CHARS) {
+      return `Each preset prompt is limited to ${CUSTOM_PROMPT_MAX_CHARS} characters`;
+    }
     if (preset.pairs.some(pair => !hasText(pair?.user) || !hasText(pair?.assistant))) {
       return "Complete both messages in each pair";
     }

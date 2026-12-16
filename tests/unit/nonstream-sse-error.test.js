@@ -32,6 +32,7 @@ function expectFailed(ctx, result, status) {
   expect(result.status).toBe(status);
   expect(result.response.status).toBe(status);
   expect(ctx.trackDone).toHaveBeenCalledOnce();
+  expect(ctx.trackDone).toHaveBeenCalledWith(true);
   expect(ctx.appendLog).toHaveBeenCalledExactlyOnceWith({ status: `FAILED ${status}` });
   expect(ctx.onRequestSuccess).not.toHaveBeenCalled();
   expect(ctx.reqLogger.logConvertedResponse).not.toHaveBeenCalled();
