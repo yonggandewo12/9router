@@ -61,6 +61,12 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
     throw new Error("Refresh token invalid or reused. Please re-authorize the connection.");
   }
 
+  // "Still valid, not yet refreshable" (e.g. ChatGPT before earliest_refresh_at):
+  // a no-op, not a refresh. Keep the current token and skip the redundant write.
+  if (refreshResult?.noop) {
+    return { connection, refreshed: false };
+  }
+
   if (!refreshResult) {
     // Refresh failed but we still have an accessToken — try with existing token
     if (connection.accessToken) {

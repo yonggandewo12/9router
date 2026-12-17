@@ -1,3 +1,25 @@
+# v0.6.58 (2026-12-17)
+
+A second end-to-end pass over the ChatGPT (SIWC plan) lane and its shared plumbing: the request-preparation path, the refresh no-op contract, the OAuth callback security posture, and parameters a Chat Completions client sends that the Responses hop was silently dropping.
+
+## Fixes
+
+- **Executor: prepare once, retry the same body** — `ChatGptExecutor.execute()` validates and prepares the request a single time and reuses the prepared body on retry via `hookCtx` (executors are process-wide singletons, so the per-call result can never live on `this`). A `refreshCredentials` with no refresh material now answers `false` immediately, so a pasted-token connection fails one refresh instead of sleeping through three attempts; a 403 from the missing plan scope is stamped `x-auth-refresh-skip` and skips the refresh-and-retry burn entirely.
+- **Executor: reject stateful continuations** — `previous_response_id` / `conversation` are refused with a 400 naming the field instead of being stripped silently (the plan endpoint runs `store:false` and cannot honor them; dropping them would lose context without telling the client). Null/empty values still pass.
+- **Refresh no-op contract** — `refreshChatgptToken` returns `{ noop: true }` when the token is still valid but the issuer forbids refreshing yet (before `earliest_refresh_at`); `mergeRefreshedCredentials` turns that into an empty patch and `lastRefreshAt` is only stamped when a token actually rotated. Previously the same token was echoed back and every request re-persisted it with a fresh fake `lastRefreshAt`. `chatgptEarliestRefreshMs` now accepts epoch seconds, epoch milliseconds, numeric strings and ISO strings — multiplying a milliseconds value by 1000 pushed the gate ~50,000 years out and blocked every refresh.
+- **Connection test: refresh outcomes decide validity** — `testOAuthConnection` only treats a refresh result as success when it actually carries a usable token; the truthy error object (`invalid_grant` / `invalid_client`) and a bare `{ refreshToken }` transient failure now mark the connection invalid with the reason. A scope-less ChatGPT token fails fast before any refresh round-trip.
+- **OAuth callback hardening** — the ChatGPT loopback proxy rejects any non-loopback `Origin` (login-CSRF guard), remembers the issued client id only for a matched live session (a foreign callback can no longer poison the host-wide registration), and forgets the registration on `invalid_client` so the next sign-in re-registers without a process restart.
+- **Plan-scope grant surfaced honestly** — a grant without plan usage persists the connection as unavailable but reports a 403 (`PLAN_SCOPE_MISSING`) to the modal and an error page to the loopback browser instead of a green "Connected"; reconnect now honors the grant's explicit activation; pasting a raw JWT access token is refused for chatgpt (an OAuth grant with scopes is required).
+- **Responses hop keeps what clients send** — extra system/developer messages beyond the first become developer input items instead of being dropped; `tool_choice` (string and forced-function shapes), `parallel_tool_calls` and `response_format` → `text.format` (json_schema / json_object / text) now survive the Chat → Responses translation for ChatGPT-plan / Codex / GitHub / Zed clients.
+- **Chat hot path** — the account loop passes `skipLatestRead` to `checkAndRefreshToken`: credentials were just loaded by `getProviderCredentials`, so the redundant latest-token DB read per request is gone (the refresh lock + read-modify-write still serialize concurrent rotations).
+
+## Tests
+
+- Full suite: 655 files / **6,724 passed / 0 failed** (14 expected fail, 103 skipped).
+- New behavior coverage: `chatgpt-executor` (scope gate, prepare-once-on-retry, stateful rejection), `chatgpt-refresh-contract` (earliest_refresh_at parsing incl. the ms-multiplication bug, no-op vs. rotation, error classification), `chatgpt-callback-proxy` (origin guard, client-id poisoning, invalid_client recovery), `chatgpt-oauth-exchange` (raw-token refusal, plan-scope 403, reconnect activation), `chatgpt-connection-test-behavior` (refresh outcomes through the real `testSingleConnection`), `oauth-poll-decision` (Try-After/reopen re-poll fix), `openai-responses-request-controls` (system preservation + tool/structured-output survival).
+
+---
+
 # v0.6.57 (2026-12-17)
 
 End-to-end review of the ChatGPT (SIWC plan) lane found the connection-level "Test" button broken for every chatgpt connection: the provider had no `OAUTH_TEST_CONFIG` entry, so `testSingleConnection` answered `Provider test not supported` regardless of token validity — the same failure mode #4232 fixed for codebuddy-intl.

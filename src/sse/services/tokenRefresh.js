@@ -238,7 +238,10 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
 
   // Adopt latest DB tokens: OpenAI rotates the refresh token on every refresh, and
   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
-  if (creds.connectionId) {
+  // Callers that JUST loaded the connection (e.g. the chat handler's account loop)
+  // can pass skipLatestRead to avoid a redundant per-request DB read; the refresh
+  // lock + DB read-modify-write still serialize concurrent rotations safely.
+  if (creds.connectionId && options?.skipLatestRead !== true) {
     const latest = await getProviderConnectionById(creds.connectionId).catch(() => null);
     const latestRefreshMs = Date.parse(latest?.lastRefreshAt || "");
     const credsRefreshMs = Date.parse(creds.lastRefreshAt || "");

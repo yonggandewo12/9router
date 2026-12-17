@@ -131,8 +131,13 @@ async function saveOAuthConnection(provider, data, reconnectConnectionId) {
   const { name, priority, isActive, providerSpecificData, expiresAt, ...tokenFields } = data;
   // Drop empty values so a provider that omits e.g. email doesn't blank the stored one.
   const fresh = Object.fromEntries(Object.entries(tokenFields).filter(([, v]) => v != null));
+  // A provider that reports an explicit activation (ChatGPT plan-scope grant)
+  // must have it honored on reconnect too, matching the loopback-proxy path.
+  // Providers that omit isActive keep the user's pause/enable choice untouched.
+  const activation = isActive === undefined ? {} : { isActive };
   const updated = await updateProviderConnection(existing.id, {
     ...fresh,
+    ...activation,
     expiresAt,
     ...(providerSpecificData
       ? { providerSpecificData: { ...(existing.providerSpecificData || {}), ...providerSpecificData } }
@@ -732,6 +737,17 @@ export async function POST(request, { params }) {
           expiresAt: tokenData.expiresIn ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString() : null,
           testStatus: tokenData.isActive === false ? "unavailable" : "active",
         }, reconnectConnectionId);
+        // Plan scope was not granted: do not report success. The connection is
+        // persisted as unavailable so the user can re-authorize, but the modal
+        // must surface the reason instead of a green "Connected".
+        if (tokenData.isActive === false) {
+          session.status = "error";
+          session.error = tokenData.lastError || "ChatGPT plan usage was not authorized. Sign in again and allow plan usage.";
+          return NextResponse.json(
+            { error: session.error, code: "PLAN_SCOPE_MISSING", connectionId: connection?.id },
+            { status: 403 }
+          );
+        }
         if (proxyPoolId && connection?.id) {
           try {
             await updateProviderConnection(connection.id, {
@@ -757,6 +773,15 @@ export async function POST(request, { params }) {
 
       // Detect if "code" is actually a raw JWT access token (starts with eyJ)
       if (code && code.startsWith("eyJ") && code.includes(".")) {
+        // ChatGPT plan requires an OAuth grant carrying the plan-usage scope; a
+        // pasted access token has no scopes and would be permanently rejected by
+        // the executor. Refuse it here instead of creating a dead connection.
+        if (provider === "chatgpt") {
+          return NextResponse.json(
+            { error: "ChatGPT plan connections must be created via Sign in with ChatGPT, not a pasted access token.", code: "CHATGPT_TOKEN_IMPORT_UNSUPPORTED" },
+            { status: 400 }
+          );
+        }
         const { extractCodexAccountInfo } = await import("@/lib/oauth/providers");
         const info = extractCodexAccountInfo(code);
 

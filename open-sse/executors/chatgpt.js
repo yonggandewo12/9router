@@ -6,11 +6,14 @@ import { errorResponse } from "../utils/error.js";
 
 // Params the ChatGPT plan endpoint rejects. Everything else passes through.
 const OMIT_FIELDS = [
-  "background", "conversation", "max_output_tokens", "max_tokens", "max_completion_tokens",
+  "background", "max_output_tokens", "max_tokens", "max_completion_tokens",
   "max_tool_calls", "metadata", "moderation", "multi_agent", "prompt",
   "prompt_cache_retention", "safety_identifier", "temperature", "top_logprobs",
-  "top_p", "truncation", "user", "previous_response_id",
+  "top_p", "truncation", "user",
 ];
+// Server-side conversation state the plan endpoint (store:false) cannot honor.
+// Dropping these silently loses context, so the request is rejected instead.
+const STATEFUL_FIELDS = ["previous_response_id", "conversation"];
 // Tools executed server-side by ChatGPT; client tools move into additional_tools.
 const HOSTED_TOOL_TYPES = new Set(["web_search", "web_search_preview"]);
 const CLIENT_TOOL_TYPES = new Set(["function", "custom"]);
@@ -32,7 +35,18 @@ function checkTools(tools, depth = 0) {
 }
 
 export function prepareChatGptRequest(model, source) {
-  const body = { ...(source || {}), model, store: false, stream: true };
+  const src = source || {};
+  // The plan endpoint runs store:false and cannot resume a stored response or
+  // conversation. Reject rather than silently drop the continuation reference.
+  // A null/empty value means "no continuation" and is harmless.
+  for (const key of STATEFUL_FIELDS) {
+    const v = src[key];
+    if (typeof v === "string" ? v.trim() !== "" : v != null) {
+      throw new Error(`ChatGPT plan does not support ${key}; send the full conversation as input.`);
+    }
+  }
+
+  const body = { ...src, model, store: false, stream: true };
   for (const key of Object.keys(body)) if (key.startsWith("_")) delete body[key];
   for (const key of OMIT_FIELDS) delete body[key];
 
@@ -75,34 +89,49 @@ export class ChatGptExecutor extends BaseExecutor {
     };
   }
 
-  transformRequest(model, body) {
-    return prepareChatGptRequest(model, body);
+  transformRequest(model, body, stream, credentials, hookCtx = {}) {
+    // Prepare once per execute() and reuse on retry. Executors are process-wide
+    // singletons, so the prepared body lives in the per-call hookCtx, not `this`.
+    if (hookCtx && hookCtx.__chatgptPrepared) return hookCtx.__chatgptPrepared;
+    const prepared = prepareChatGptRequest(model, body);
+    if (hookCtx) hookCtx.__chatgptPrepared = prepared;
+    return prepared;
   }
 
-  refreshCredentials(credentials, log, proxyOptions = null) {
+  async refreshCredentials(credentials, log, proxyOptions = null) {
+    // No refresh material (e.g. a pasted access token): answer `false` so the
+    // retry loop stops immediately instead of sleeping 1s+2s on a dead token.
+    if (!credentials?.refreshToken) return false;
     return refreshProviderCredentials("chatgpt", credentials, log, proxyOptions);
   }
 
   async execute(input) {
     const scopeOk = hasChatGptPlanScope(input.credentials?.providerSpecificData?.scopes);
     if (!scopeOk) {
+      // Local authorization failure, not an upstream auth failure: skip the
+      // refresh-and-retry path (it would burn a rotation + 3s and cool the account).
       return {
         response: errorResponse(
           403,
-          "ChatGPT plan usage has not been authorized. Sign in again and allow plan usage."
+          "ChatGPT plan usage has not been authorized. Sign in again and allow plan usage.",
+          { "x-auth-refresh-skip": "1" }
         ),
       };
     }
+    // Validate + prepare once; transformRequest reuses this via hookCtx.
+    const ctx = input.hookCtx || {};
+    let prepared;
     try {
-      prepareChatGptRequest(input.model, input.body);
-    } catch {
+      prepared = prepareChatGptRequest(input.model, input.body);
+    } catch (error) {
       return {
         response: errorResponse(
           400,
-          "This request contains unsupported ChatGPT input or tools. Check the ChatGPT preview limitations."
+          error?.message || "This request contains unsupported ChatGPT input or tools. Check the ChatGPT preview limitations."
         ),
       };
     }
-    return super.execute({ ...input, stream: true });
+    ctx.__chatgptPrepared = prepared;
+    return super.execute({ ...input, stream: true, hookCtx: ctx });
   }
 }

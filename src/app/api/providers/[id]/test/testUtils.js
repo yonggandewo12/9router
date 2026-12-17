@@ -29,6 +29,7 @@ import {
 import {
   refreshProviderCredentials,
   shouldRefreshCredentials,
+  isUnrecoverableRefreshError,
 } from "open-sse/services/oauthCredentialManager.js";
 import {
   GEMINI_CONFIG,
@@ -499,15 +500,38 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
   let refreshed = false;
   let newTokens = null;
 
+  // ChatGPT plan: a token without the plan-usage scope can never serve a request,
+  // regardless of expiry. Check before refreshing so a scope-less token fails
+  // fast instead of burning a refresh round-trip.
+  if (connection.provider === "chatgpt") {
+    const { hasChatGptPlanScope } = await import("open-sse/config/chatgpt.js");
+    if (!hasChatGptPlanScope(connection.providerSpecificData?.scopes)) {
+      return { valid: false, error: "ChatGPT plan usage was not authorized. Sign in again and allow plan usage.", refreshed: false };
+    }
+  }
+
   const tokenExpired = isTokenExpired(connection);
   if (config.refreshable && tokenExpired && connection.refreshToken) {
     const tokens = await refreshOAuthToken(connection);
-    if (tokens) {
-      accessToken = config.useApiKey ? (tokens.apiKey || tokens.accessToken) : tokens.accessToken;
+    // A refresh result is only a success when it actually carries a usable token.
+    // refreshProviderCredentials returns the error object on invalid_grant /
+    // invalid_client, and a bare { refreshToken } on a transient failure — both
+    // truthy, neither a refreshed credential. Treating them as success marked
+    // dead/expired ChatGPT connections "active".
+    const refreshedToken = tokens && !tokens.error && !isUnrecoverableRefreshError(tokens)
+      ? (config.useApiKey ? (tokens.apiKey || tokens.accessToken) : tokens.accessToken)
+      : null;
+    if (refreshedToken) {
+      accessToken = refreshedToken;
       refreshed = true;
       newTokens = tokens;
     } else {
-      return { valid: false, error: "Token expired and refresh failed", refreshed: false };
+      const reason = tokens?.code || tokens?.error;
+      return {
+        valid: false,
+        error: reason ? `Token expired and refresh failed (${reason})` : "Token expired and refresh failed",
+        refreshed: false,
+      };
     }
   }
 

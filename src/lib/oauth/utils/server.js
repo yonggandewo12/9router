@@ -1646,6 +1646,12 @@ export function rememberChatGptClientId(clientId) {
   return chatgptIssuedClientId;
 }
 
+// Drop a registration the issuer rejected (invalid_client) so the next sign-in
+// can dynamically register a fresh client instead of reusing the dead one.
+export function forgetChatGptClientId() {
+  chatgptIssuedClientId = "";
+}
+
 export function getChatGptClientId() {
   return chatgptIssuedClientId;
 }
@@ -1699,6 +1705,13 @@ export function startChatGptProxy() {
     }
 
     const server = http.createServer(async (req, res) => {
+      // Anti-CSRF: genuine OAuth redirects are top-level navigations (no Origin).
+      // A cross-site page hitting 127.0.0.1 always sends Origin: https://attacker.
+      if (!isLoopbackOrigin(req.headers.origin)) {
+        res.writeHead(403, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(renderCodexResultPage(false, "Cross-origin callback rejected"));
+        return;
+      }
       const url = new URL(req.url, "http://localhost");
       if (url.pathname !== "/auth/callback" && url.pathname !== "/callback") {
         res.writeHead(404);
@@ -1713,14 +1726,15 @@ export function startChatGptProxy() {
       const errorParam = url.searchParams.get("error");
       const session = state ? chatgptPendingExchanges.get(state) : null;
 
-      // Keep the issued registration even if this exchange fails.
-      if (clientId) rememberChatGptClientId(clientId);
-
       if (!session) {
         res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
         res.end(renderCodexResultPage(false, "This sign-in expired or was not started here. Start again."));
         return;
       }
+
+      // Only remember the issued registration for a matched, live session — never
+      // for an unmatched/foreign callback, which could poison the host-wide id.
+      if (clientId) rememberChatGptClientId(clientId);
 
       let keepListening = false;
       try {
@@ -1773,6 +1787,18 @@ export function startChatGptProxy() {
         }
         await persistOAuthProxyPool(connection, proxyPoolId, "chatgpt");
 
+        // Plan scope not granted: the connection is stored unavailable, but the
+        // browser must not see a green "Authentication Successful". Surface the
+        // reason and let the modal poll an error state.
+        if (tokenData.isActive === false) {
+          session.status = "error";
+          session.error = tokenData.lastError || "ChatGPT plan usage was not authorized. Sign in again and allow plan usage.";
+          session.connectionId = connection.id;
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(renderCodexResultPage(false, session.error));
+          return;
+        }
+
         session.status = "done";
         session.connectionId = connection.id;
         session.email = connection.email;
@@ -1802,6 +1828,10 @@ export function startChatGptProxy() {
             // The retry could not be prepared; surface the original failure.
           }
         }
+        // The issuer rejected this host's registration: forget it so the next
+        // sign-in dynamically registers a fresh client instead of reusing the
+        // dead id (which would otherwise require a process restart to recover).
+        if (err?.code === "invalid_client") forgetChatGptClientId();
         session.status = "error";
         session.error = err.message;
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });

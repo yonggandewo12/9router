@@ -6,6 +6,10 @@ import {
 } from "./tokenRefresh.js";
 import { PROVIDER_OAUTH } from "../providers/index.js";
 
+// Re-export so callers that already depend on this module can classify refresh
+// errors without a second import from tokenRefresh.js.
+export { isUnrecoverableRefreshError } from "./tokenRefresh.js";
+
 // Single source: codex.oauth.maxRefreshAgeMs (8 days) — proactive refresh window
 export const CODEX_MAX_REFRESH_AGE_MS = PROVIDER_OAUTH["codex"]?.maxRefreshAgeMs;
 
@@ -76,6 +80,10 @@ export function mergeProviderSpecificData(existing, next) {
 export function mergeRefreshedCredentials(provider, currentCredentials, refreshedCredentials, nowMs = Date.now()) {
   if (!refreshedCredentials) return null;
   if (isUnrecoverableRefreshError(refreshedCredentials)) return refreshedCredentials;
+  // "Still valid, not yet refreshable" (e.g. ChatGPT before earliest_refresh_at):
+  // an explicit no-op. Return an empty patch so callers neither re-persist the
+  // unchanged credentials nor stamp a fake lastRefreshAt.
+  if (refreshedCredentials.noop) return {};
 
   const next = {};
   const nowIso = new Date(nowMs).toISOString();
@@ -127,7 +135,24 @@ export function mergeRefreshedCredentials(provider, currentCredentials, refreshe
     next.refreshToken ||
     next.copilotToken
   ) {
-    next.lastRefreshAt = refreshedCredentials.lastRefreshAt || nowIso;
+    // A "still valid, not yet refreshable" result can echo the SAME access token
+    // (ChatGPT before earliest_refresh_at). That is a no-op, not a refresh: stamping
+    // lastRefreshAt would make every request look refreshed and trigger a redundant
+    // DB write while expiresAt never moves. Only stamp when something actually changed.
+    const accessTokenUnchanged =
+      next.accessToken && next.accessToken === currentCredentials?.accessToken;
+    const refreshTokenUnchanged =
+      !refreshedCredentials.refreshToken ||
+      next.refreshToken === currentCredentials?.refreshToken;
+    const nothingRotated =
+      accessTokenUnchanged &&
+      refreshTokenUnchanged &&
+      !next.apiKey &&
+      !next.token &&
+      !next.copilotToken;
+    if (!nothingRotated || PROVIDER_OAUTH[provider]?.trackRefreshAt) {
+      next.lastRefreshAt = refreshedCredentials.lastRefreshAt || nowIso;
+    }
   }
 
   return next;

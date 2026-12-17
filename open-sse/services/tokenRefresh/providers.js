@@ -992,8 +992,21 @@ const CHATGPT_UNRECOVERABLE_CODES = new Set([
 ]);
 
 function chatgptEarliestRefreshMs(value) {
-  if (typeof value === "number") return value * 1000;
-  if (typeof value === "string") return Date.parse(value);
+  // Accept epoch seconds, epoch milliseconds, numeric strings and ISO strings.
+  // A bare number below 1e12 is seconds; at/above it is already milliseconds
+  // (same convention as oauthCredentialManager.parseTimeMs). Multiplying a ms
+  // value by 1000 pushed the gate ~50,000 years out and blocked every refresh.
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return n < 1e12 ? n * 1000 : n;
+    }
+    return Date.parse(trimmed);
+  }
   return 0;
 }
 
@@ -1008,12 +1021,11 @@ export async function refreshChatgptToken(credentials, log, proxyOptions = null)
   const expiresMs = Date.parse(credentials.expiresAt || "");
   if (Number.isFinite(earliestMs) && earliestMs > Date.now()) {
     if (credentials.accessToken && expiresMs > Date.now()) {
-      return {
-        accessToken: credentials.accessToken,
-        refreshToken: credentials.refreshToken,
-        expiresAt: credentials.expiresAt,
-        providerSpecificData: credentials.providerSpecificData,
-      };
+      // Token is still valid and the issuer forbids refreshing yet. This is a
+      // no-op, NOT a refresh: return no token fields so the caller neither
+      // re-persists the unchanged credentials nor stamps a fake lastRefreshAt
+      // (which would look refreshed on every request while expiresAt never moves).
+      return { noop: true };
     }
     return { error: "temporary_refresh_error", code: "refresh_not_ready", status: 503 };
   }

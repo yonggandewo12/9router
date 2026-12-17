@@ -349,8 +349,19 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
       if (!hasSystemMessage) {
         result.instructions = extractInstructionsText(msg.content);
         hasSystemMessage = true;
+        continue;
       }
-      continue; // Skip instruction messages in input
+      // Additional system/developer messages must not be silently dropped: keep
+      // them as developer input items so their guidance still reaches the model.
+      const extraText = extractInstructionsText(msg.content);
+      if (extraText) {
+        result.input.push({
+          type: RESPONSES_ITEM.MESSAGE,
+          role: ROLE.DEVELOPER,
+          content: [{ type: RESPONSES_ITEM.INPUT_TEXT, text: extraText }],
+        });
+      }
+      continue;
     }
 
     // Convert user/assistant messages to input items
@@ -458,6 +469,34 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
   if (body.reasoning_effort !== undefined) result.reasoning = { effort: body.reasoning_effort, summary: "auto" };
   if (body.service_tier !== undefined) result.service_tier = body.service_tier;
   if (body.prompt_cache_key !== undefined) result.prompt_cache_key = body.prompt_cache_key;
+
+  // Tool/structured-output controls a Chat Completions client sets must survive
+  // the hop to the Responses wire (only emitted when present, so providers that
+  // never send them are unchanged).
+  if (body.tool_choice !== undefined) {
+    const tc = body.tool_choice;
+    if (tc && typeof tc === "object" && !Array.isArray(tc)) {
+      // Chat shape { type:"function", function:{ name } } → Responses { type:"function", name }.
+      const name = tc.function?.name ?? tc.name;
+      result.tool_choice = name ? { type: tc.type || OPENAI_BLOCK.FUNCTION, name } : tc;
+    } else {
+      result.tool_choice = tc; // "auto" | "none" | "required"
+    }
+  }
+  if (body.parallel_tool_calls !== undefined) result.parallel_tool_calls = body.parallel_tool_calls;
+  // An explicit Responses `text` field wins; otherwise map Chat response_format.
+  if (body.text !== undefined) {
+    result.text = body.text;
+  } else if (body.response_format !== undefined) {
+    const rf = body.response_format;
+    if (rf?.type === "json_schema" && rf.json_schema) {
+      result.text = { format: { type: "json_schema", ...rf.json_schema } };
+    } else if (rf?.type === "json_object") {
+      result.text = { format: { type: "json_object" } };
+    } else if (rf?.type === "text") {
+      result.text = { format: { type: "text" } };
+    }
+  }
 
   return result;
 }

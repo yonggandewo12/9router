@@ -4,6 +4,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
 import { Modal, Button, Input } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+import { beginOAuthPoll, oauthPollDecision, OAUTH_POLL_INTERVAL_MS } from "@/shared/utils/oauthPoll";
 
 // Providers using the dynamic-port local callback proxy.
 // Browser OAuth: popup → auto callback → auto exchange → poll-status.
@@ -572,6 +573,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     if (isOpen) return;
     pollingAbortRef.current = true;
     openedRef.current = false;
+    callbackProcessedRef.current = false;
     stopOwnedProxy();
     flowRef.current = { proxyStarted: false, proxyProvider: null, stopSent: false };
   }, [isOpen, provider, stopOwnedProxy]);
@@ -589,45 +591,52 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
             ? authData.proxyProvider
             : null;
     if (!pollProvider || !authData?.state) return;
-    if (callbackProcessedRef.current) return;
+    // A new sign-in attempt (Try Again / reopen) must poll even if a previous
+    // attempt set the processed flag. Reset it here, before the guard, because
+    // this effect runs before the listener effect that also resets it.
+    callbackProcessedRef.current = beginOAuthPoll().processed;
+    // Re-arm the shared abort flag so a prior close does not stop this attempt.
+    pollingAbortRef.current = false;
     let cancelled = false;
-    const POLL_INTERVAL_MS = 1500;
-    // Google's consent/plan-upgrade screen can run past 5 minutes; its proxy
-    // keeps the listener for 10, so poll at least that long.
-    const MAX_ATTEMPTS = pollProvider === "google-ai-plan" ? 400 : 200;
     let attempts = 0;
 
     const tick = async () => {
-      if (cancelled || callbackProcessedRef.current) return;
+      if (cancelled || pollingAbortRef.current || callbackProcessedRef.current) return;
       attempts += 1;
+      let status = null;
+      let pollError = null;
       try {
-          const res = await fetch(`/api/oauth/${pollProvider}/poll-status?state=${encodeURIComponent(authData.state)}`);
+        const res = await fetch(`/api/oauth/${pollProvider}/poll-status?state=${encodeURIComponent(authData.state)}`);
         const data = await res.json();
-        if (cancelled || callbackProcessedRef.current) return;
-        if (data.status === "done") {
-          callbackProcessedRef.current = true;
-          setStep("success");
-          onSuccessRef.current?.();
-          return;
-        }
-        if (data.status === "error") {
-          callbackProcessedRef.current = true;
-          setError(data.error || "Authentication failed");
-          setStep("error");
-          return;
-        }
+        status = data.status;
+        pollError = data.error;
       } catch {
         // Network error, keep polling
       }
-      if (attempts >= MAX_ATTEMPTS) {
+      if (cancelled || pollingAbortRef.current || callbackProcessedRef.current) return;
+      const decision = oauthPollDecision({ provider: pollProvider, attempts, processed: callbackProcessedRef.current, cancelled, status });
+      if (decision.action === "done") {
+        callbackProcessedRef.current = true;
+        setStep("success");
+        onSuccessRef.current?.();
+        return;
+      }
+      if (decision.action === "error") {
+        callbackProcessedRef.current = true;
+        setError(pollError || "Authentication failed");
+        setStep("error");
+        return;
+      }
+      if (decision.action === "timeout") {
         callbackProcessedRef.current = true;
         setError("Authentication timeout");
         setStep("error");
         return;
       }
-      setTimeout(tick, POLL_INTERVAL_MS);
+      if (decision.action === "stop") return;
+      setTimeout(tick, OAUTH_POLL_INTERVAL_MS);
     };
-    setTimeout(tick, POLL_INTERVAL_MS);
+    setTimeout(tick, OAUTH_POLL_INTERVAL_MS);
     return () => { cancelled = true; };
   }, [authData]);
 
