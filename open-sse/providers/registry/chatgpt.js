@@ -32,6 +32,7 @@ const chatgpt = {
     baseUrl: CHATGPT_RESPONSES_URL,
     format: "openai-responses",
     forceStream: true,
+    thinkingFormat: "openai-responses",
     headers: {
       "User-Agent": "9Router",
     },

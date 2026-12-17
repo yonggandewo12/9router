@@ -7,6 +7,7 @@ import {
   applyThinking,
 } from "../../open-sse/translator/concerns/thinkingUnified.js";
 import { extractReasoningText } from "../../open-sse/translator/concerns/reasoning.js";
+import { getThinkingLevels } from "../../open-sse/providers/thinkingLevels.js";
 
 const apply = (targetFormat, model, body, provider) => {
   const b = JSON.parse(JSON.stringify(body));
@@ -352,5 +353,47 @@ describe("transport-declared thinkingFormat (Responses endpoints)", () => {
   it("a provider without the declaration keeps its existing Responses behaviour (control)", () => {
     const out = apply("openai-responses", "oc/space-bunny-free", chatBody("high"), "oc");
     expect(out.reasoning_effort).toBe("high");
+  });
+
+  it("ChatGPT Plan /responses uses nested reasoning even when GPT capabilities declare a chat format", () => {
+    for (const effort of ["minimal", "low", "medium", "high", "xhigh"]) {
+      const out = apply("openai-responses", "gpt-6-luna", { input: [], reasoning_effort: effort }, "chatgpt");
+      expect(out.reasoning).toEqual({ effort, summary: "auto" });
+      expect(out.reasoning_effort).toBeUndefined();
+    }
+  });
+
+  it("ChatGPT Plan omits reasoning when thinking is disabled", () => {
+    const out = apply("openai-responses", "gpt-6-luna", { input: [], reasoning_effort: "none" }, "chatgpt");
+    expect(out.reasoning).toBeUndefined();
+    expect(out.reasoning_effort).toBeUndefined();
+  });
+
+  it("ChatGPT Plan applies a captured provider-level effort to the Responses shape", () => {
+    const body = { input: [{ role: "user", content: "hi" }] };
+    applyThinking("openai-responses", "gpt-6-luna", body, "chatgpt", { mode: "level", level: "high" });
+    expect(body.reasoning).toEqual({ effort: "high", summary: "auto" });
+    expect(body.reasoning_effort).toBeUndefined();
+  });
+
+  it("ChatGPT Plan uses nested reasoning for other GPT-6 models", () => {
+    for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"]) {
+      const out = apply("openai-responses", model, { input: [], reasoning_effort: "high" }, "chatgpt");
+      expect(out.reasoning).toEqual({ effort: "high", summary: "auto" });
+      expect(out.reasoning_effort).toBeUndefined();
+    }
+  });
+
+  it("ChatGPT Plan exposes only the effort values its Responses endpoint accepts", () => {
+    expect(getThinkingLevels("chatgpt", "gpt-6-luna")).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
+    // Aliases resolve to the canonical provider id before level lookup.
+    expect(getThinkingLevels("cgt", "gpt-6-luna")).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
+    expect(getThinkingLevels("siwc", "gpt-6-luna")).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
+  });
+
+  it("ChatGPT Plan keeps max effort instead of clamping it to xhigh", () => {
+    const out = apply("openai-responses", "gpt-6-luna", { input: [], reasoning_effort: "max" }, "chatgpt");
+    expect(out.reasoning).toEqual({ effort: "max", summary: "auto" });
+    expect(out.reasoning_effort).toBeUndefined();
   });
 });

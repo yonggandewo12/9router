@@ -4,6 +4,16 @@ import { getCapabilitiesForModel } from "./capabilities.js";
 import { matchPattern } from "./pricing.js";
 import { resolveKiroEffortPath } from "../config/kiroConstants.js";
 import { getProviderModels } from "../config/providerModels.js";
+import REGISTRY from "../providers/registry/index.js";
+
+// Inverse of the registry alias maps: alias ("ag"/"cgt"/"siwc"/…) → canonical id.
+// Same derivation as services/model.js ALIAS_TO_PROVIDER_ID (id→id, alias→id, aliases[]→id).
+const ALIAS_TO_ID = {};
+for (const entry of REGISTRY) {
+  ALIAS_TO_ID[entry.id] = entry.id;
+  if (entry.alias) ALIAS_TO_ID[entry.alias] = entry.id;
+  for (const a of entry.aliases || []) ALIAS_TO_ID[a] = entry.id;
+}
 
 // Shared level sets (deduped) — verified against provider docs + wire in thinkingUnified.applyFormat.
 const L = {
@@ -35,6 +45,9 @@ const FORMAT_LEVELS = {
 };
 
 const CODEX_GPT_5_6_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+// ChatGPT Plan's Responses endpoint accepts none/low/medium/high/xhigh/max;
+// unlike the generic OpenAI ladder it rejects "minimal".
+const CHATGPT_PLAN_EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 
 // Opus/Sonnet 4.6 lack xhigh (Anthropic + Kiro docs) — keep the 4-level+max set.
 const CLAUDE_NO_XHIGH = ["none", "low", "medium", "high", "max"];
@@ -58,6 +71,7 @@ const PATTERN_THINKING = [
   { provider: "codex", pattern: "*gpt-5.6-sol*", levels: [...CODEX_GPT_5_6_LEVELS, "ultra"] },
   { provider: "codex", pattern: "*gpt-5.6-terra*", levels: [...CODEX_GPT_5_6_LEVELS, "ultra"] },
   { provider: "codex", pattern: "*gpt-5.6-luna*", levels: CODEX_GPT_5_6_LEVELS },
+  { provider: "chatgpt", pattern: "*gpt-*", levels: CHATGPT_PLAN_EFFORT_LEVELS },
   { pattern: "*codex*", levels: ["low", "medium", "high", "xhigh"] }, // codex cannot disable thinking
   // The HTTP free lane (the default transport) takes the whole OpenAI enum on this
   // id — probed live: none|minimal|low|medium|high|xhigh|max all 200. The one
@@ -123,7 +137,9 @@ const isOpenAICompatibleNode = (provider) => String(provider || "").startsWith("
 
 // Returns valid thinking levels for a model, or null when the model has no reasoning.
 export function getThinkingLevels(provider, model) {
-  const normalizedProvider = provider === "ag" ? "antigravity" : provider;
+  // PATTERN_THINKING entries are keyed by canonical registry id; callers may pass
+  // any alias (ag, cgt, siwc, …), so normalize through the registry alias map.
+  const normalizedProvider = ALIAS_TO_ID[provider] || provider;
   if (normalizedProvider === "kiro" && resolveKiroEffortPath(model) === null) return null;
   const caps = getCapabilitiesForModel(normalizedProvider, model);
   if (!caps.reasoning) return null;

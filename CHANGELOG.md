@@ -1,3 +1,21 @@
+# v0.6.56 (2026-12-17)
+
+ChatGPT Plan (cgt) reasoning-effort requests reached the upstream Responses endpoint with a top-level `reasoning_effort`, which the endpoint rejects with `400 Unsupported parameter: reasoning_effort` — every dashboard model test and any client sending the field failed.
+
+## Fixes
+
+- **ChatGPT Plan thinking wire**: the chatgpt registry transport now declares `thinkingFormat: "openai-responses"`, so `resolveFormat()` picks the Responses shape over the GPT chat capability entry and effort lands as `reasoning: { effort, summary: "auto" }` with the top-level field removed (same declaration pattern Muse and OpenCode Go already use).
+- **ChatGPT Plan effort ladder**: a `chatgpt` `PATTERN_THINKING` entry advertises `none/low/medium/high/xhigh/max`. Live probes showed the endpoint rejects `minimal` (`Supported values are: 'none', 'low', 'medium', 'high', 'xhigh', and 'max'`) and accepts `max` natively; the generic OpenAI ladder advertised both wrongly.
+- **Alias-normalized level lookup**: `getThinkingLevels` now resolves any registry alias (`ag`, `cgt`, `siwc`, `chatgpt-plan`, …) through a canonical id map derived from the registry, replacing the single hard-coded `ag` special case — a level picked under one alias can no longer disagree with the same model under another.
+
+## Tests
+
+- Full suite: 629 files / **6,662 passed / 0 failed** (14 expected fail, 103 skipped).
+- New `thinking-unified` regressions pin the ChatGPT Plan nested-reasoning wire for all advertised efforts, the `none`-omission, provider-level captured intent, `max` passthrough, and the alias-consistent level ladder.
+- Gates: `npm run build` green; ESLint 0 errors; providers / alias / oauth-urls baselines byte-for-byte equal (baseline snapshot updated for the new transport field).
+
+---
+
 # v0.6.55 (2026-12-16)
 
 Merged upstream `44e0aa4f` (v0.6.3, 11 commits) and completed the merge-pass review. Upstream brings prompt presets with example conversation pairs, a redesigned dashboard key editor, a new activity-driven usage topology, a subsetted Material Symbols icon font, Claude tool-card fixes and more; this release also repairs the pending-request lifecycle around the merged stream code and restores the `flush()` finalization guard.
