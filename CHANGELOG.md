@@ -1,3 +1,20 @@
+# v0.6.57 (2026-12-17)
+
+End-to-end review of the ChatGPT (SIWC plan) lane found the connection-level "Test" button broken for every chatgpt connection: the provider had no `OAUTH_TEST_CONFIG` entry, so `testSingleConnection` answered `Provider test not supported` regardless of token validity — the same failure mode #4232 fixed for codebuddy-intl.
+
+## Fixes
+
+- **ChatGPT plan connection test**: a `chatgpt` entry now uses the `checkExpiry` strategy — the token's expiry drives validity, with no live Responses probe (a probe would spend plan quota; Codex keeps its zero-cost invalid-body probe on its own backend). An expired token refreshes through `refreshProviderCredentials`, which delegates to `refreshChatgptToken` and its issued `oaiapp_` client id / `earliest_refresh_at` gates; refreshed tokens persist to the connection like every other refreshable OAuth provider.
+- **Refresh delegation**: the dashboard test route's `refreshOAuthToken` allow-list now includes `chatgpt`, so a proactive refresh inside a connection test no longer falls through to the generic form-encoded refresh (which would POST without the resource parameter the SIWC token endpoint requires).
+
+## Tests
+
+- Full suite: 630 files / **6,666 passed / 0 failed** (14 expected fail, 103 skipped).
+- New `chatgpt-connection-test-config` regression pins the config entry, the quota-free `checkExpiry` strategy (no `url:`/`body:` on the entry), the refresh delegation, and the Codex probe regression guard.
+- Gates: `npm run build` green; ESLint 0 errors; providers / alias / oauth-urls baselines byte-for-byte equal.
+
+---
+
 # v0.6.56 (2026-12-17)
 
 ChatGPT Plan (cgt) reasoning-effort requests reached the upstream Responses endpoint with a top-level `reasoning_effort`, which the endpoint rejects with `400 Unsupported parameter: reasoning_effort` — every dashboard model test and any client sending the field failed.

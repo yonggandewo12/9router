@@ -54,6 +54,11 @@ const OAUTH_TEST_CONFIG = {
     refreshable: true,
   },
   claude: { checkExpiry: true, refreshable: true },
+  // ChatGPT (SIWC) plan: the Responses endpoint only proves auth by spending
+  // quota, so probe identity instead — a refresh POST is both the credential
+  // proof and the cheapest authenticated call (refreshChatgptToken enforces the
+  // issued oaiapp_ client id and earliest_refresh_at itself).
+  chatgpt: { checkExpiry: true, refreshable: true },
   codex: {
     url: "https://chatgpt.com/backend-api/codex/responses",
     method: "POST",
@@ -386,7 +391,8 @@ async function refreshOAuthToken(connection) {
       provider === "codearts" ||
       provider === "nous" ||
       provider === "opencode-go" ||
-      provider === "opencode-zen"
+      provider === "opencode-zen" ||
+      provider === "chatgpt"
     ) {
       return await refreshProviderCredentials(provider, connection, console);
     }
