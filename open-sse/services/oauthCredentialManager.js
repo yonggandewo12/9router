@@ -79,11 +79,7 @@ export function mergeProviderSpecificData(existing, next) {
 
 export function mergeRefreshedCredentials(provider, currentCredentials, refreshedCredentials, nowMs = Date.now()) {
   if (!refreshedCredentials) return null;
-  if (isUnrecoverableRefreshError(refreshedCredentials)) return refreshedCredentials;
-  // "Still valid, not yet refreshable" (e.g. ChatGPT before earliest_refresh_at):
-  // an explicit no-op. Return an empty patch so callers neither re-persist the
-  // unchanged credentials nor stamp a fake lastRefreshAt.
-  if (refreshedCredentials.noop) return {};
+  if (refreshedCredentials.error || refreshedCredentials.noop) return refreshedCredentials;
 
   const next = {};
   const nowIso = new Date(nowMs).toISOString();

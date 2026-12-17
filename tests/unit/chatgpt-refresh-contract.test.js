@@ -49,9 +49,9 @@ describe("refreshChatgptToken — earliest_refresh_at gate", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("mergeRefreshedCredentials turns the no-op into an empty patch (no lastRefreshAt)", () => {
+  it("mergeRefreshedCredentials preserves the no-op marker (no lastRefreshAt)", () => {
     const merged = mergeRefreshedCredentials("chatgpt", baseCreds(), { noop: true });
-    expect(merged).toEqual({});
+    expect(merged).toEqual({ noop: true });
     expect(merged.lastRefreshAt).toBeUndefined();
     expect(merged.accessToken).toBeUndefined();
   });
@@ -133,13 +133,13 @@ describe("refreshProviderCredentials — ChatGPT error objects stay errors", () 
     expect(out.accessToken).toBeUndefined();
   });
 
-  it("the not-yet-refreshable window yields an empty patch, not a fake refreshed credential", async () => {
+  it("the not-yet-refreshable window preserves the explicit no-op result", async () => {
     const out = await refreshProviderCredentials(
       "chatgpt",
       baseCreds({ providerSpecificData: { clientId: "oaiapp_test", earliestRefreshAt: new Date(Date.now() + 3600_000).toISOString() } }),
       null
     );
-    expect(out).toEqual({});
+    expect(out).toEqual({ noop: true });
     expect(out.accessToken).toBeUndefined();
     expect(out.lastRefreshAt).toBeUndefined();
   });

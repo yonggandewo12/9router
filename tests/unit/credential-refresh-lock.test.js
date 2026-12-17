@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
+const db = vi.hoisted(() => ({ get: vi.fn(), update: vi.fn() }));
+vi.mock("../../src/lib/localDb.js", () => ({ getProviderConnectionById: db.get, updateProviderConnection: db.update }));
+
 const { withCredentialRefreshLock } = await import("../../open-sse/services/oauthCredentialManager.js");
+const { checkAndRefreshToken } = await import("../../src/sse/services/tokenRefresh.js");
 
 const cred = (connectionId) => ({ connectionId, refreshToken: "rt" });
 
@@ -66,5 +70,59 @@ describe("credential refresh lock", () => {
     const succeeding = vi.fn(async () => ({ accessToken: "at-2" }));
     await expect(withCredentialRefreshLock("kiro", cred("conn-e"), succeeding)).resolves.toEqual({ accessToken: "at-2" });
     expect(succeeding).toHaveBeenCalledTimes(1);
+  });
+
+  it("adopts credentials rotated after account selection before checking refresh expiry", async () => {
+    const latest = {
+      connectionId: "conn-f",
+      provider: "chatgpt",
+      accessToken: "at-latest",
+      refreshToken: "rt-latest",
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      lastRefreshAt: new Date().toISOString(),
+      providerSpecificData: { scopes: ["chatgpt.tokens.use.direct"] },
+    };
+    db.get.mockResolvedValue(latest);
+    const stale = {
+      ...latest,
+      accessToken: "at-stale",
+      refreshToken: "rt-stale",
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+
+    const result = await checkAndRefreshToken("chatgpt", stale);
+
+    expect(result.accessToken).toBe("at-latest");
+    expect(result.refreshToken).toBe("rt-latest");
+    expect(db.get).toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it("adopts rotated tokens when the stale snapshot is not yet due for refresh", async () => {
+    db.get.mockClear();
+    db.update.mockClear();
+    const latest = {
+      connectionId: "conn-g",
+      provider: "chatgpt",
+      accessToken: "at-latest",
+      refreshToken: "rt-latest",
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      lastRefreshAt: new Date().toISOString(),
+      providerSpecificData: { scopes: ["chatgpt.tokens.use.direct"] },
+    };
+    db.get.mockResolvedValue(latest);
+    const stale = {
+      ...latest,
+      accessToken: "at-stale",
+      refreshToken: "rt-stale",
+      expiresAt: new Date(Date.now() + 1_200_000).toISOString(),
+      lastRefreshAt: new Date(Date.now() - 600_000).toISOString(),
+    };
+
+    const result = await checkAndRefreshToken("chatgpt", stale);
+
+    expect(result.accessToken).toBe("at-latest");
+    expect(result.refreshToken).toBe("rt-latest");
+    expect(db.update).not.toHaveBeenCalled();
   });
 });

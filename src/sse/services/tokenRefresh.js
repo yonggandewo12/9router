@@ -26,6 +26,7 @@ import {
 import {
   refreshProviderCredentials as _refreshProviderCredentials,
   shouldRefreshCredentials as _shouldRefreshCredentials,
+  withCredentialRefreshLock,
 } from "open-sse/services/oauthCredentialManager.js";
 import { invalidateClaudeAccountIdentity } from "open-sse/utils/claudeCloaking.js";
 
@@ -236,53 +237,41 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
     creds.connectionId = creds.id;
   }
 
-  // Adopt latest DB tokens: OpenAI rotates the refresh token on every refresh, and
-  // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
-  // Callers that JUST loaded the connection (e.g. the chat handler's account loop)
-  // can pass skipLatestRead to avoid a redundant per-request DB read; the refresh
-  // lock + DB read-modify-write still serialize concurrent rotations safely.
-  if (creds.connectionId && options?.skipLatestRead !== true) {
-    const latest = await getProviderConnectionById(creds.connectionId).catch(() => null);
-    const latestRefreshMs = Date.parse(latest?.lastRefreshAt || "");
-    const credsRefreshMs = Date.parse(creds.lastRefreshAt || "");
-    const dbIsNewer = Number.isFinite(latestRefreshMs)
-      && (!Number.isFinite(credsRefreshMs) || latestRefreshMs > credsRefreshMs);
-    if (dbIsNewer && latest.refreshToken && latest.refreshToken !== creds.refreshToken) {
-      creds = {
-        ...creds,
-        refreshToken: latest.refreshToken,
-        accessToken: latest.accessToken || creds.accessToken,
-        expiresAt: latest.expiresAt || latest.tokenExpiresAt || creds.expiresAt,
-        lastRefreshAt: latest.lastRefreshAt || creds.lastRefreshAt,
-      };
-    }
+  // Adopt the latest persisted tokens before deciding: another request or the
+  // background refresher may have rotated them while this request held a snapshot.
+  const adoptLatest = (latest) => {
+    if (!latest) return;
+    creds = {
+      ...creds,
+      accessToken: latest.accessToken || creds.accessToken,
+      refreshToken: latest.refreshToken || creds.refreshToken,
+      idToken: latest.idToken || creds.idToken,
+      expiresAt: latest.expiresAt || latest.tokenExpiresAt || creds.expiresAt,
+      lastRefreshAt: latest.lastRefreshAt || creds.lastRefreshAt,
+      providerSpecificData: {
+        ...creds.providerSpecificData,
+        ...(latest.providerSpecificData || {}),
+      },
+    };
+  };
+
+  if (creds.connectionId) {
+    adoptLatest(await getProviderConnectionById(creds.connectionId).catch(() => null));
   }
 
   const force = options?.force === true;
+  if (!force && !_shouldRefreshCredentials(provider, creds)) return creds;
 
-  // ── 1. Regular access-token expiry ────────────────────────────────────────
-  if (force || _shouldRefreshCredentials(provider, creds)) {
-    const expiresAt = creds.expiresAt ? new Date(creds.expiresAt).getTime() : null;
-    const remaining = expiresAt ? expiresAt - Date.now() : null;
-    const refreshLead = _getRefreshLeadMs(provider);
-
-    log.info("TOKEN_REFRESH", "Refreshing provider credentials proactively", {
-      provider,
-      expiresIn: remaining === null ? null : Math.round(remaining / 1000),
-      refreshLeadMs: refreshLead,
-      lastRefreshAt: creds.lastRefreshAt || null,
-    });
+  creds = await withCredentialRefreshLock(provider, creds, async () => {
+    if (creds.connectionId) {
+      adoptLatest(await getProviderConnectionById(creds.connectionId).catch(() => null));
+    }
+    if (!force && !_shouldRefreshCredentials(provider, creds)) return creds;
 
     const newCreds = await _refreshProviderCredentials(provider, creds, log);
     if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
-      const mergedCreds = {
-        ...newCreds,
-        existingProviderSpecificData: creds.providerSpecificData,
-      };
-
-      // Persist to DB (non-blocking path continues below)
-      await updateProviderCredentials(creds.connectionId, mergedCreds);
-
+      const mergedCreds = { ...newCreds, existingProviderSpecificData: creds.providerSpecificData };
+      if (creds.connectionId) await updateProviderCredentials(creds.connectionId, mergedCreds);
       creds = {
         ...creds,
         ...newCreds,
@@ -293,11 +282,10 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
           ? { ...creds.providerSpecificData, ...newCreds.providerSpecificData }
           : creds.providerSpecificData,
       };
-
-      // Non-blocking: refresh projectId with the new access token
       _refreshProjectId(provider, creds.connectionId, creds.accessToken);
     }
-  }
+    return creds;
+  });
 
   // ── 2. GitHub Copilot token expiry ────────────────────────────────────────
   if (provider === "github") {

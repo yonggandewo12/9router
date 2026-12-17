@@ -1,4 +1,5 @@
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
+import { hasChatGptPlanScope } from "open-sse/config/chatgpt.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
 import { testProxyUrl } from "@/lib/network/proxyTest";
@@ -504,9 +505,8 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
   // regardless of expiry. Check before refreshing so a scope-less token fails
   // fast instead of burning a refresh round-trip.
   if (connection.provider === "chatgpt") {
-    const { hasChatGptPlanScope } = await import("open-sse/config/chatgpt.js");
     if (!hasChatGptPlanScope(connection.providerSpecificData?.scopes)) {
-      return { valid: false, error: "ChatGPT plan usage was not authorized. Sign in again and allow plan usage.", refreshed: false };
+      return { valid: false, error: "ChatGPT plan usage was not authorized. Sign in again and allow plan usage.", refreshed: false, isActive: false };
     }
   }
 
@@ -526,6 +526,11 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
       refreshed = true;
       newTokens = tokens;
     } else {
+      const expiry = Date.parse(connection.expiresAt || connection.tokenExpiresAt || "");
+      const retryable = tokens?.error === "temporary_refresh_error" && !isUnrecoverableRefreshError(tokens);
+      if (connection.provider === "chatgpt" && (tokens?.noop || retryable) && expiry > Date.now()) {
+        return { valid: true, error: null, refreshed: false, newTokens: null };
+      }
       const reason = tokens?.code || tokens?.error;
       return {
         valid: false,
@@ -536,6 +541,18 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
   }
 
   if (config.checkExpiry) {
+    if (refreshed && connection.provider === "chatgpt") {
+      const scopes = newTokens.providerSpecificData?.scopes;
+      if (scopes !== undefined && !hasChatGptPlanScope(scopes)) {
+        return {
+          valid: false,
+          error: "ChatGPT plan usage was not authorized. Sign in again and allow plan usage.",
+          refreshed: true,
+          newTokens,
+          isActive: false,
+        };
+      }
+    }
     if (refreshed) return { valid: true, error: null, refreshed, newTokens };
     if (tokenExpired) return { valid: false, error: "Token expired", refreshed: false };
     return { valid: true, error: null, refreshed: false, newTokens: null };
@@ -1283,6 +1300,7 @@ export async function testSingleConnection(id) {
   // dashboard can show a warning without marking the connection broken.
   const softWarning = result.valid && (result.warning || result.error);
   const updateData = {
+    ...(result.isActive === false ? { isActive: false } : {}),
     testStatus: result.valid ? "active" : "error",
     lastError: result.valid ? (softWarning || null) : result.error,
     lastErrorAt: result.valid

@@ -4,6 +4,7 @@ import "open-sse/index.js";
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { getUsageForProvider } from "open-sse/services/usage.js";
 import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
+import { withCredentialRefreshLock } from "open-sse/services/oauthCredentialManager.js";
 import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { tlsPolicyForProvider } from "@/lib/network/tlsConfig";
@@ -25,6 +26,7 @@ function isAuthExpiredMessage(usage) {
  * @returns Promise<{ connection, refreshed: boolean }>
  */
 export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null) {
+  return withCredentialRefreshLock(connection.provider, connection, async () => {
   // Re-read latest tokens: OpenAI rotates the refresh token on every refresh, and
   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
   const latest = connection.id ? await getProviderConnectionById(connection.id) : null;
@@ -65,6 +67,16 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
   // a no-op, not a refresh. Keep the current token and skip the redundant write.
   if (refreshResult?.noop) {
     return { connection, refreshed: false };
+  }
+
+  // Structured refresh errors must not fall through to the credential patch path
+  // below: a temporary gate can keep a still-valid token usable without writing,
+  // while an expired token must surface the failure instead of "refreshed".
+  if (refreshResult?.error) {
+    if (Date.parse(connection.expiresAt || connection.tokenExpiresAt || "") > Date.now()) {
+      return { connection, refreshed: false };
+    }
+    throw new Error(`Credential refresh failed: ${refreshResult.code || refreshResult.error}`);
   }
 
   if (!refreshResult) {
@@ -134,6 +146,7 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
     connection: updatedConnection,
     refreshed: true,
   };
+  });
 }
 
 /**

@@ -398,9 +398,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     }
 
     // Account selection shown in the unified "▶" line (acc:...)
-    // credentials was just loaded by getProviderCredentials above; skip the
-    // redundant latest-token re-read inside checkAndRefreshToken.
-    const refreshedCredentials = await checkAndRefreshToken(provider, credentials, { skipLatestRead: true });
+    const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
     if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {

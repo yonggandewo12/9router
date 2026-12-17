@@ -74,6 +74,42 @@ describe("testSingleConnection — ChatGPT plan refresh outcomes", () => {
     expect(res.valid).toBe(false);
   });
 
+  it("keeps a valid token valid when refresh is temporarily gated", async () => {
+    mocks.getById.mockResolvedValue(connection({ expiresAt: new Date(Date.now() + 120_000).toISOString() }));
+    mocks.refresh.mockResolvedValue({ error: "temporary_refresh_error", code: "refresh_not_ready", status: 503 });
+    const res = await testSingleConnection("conn-1");
+    expect(res.valid).toBe(true);
+    expect(res.refreshed).toBe(false);
+  });
+
+  it("accepts the issuer no-op while the existing access token remains valid", async () => {
+    mocks.getById.mockResolvedValue(connection({ expiresAt: new Date(Date.now() + 120_000).toISOString() }));
+    mocks.refresh.mockResolvedValue({ noop: true });
+    const res = await testSingleConnection("conn-1");
+    expect(res.valid).toBe(true);
+    expect(res.refreshed).toBe(false);
+  });
+
+  it("marks the test invalid when refresh removes the plan scope", async () => {
+    mocks.getById.mockResolvedValue(connection());
+    mocks.refresh.mockResolvedValue({
+      accessToken: "at-new",
+      refreshToken: "rt-new",
+      expiresIn: 3600,
+      providerSpecificData: { clientId: "oaiapp_test", scopes: [] },
+    });
+    const res = await testSingleConnection("conn-1");
+    expect(res.valid).toBe(false);
+    expect(res.refreshed).toBe(true);
+    expect(res.error).toMatch(/plan usage/i);
+    expect(mocks.update).toHaveBeenCalledWith("conn-1", expect.objectContaining({
+      isActive: false,
+      accessToken: "at-new",
+      refreshToken: "rt-new",
+      testStatus: "error",
+    }));
+  });
+
   it("marks valid and persists tokens when refresh returns a real access token", async () => {
     mocks.getById.mockResolvedValue(connection());
     mocks.refresh.mockResolvedValue({ accessToken: "at-new", refreshToken: "rt-new", expiresIn: 3600 });

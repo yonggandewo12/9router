@@ -84,8 +84,10 @@ describe("prepareChatGptRequest — stateful continuation rejected", () => {
       .toThrow(/conversation/);
   });
 
-  it("tolerates a null/empty continuation value (no continuation)", () => {
-    expect(() => prepareChatGptRequest("gpt-6-luna", { input: "hi", previous_response_id: null, conversation: "" })).not.toThrow();
+  it("drops null/empty continuation fields", () => {
+    const out = prepareChatGptRequest("gpt-6-luna", { input: "hi", previous_response_id: null, conversation: "" });
+    expect(out.previous_response_id).toBeUndefined();
+    expect(out.conversation).toBeUndefined();
   });
 
   it("execute surfaces a 400 for a stateful request", async () => {

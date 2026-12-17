@@ -47,6 +47,7 @@ export function prepareChatGptRequest(model, source) {
   }
 
   const body = { ...src, model, store: false, stream: true };
+  for (const key of STATEFUL_FIELDS) delete body[key];
   for (const key of Object.keys(body)) if (key.startsWith("_")) delete body[key];
   for (const key of OMIT_FIELDS) delete body[key];
 

@@ -1,3 +1,21 @@
+# v0.6.59 (2026-12-17)
+
+Follow-up on the v0.6.58 ChatGPT refresh changes: close a stale-credential race on the proactive refresh path, keep no-op/structured refresh results distinguishable through the credential merge, make connection tests reflect the issuer refresh gate and post-refresh plan scope, and reject/remove stateful continuation fields before the Responses hop.
+
+## Fixes
+
+- **Refresh serialization** — `checkAndRefreshToken` reads and adopts the latest persisted credentials before deciding whether a refresh is due, and re-reads inside the per-connection lock before refreshing and persisting; the chat hot path no longer skips that read and the usage route wraps its read-refresh-write in the same lock.
+- **No-op and error contract** — `mergeRefreshedCredentials` preserves explicit `noop` and error results; `refreshAndUpdateCredentials` skips writes for a not-yet-refreshable no-op, keeps a still-valid token usable on structured transient errors, and surfaces failures when the token is expired.
+- **Connection test parity** — a valid token stays valid when the issuer gates refresh (`temporary_refresh_error` / `refresh_not_ready` or no-op), while a successful refresh that loses the ChatGPT plan scope marks the test invalid and persists the rotated tokens with `isActive:false`.
+- **Responses stateful fields** — null/empty `previous_response_id` / `conversation` fields are removed from the upstream body; non-empty values still fail with 400.
+
+## Tests
+
+- Full suite: 655 files / **6,732 passed / 0 failed** (14 expected fail, 103 skipped).
+- Added regression coverage for stale rotated credentials (due and non-due snapshots), refresh/non-refresh connection-test outcomes, post-refresh scope loss, usage-route no-op/error paths and continuation-field removal.
+
+---
+
 # v0.6.58 (2026-12-17)
 
 A second end-to-end pass over the ChatGPT (SIWC plan) lane and its shared plumbing: the request-preparation path, the refresh no-op contract, the OAuth callback security posture, and parameters a Chat Completions client sends that the Responses hop was silently dropping.
