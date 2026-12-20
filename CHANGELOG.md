@@ -1,3 +1,28 @@
+# v0.6.60 (2026-12-20)
+
+OpenCode Go's subscription catalog is now read live instead of trusting the hand-maintained registry, and the live rows drive both `/v1/models` and the runtime capability overlay. Built from a live probe of `GET https://opencode.ai/inference/go/v1/models` on 2026-12-20 (**38 rows: 30 chat, 5 decision, 3 embedding; 21 ids not in the registry, 28 of the 45 curated ids absent**) plus 1-token chat probes showing absent ids answer 400 "isn't included in OpenCode Go" while live-only chat ids (including `gemini-4-argon` and `qwen4-max`) answer 200 on the chat-completions lane.
+
+## Features
+
+- **Live catalog + overlay** — `resolveOpencodeGoModels` maps `limit`, MIME `modalities.input` (`image/*`, `audio/*`, `video/*`, `application/pdf`), `capabilities.reasoning/tools` and row `type` (chat→llm, decision→systemone, embedding/unknown skipped), then publishes the same limits/capabilities into the account-scoped overlay for both `opencode-go` and the `ocg` alias. `beam-contributor` now lists at 1,048,576 context / 131,072 output with reasoning/tools instead of falling back to 200k defaults, and decision rows such as `jev-1.14` are no longer relabeled LLM.
+- **Dashboard parity** — the dashboard provider catalog route and both picker live-catalog sets (`LIVE_CATALOG_PROVIDERS`) include `opencode-go`, so the dashboard moves with `/v1/models`.
+
+## Fixes
+
+- **Capability overlay pollution** — rows without capability fields are never published; previously `{ id, capabilities: undefined }` fell through `entry.capabilities ?? entry` and injected the row `id` into resolved capabilities (and stale rows are cleared when a catalog loses capabilities).
+- **Polling cost / dead upstreams** — 10-minute per-credential TTL cache, in-flight dedupe for concurrent polls, 5s timeout (was 15s), and the route now backs off null/empty resolver answers for 10 minutes; previously every `/v1/models` poll paid a fresh upstream request and a failed fetch was never backed off.
+- **OAuth expiry** — a 401 on the catalog refreshes the OpenCode Console token once, persists the rotated pair (`expiresIn`, optional `orgId`) and retries with the fresh bearer; a rejected refresh returns `null` cleanly.
+- **Stale accounts** — `pruneLiveCapabilitiesAccounts` drops deleted/re-created connection rows from the account-scoped overlay so an old connection cannot keep narrowing the published table.
+
+## Tests
+
+- Full suite: 656 files / **6,752 passed / 0 failed** (14 expected fail, 99 skipped, 1 todo).
+- New/expanded coverage: live mapping incl. MIME vision/pdf/audio/video, kinds and overlay for `ocg`; capability-less rows and stale-row clearing; non-positive limits, wrapper/top-level payloads, failure modes, OAuth refresh/reject, TTL/forceRefresh, in-flight dedupe, proxy threading, account pruning, `/v1/models` kind filtering + null backoff, dashboard catalog and refresh wiring.
+- Mutation checks (all restored in the same round): removing the capability-row filter fails 2; reverting MIME vision to `includes("image")` fails 1; removing the route null backoff fails 1; removing the explicit-kind filter fails 1; disabling the OAuth 401 refresh branch fails 2.
+- Not covered: only selected chat ids were probed live (not all 30); the OAuth refresh path is unit-mocked (local connection is API-key); embedding rows stay unlisted because the provider has no embedding transport; the static registry is left as fallback.
+
+---
+
 # v0.6.59 (2026-12-17)
 
 Follow-up on the v0.6.58 ChatGPT refresh changes: close a stale-credential race on the proactive refresh path, keep no-op/structured refresh results distinguishable through the credential merge, make connection tests reflect the issuer refresh gate and post-refresh plan scope, and reject/remove stateful continuation fields before the Responses hop.
