@@ -23,11 +23,13 @@ import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { catalogFetchInBackoff, clearCatalogFetchBackoff, noteCatalogFetchFailure } from "open-sse/services/catalogBackoff.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveXiaohuanxiongModels } from "open-sse/services/xiaohuanxiongModels.js";
+import { resolveOpencodeGoModels } from "open-sse/services/opencodeGoModels.js";
 import { resolveTraeEnterpriseModels } from "open-sse/shared/trae/enterprise.js";
 import { resolveCodeartsModels } from "open-sse/shared/codearts/api.js";
 import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
-import { refreshCodebuddyToken, refreshCodebuddyIntlToken } from "open-sse/services/tokenRefresh/providers.js";
+import { refreshCodebuddyToken, refreshCodebuddyIntlToken, refreshOpencodeToken } from "open-sse/services/tokenRefresh/providers.js";
+import { pruneLiveCapabilitiesAccounts } from "open-sse/providers/liveCapabilities.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
@@ -127,6 +129,34 @@ const LIVE_MODEL_RESOLVERS = {
   xiaohuanxiong: async (conn) => {
     const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
     return resolveXiaohuanxiongModels(conn, { proxyOptions });
+  },
+  // OpenCode Go's catalog is the subscription's entitlement truth: new ids
+  // (beam-contributor) appear without a registry edit and retired ones leave.
+  // The resolver publishes live limits/capabilities for routing and refreshes an
+  // expired OAuth token once.
+  "opencode-go": async (conn) => {
+    const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
+    return resolveOpencodeGoModels(conn, {
+      proxyOptions,
+      refreshAccessToken: (refreshToken) => refreshOpencodeToken(refreshToken, console, proxyOptions),
+      onCredentialsRefreshed: async (refreshed) => {
+        const providerSpecificData = refreshed.providerSpecificData;
+        await updateProviderCredentials(conn.id, {
+          accessToken: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken || conn.refreshToken,
+          expiresIn: refreshed.expiresIn,
+          ...(providerSpecificData ? {
+            providerSpecificData,
+            existingProviderSpecificData: conn.providerSpecificData || {},
+          } : {}),
+        });
+        conn.accessToken = refreshed.accessToken;
+        if (refreshed.refreshToken) conn.refreshToken = refreshed.refreshToken;
+        if (providerSpecificData) {
+          conn.providerSpecificData = { ...(conn.providerSpecificData || {}), ...providerSpecificData };
+        }
+      },
+    });
   },
   // The live catalog uses two MiniMax endpoints; a connection proxy must carry
   // both probes (strict connections in particular may not resolve from the host IP).
@@ -638,15 +668,23 @@ export async function buildModelsList(kindFilter, options = {}) {
       // whatever rawModelIds already holds.
       const liveResolver = LIVE_MODEL_RESOLVERS[providerId];
       const backoffKey = `${providerId}:${conn.id}`;
+      if (liveResolver) {
+        pruneLiveCapabilitiesAccounts(
+          providerId,
+          new Set(connections.filter((c) => c?.provider === providerId && c?.id).map((c) => c.id)),
+        );
+      }
       if (liveResolver && !skipDynamicFetch && !hasExplicitEnabledModels && !catalogFetchInBackoff(backoffKey)) {
         try {
           const live = await liveResolver(conn);
-          clearCatalogFetchBackoff(backoffKey);
           if (live?.models?.length) {
+            clearCatalogFetchBackoff(backoffKey);
             rawModelIds = live.models.map((m) => m.id);
             liveModelKindById = new Map(
               live.models
-                .filter((m) => m?.id)
+                // Only an explicit kind/type may override the curated registry
+                // kind (a row without one must not relabel systemone as llm).
+                .filter((m) => m?.id && (m.kind || m.type))
                 .map((m) => [m.id, modelKind(m)])
             );
             liveCapabilitiesById = new Map(
@@ -654,6 +692,10 @@ export async function buildModelsList(kindFilter, options = {}) {
                 .filter((m) => m?.id && m.capabilities)
                 .map((m) => [m.id, m.capabilities])
             );
+          } else {
+            // Returning null is how resolvers report a failed catalog; without
+            // this a polling client re-hits a dead upstream on every request.
+            noteCatalogFetchFailure(backoffKey);
           }
         } catch (err) {
           // /v1/models is polled by clients: without a backoff a connection

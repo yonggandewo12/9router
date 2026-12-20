@@ -86,7 +86,35 @@ export function setLiveCapabilities(providerId, entries, options = {}) {
   while (accounts.size > MAX_ACCOUNTS_PER_PROVIDER) {
     accounts.delete(accounts.keys().next().value);
   }
+  rebuildAccountOverlay(providerId);
+}
 
+// Providers draw provider-level capabilities from the intersection of observed
+// accounts, so a deleted/re-created connection left behind would keep narrowing
+// the published table (a new account-only model could never surface). Callers
+// pass the provider's current active connection ids after catalog refreshes.
+export function pruneLiveCapabilitiesAccounts(providerId, keepAccountIds) {
+  const accounts = accountOverlays.get(providerId);
+  if (!providerId || !accounts?.size) return false;
+  const keep = keepAccountIds instanceof Set ? keepAccountIds : new Set(keepAccountIds || []);
+  let removed = false;
+  for (const accountId of [...accounts.keys()]) {
+    if (keep.has(accountId)) continue;
+    accounts.delete(accountId);
+    removed = true;
+  }
+  if (!removed) return false;
+  rebuildAccountOverlay(providerId);
+  return true;
+}
+
+function rebuildAccountOverlay(providerId) {
+  const accounts = accountOverlays.get(providerId);
+  if (!accounts?.size) {
+    accountOverlays.delete(providerId);
+    overlay.delete(providerId);
+    return;
+  }
   const accountTables = [...accounts.values()];
   const first = accountTables[0];
   // The capability lookup has no account context. Advertise only models every
@@ -97,7 +125,7 @@ export function setLiveCapabilities(providerId, entries, options = {}) {
     : [];
   const merged = new Map();
   for (const id of ids) {
-    const reports = [...accounts.values()].filter((account) => account.has(id)).map((account) => account.get(id));
+    const reports = accountTables.filter((account) => account.has(id)).map((account) => account.get(id));
     const caps = mergeAccountReports(reports);
     if (Object.keys(caps).length) merged.set(id, caps);
   }

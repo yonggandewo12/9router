@@ -14,9 +14,11 @@ const mocks = vi.hoisted(() => ({
   cursor: vi.fn(),
   kiro: vi.fn(),
   commandcode: vi.fn(),
+  opencodeGo: vi.fn(),
   proxyFetch: vi.fn(),
   refreshCn: vi.fn(),
   refreshIntl: vi.fn(),
+  refreshOpencode: vi.fn(),
   updateCredentials: vi.fn(),
 }));
 
@@ -38,6 +40,10 @@ vi.mock("@/sse/services/tokenRefresh", () => ({
 vi.mock("open-sse/services/tokenRefresh/providers.js", () => ({
   refreshCodebuddyToken: mocks.refreshCn,
   refreshCodebuddyIntlToken: mocks.refreshIntl,
+  refreshOpencodeToken: mocks.refreshOpencode,
+}));
+vi.mock("open-sse/services/opencodeGoModels.js", () => ({
+  resolveOpencodeGoModels: mocks.opencodeGo,
 }));
 vi.mock("open-sse/services/codebuddyModels.js", () => ({
   resolveCodeBuddyModels: mocks.codebuddy,
@@ -62,15 +68,18 @@ vi.mock("open-sse/utils/proxyFetch.js", () => ({
 import { buildModelsList } from "@/app/api/v1/models/route.js";
 import { GET } from "@/app/api/providers/[id]/models/route.js";
 import { GET as getComboPresets } from "@/app/api/combos/presets/route.js";
+import { __resetCatalogBackoffForTest } from "open-sse/services/catalogBackoff.js";
 
 beforeEach(() => {
   vi.clearAllMocks();
+  __resetCatalogBackoffForTest();
   mocks.connections = [];
   mocks.connection = null;
   mocks.proxyFetch.mockResolvedValue(Response.json({ ok: true }));
   mocks.commandcode.mockResolvedValue({ models: [] });
   mocks.cursor.mockResolvedValue({ models: [] });
   mocks.kiro.mockResolvedValue({ models: [] });
+  mocks.opencodeGo.mockResolvedValue(null);
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ models: [] })));
 });
 
@@ -169,6 +178,123 @@ describe("live catalog connection-proxy wiring", () => {
     });
     expect(mocks.codebuddy.mock.calls[1][0].accessToken).toBe("fresh");
   });
+
+  it("threads the OpenCode Go proxy, keeps live kinds and drops systemone rows from the LLM list", async () => {
+    mocks.connections = [{
+      id: "opencode-go-proxy-v1",
+      provider: "opencode-go",
+      isActive: true,
+      apiKey: "go-test",
+      providerSpecificData: {},
+    }];
+    mocks.opencodeGo.mockResolvedValue({
+      models: [
+        {
+          id: "beam-contributor",
+          name: "Beam Contributor",
+          kind: "llm",
+          capabilities: { contextWindow: 1048576, maxOutput: 131072, reasoning: true, tools: true },
+        },
+        {
+          id: "jev-1.14",
+          name: "Jev 1.14",
+          kind: "systemone",
+          capabilities: { contextWindow: 64000, reasoning: false, tools: false },
+        },
+      ],
+    });
+
+    const llmModels = await buildModelsList(["llm"]);
+
+    expect(mocks.opencodeGo).toHaveBeenCalledTimes(1);
+    expect(mocks.opencodeGo.mock.calls[0][1]).toMatchObject({ proxyOptions: mocks.proxy });
+    expect(typeof mocks.opencodeGo.mock.calls[0][1].refreshAccessToken).toBe("function");
+    expect(typeof mocks.opencodeGo.mock.calls[0][1].onCredentialsRefreshed).toBe("function");
+    const beam = llmModels.find((m) => m.id.endsWith("/beam-contributor"));
+    expect(beam).toMatchObject({
+      context_length: 1048576,
+      max_completion_tokens: 131072,
+      capabilities: { contextWindow: 1048576, reasoning: true, tools: true },
+    });
+    expect(llmModels.some((m) => m.id.endsWith("/jev-1.14"))).toBe(false);
+
+    const systemoneModels = await buildModelsList(["systemone"]);
+    expect(systemoneModels.some((m) => m.id.endsWith("/jev-1.14"))).toBe(true);
+    expect(systemoneModels.some((m) => m.id.endsWith("/beam-contributor"))).toBe(false);
+  });
+
+  it("refreshes and persists an expired OpenCode Go token through the route options", async () => {
+    const connection = {
+      id: "opencode-go-refresh-v1",
+      provider: "opencode-go",
+      isActive: true,
+      accessToken: "expired-go",
+      refreshToken: "go-refresh",
+      providerSpecificData: { server: "https://opencode.ai/console" },
+    };
+    mocks.connections = [connection];
+    mocks.opencodeGo.mockResolvedValue({ models: [{ id: "beam-contributor", name: "Beam", kind: "llm" }] });
+    mocks.refreshOpencode.mockResolvedValue({ accessToken: "fresh-go", refreshToken: "go-refresh-2", expiresIn: 3600 });
+
+    await buildModelsList(["llm"]);
+    const options = mocks.opencodeGo.mock.calls[0][1];
+    const refreshed = await options.refreshAccessToken("go-refresh");
+    expect(refreshed).toMatchObject({ accessToken: "fresh-go" });
+    expect(mocks.refreshOpencode).toHaveBeenCalledWith("go-refresh", console, mocks.proxy);
+
+    await options.onCredentialsRefreshed({
+      accessToken: "fresh-go",
+      refreshToken: "go-refresh-2",
+      expiresIn: 3600,
+      providerSpecificData: { orgId: "org-9" },
+    });
+    expect(mocks.updateCredentials).toHaveBeenCalledWith("opencode-go-refresh-v1", {
+      accessToken: "fresh-go",
+      refreshToken: "go-refresh-2",
+      expiresIn: 3600,
+      providerSpecificData: { orgId: "org-9" },
+      existingProviderSpecificData: { server: "https://opencode.ai/console" },
+    });
+    expect(connection.accessToken).toBe("fresh-go");
+    expect(connection.refreshToken).toBe("go-refresh-2");
+    expect(connection.providerSpecificData).toEqual({
+      server: "https://opencode.ai/console",
+      orgId: "org-9",
+    });
+  });
+
+  it("keeps curated non-LLM live rows out of the LLM list when the row carries no kind", async () => {
+    mocks.connections = [{
+      id: "opencode-go-kindless-v1",
+      provider: "opencode-go",
+      isActive: true,
+      apiKey: "go-kindless",
+      providerSpecificData: {},
+    }];
+    mocks.opencodeGo.mockResolvedValue({ models: [{ id: "jev-1.14", name: "Jev 1.14" }] });
+
+    const llmModels = await buildModelsList(["llm"]);
+    expect(llmModels.some((m) => m.id.endsWith("/jev-1.14"))).toBe(false);
+
+    const systemoneModels = await buildModelsList(["systemone"]);
+    expect(systemoneModels.some((m) => m.id.endsWith("/jev-1.14"))).toBe(true);
+  });
+
+  it("backs off a live catalog that returns null instead of re-polling it", async () => {
+    mocks.connections = [{
+      id: "opencode-go-backoff-v1",
+      provider: "opencode-go",
+      isActive: true,
+      apiKey: "go-bad",
+      providerSpecificData: {},
+    }];
+    mocks.opencodeGo.mockResolvedValue(null);
+
+    await buildModelsList(["llm"]);
+    await buildModelsList(["llm"]);
+
+    expect(mocks.opencodeGo).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("dashboard catalog refresh and proxy wiring", () => {
@@ -243,5 +369,46 @@ describe("dashboard catalog refresh and proxy wiring", () => {
     expect(response.status).toBe(200);
     expect(mocks.cursor).toHaveBeenCalledTimes(1);
     expect(mocks.cursor.mock.calls[0][1]).toMatchObject({ proxyOptions: mocks.proxy });
+  });
+
+  it("serves the dashboard catalog for OpenCode Go with live kinds and forceRefresh", async () => {
+    mocks.connection = {
+      id: "opencode-go-dashboard",
+      provider: "opencode-go",
+      apiKey: "go-dash",
+      providerSpecificData: {},
+    };
+    mocks.opencodeGo.mockResolvedValue({
+      models: [
+        {
+          id: "beam-contributor",
+          name: "Beam Contributor",
+          kind: "llm",
+          capabilities: { contextWindow: 1048576, maxOutput: 131072, reasoning: true, tools: true },
+        },
+        {
+          id: "jev-1.14",
+          name: "Jev 1.14",
+          kind: "systemone",
+          capabilities: { contextWindow: 64000, reasoning: false, tools: false },
+        },
+      ],
+    });
+
+    const response = await GET(new Request("http://localhost/api/providers/opencode-go-dashboard/models?forceRefresh=1"), {
+      params: Promise.resolve({ id: "opencode-go-dashboard" }),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(mocks.opencodeGo.mock.calls[0][1]).toMatchObject({ forceRefresh: true, proxyOptions: mocks.proxy });
+    expect(body.models[0]).toMatchObject({
+      id: "beam-contributor",
+      name: "Beam Contributor",
+      contextLength: 1048576,
+      maxTokens: 131072,
+      capabilities: { contextWindow: 1048576, maxOutput: 131072, reasoning: true, tools: true },
+    });
+    expect(body.models[0]).not.toHaveProperty("kind");
+    expect(body.models[1]).toMatchObject({ id: "jev-1.14", kind: "systemone", contextLength: 64000 });
   });
 });

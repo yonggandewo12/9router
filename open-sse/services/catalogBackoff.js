@@ -3,8 +3,9 @@
 // /v1/models is polled by clients, and a connection whose catalog cannot be
 // fetched (dead credential, revoked grant, upstream down) would otherwise pay
 // one rejected round trip — and usually one log line — on every single poll,
-// forever. Resolvers that throw are backed off at the route; resolvers that
-// signal failure by returning null back themselves off here.
+// forever. Resolvers that throw are backed off at the route; so are resolvers
+// that signal failure by returning null/empty (the route notes those itself).
+// A resolver may also consult this map directly before its own fetch (cursor).
 //
 // Success clears the entry, so a recovered connection is re-probed on the next
 // poll instead of waiting out the window.
