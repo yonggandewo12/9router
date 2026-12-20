@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   connections: [],
   connection: null,
+  combos: [],
   proxy: {
     connectionProxyEnabled: true,
     connectionProxyUrl: "socks5://127.0.0.1:9050",
@@ -24,7 +25,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: async () => mocks.connections,
-  getCombos: async () => [],
+  getCombos: async () => mocks.combos,
   createCombo: vi.fn(),
   getCustomModels: async () => [],
   getModelAliases: async () => ({}),
@@ -69,12 +70,15 @@ import { buildModelsList } from "@/app/api/v1/models/route.js";
 import { GET } from "@/app/api/providers/[id]/models/route.js";
 import { GET as getComboPresets } from "@/app/api/combos/presets/route.js";
 import { __resetCatalogBackoffForTest } from "open-sse/services/catalogBackoff.js";
+import { clearLiveCapabilities, setLiveCapabilities } from "open-sse/providers/liveCapabilities.js";
 
 beforeEach(() => {
   vi.clearAllMocks();
   __resetCatalogBackoffForTest();
+  clearLiveCapabilities();
   mocks.connections = [];
   mocks.connection = null;
+  mocks.combos = [];
   mocks.proxyFetch.mockResolvedValue(Response.json({ ok: true }));
   mocks.commandcode.mockResolvedValue({ models: [] });
   mocks.cursor.mockResolvedValue({ models: [] });
@@ -278,6 +282,51 @@ describe("live catalog connection-proxy wiring", () => {
 
     const systemoneModels = await buildModelsList(["systemone"]);
     expect(systemoneModels.some((m) => m.id.endsWith("/jev-1.14"))).toBe(true);
+  });
+
+  it("resolves combo limits from live-only seats on the first /v1/models call", async () => {
+    mocks.connections = [{
+      id: "opencode-go-combo-v1",
+      provider: "opencode-go",
+      isActive: true,
+      apiKey: "go-combo",
+      providerSpecificData: {},
+    }];
+    mocks.combos = [{
+      id: "combo-free",
+      name: "free-models",
+      models: ["ocg/iceman-contributor-free", "ocg/subq-savant-1.4-free"],
+    }];
+    const liveModels = [
+      {
+        id: "iceman-contributor-free",
+        name: "Iceman Contributor Free",
+        kind: "llm",
+        capabilities: { contextWindow: 1048576, maxOutput: 131072, reasoning: true, tools: true },
+      },
+      {
+        id: "subq-savant-1.4-free",
+        name: "SubQ Savant 1.4 Free",
+        kind: "llm",
+        capabilities: { contextWindow: 4194304, maxOutput: 4194304, reasoning: true, tools: true },
+      },
+    ];
+    mocks.opencodeGo.mockImplementation(async (conn) => {
+      setLiveCapabilities(
+        "opencode-go",
+        liveModels.map((m) => ({ id: m.id, capabilities: m.capabilities })),
+        { accountId: conn.id },
+      );
+      return { models: liveModels };
+    });
+
+    const models = await buildModelsList(["llm"]);
+
+    const combo = models.find((m) => m.id === "free-models");
+    expect(combo).toMatchObject({
+      context_length: 1048576,
+      max_completion_tokens: 131072,
+    });
   });
 
   it("backs off a live catalog that returns null instead of re-polling it", async () => {

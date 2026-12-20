@@ -28,8 +28,9 @@ import { resolveTraeEnterpriseModels } from "open-sse/shared/trae/enterprise.js"
 import { resolveCodeartsModels } from "open-sse/shared/codearts/api.js";
 import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
-import { refreshCodebuddyToken, refreshCodebuddyIntlToken, refreshOpencodeToken } from "open-sse/services/tokenRefresh/providers.js";
+import { refreshCodebuddyToken, refreshCodebuddyIntlToken } from "open-sse/services/tokenRefresh/providers.js";
 import { pruneLiveCapabilitiesAccounts } from "open-sse/providers/liveCapabilities.js";
+import { loadOpencodeGoCatalog } from "@/lib/opencodeGoLiveCatalog";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
@@ -134,30 +135,7 @@ const LIVE_MODEL_RESOLVERS = {
   // (beam-contributor) appear without a registry edit and retired ones leave.
   // The resolver publishes live limits/capabilities for routing and refreshes an
   // expired OAuth token once.
-  "opencode-go": async (conn) => {
-    const proxyOptions = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
-    return resolveOpencodeGoModels(conn, {
-      proxyOptions,
-      refreshAccessToken: (refreshToken) => refreshOpencodeToken(refreshToken, console, proxyOptions),
-      onCredentialsRefreshed: async (refreshed) => {
-        const providerSpecificData = refreshed.providerSpecificData;
-        await updateProviderCredentials(conn.id, {
-          accessToken: refreshed.accessToken,
-          refreshToken: refreshed.refreshToken || conn.refreshToken,
-          expiresIn: refreshed.expiresIn,
-          ...(providerSpecificData ? {
-            providerSpecificData,
-            existingProviderSpecificData: conn.providerSpecificData || {},
-          } : {}),
-        });
-        conn.accessToken = refreshed.accessToken;
-        if (refreshed.refreshToken) conn.refreshToken = refreshed.refreshToken;
-        if (providerSpecificData) {
-          conn.providerSpecificData = { ...(conn.providerSpecificData || {}), ...providerSpecificData };
-        }
-      },
-    });
-  },
+  "opencode-go": (conn) => loadOpencodeGoCatalog(conn),
   // The live catalog uses two MiniMax endpoints; a connection proxy must carry
   // both probes (strict connections in particular may not resolve from the host IP).
   minimax: async (conn) => {
@@ -555,36 +533,6 @@ export async function buildModelsList(kindFilter, options = {}) {
   }
 
   const models = [];
-  const combosByName = new Map(
-    combos.filter((c) => typeof c?.name === "string").map((c) => [c.name, c]),
-  );
-
-  // Lookup map so aggregateComboCapabilities can recursively resolve nested combos
-  const comboByName = Object.fromEntries(combos.map((c) => [c.name, c.models]));
-
-  // Combos first (filtered by kind). Web combos expose `kind` so AI knows search vs fetch.
-  for (const combo of combos) {
-    if (!comboMatchesKinds(combo, kindFilter)) continue;
-    const entry = {
-      id: combo.name,
-      object: "model",
-      owned_by: "combo",
-    };
-    if (combo.kind === "webSearch" || combo.kind === "webFetch") {
-      entry.kind = combo.kind;
-    } else {
-      const comboCaps = aggregateComboCapabilities(combo.models, comboByName, comboSeatCapabilities);
-      if (comboCaps) entry.capabilities = comboCaps;
-      // Any seat can serve the request, so the only window a combo can promise is
-      // its smallest. Combo entries were the only models on this endpoint that
-      // published no limits at all, which leaves a client to guess from the name —
-      // and it guesses high (see the snake_case note on the per-provider path).
-      const { contextWindow, maxOutput } = comboSeatLimits(combo, combosByName);
-      if (Number.isFinite(contextWindow)) entry.context_length = contextWindow;
-      if (Number.isFinite(maxOutput)) entry.max_completion_tokens = maxOutput;
-    }
-    models.push(entry);
-  }
 
   if (connections.length === 0) {
     // DB unavailable -> return static models, filtered by per-model kind
@@ -837,9 +785,44 @@ export async function buildModelsList(kindFilter, options = {}) {
     }
   }
 
+  const combosByName = new Map(
+    combos.filter((c) => typeof c?.name === "string").map((c) => [c.name, c]),
+  );
+
+  // Lookup map so aggregateComboCapabilities can recursively resolve nested combos
+  const comboByName = Object.fromEntries(combos.map((c) => [c.name, c.models]));
+
+  // Combos are resolved after the per-provider live catalogs so a combo whose
+  // seats are live-only models (opencode-go free ids) uses the fresh overlay on
+  // the first response instead of default 200k/64k limits. Web combos expose
+  // `kind` so AI knows search vs fetch.
+  const comboModels = [];
+  for (const combo of combos) {
+    if (!comboMatchesKinds(combo, kindFilter)) continue;
+    const entry = {
+      id: combo.name,
+      object: "model",
+      owned_by: "combo",
+    };
+    if (combo.kind === "webSearch" || combo.kind === "webFetch") {
+      entry.kind = combo.kind;
+    } else {
+      const comboCaps = aggregateComboCapabilities(combo.models, comboByName, comboSeatCapabilities);
+      if (comboCaps) entry.capabilities = comboCaps;
+      // Any seat can serve the request, so the only window a combo can promise is
+      // its smallest. Combo entries were the only models on this endpoint that
+      // published no limits at all, which leaves a client to guess from the name —
+      // and it guesses high (see the snake_case note on the per-provider path).
+      const { contextWindow, maxOutput } = comboSeatLimits(combo, combosByName);
+      if (Number.isFinite(contextWindow)) entry.context_length = contextWindow;
+      if (Number.isFinite(maxOutput)) entry.max_completion_tokens = maxOutput;
+    }
+    comboModels.push(entry);
+  }
+
   const dedupedModels = [];
   const seenModelIds = new Set();
-  for (const model of models) {
+  for (const model of comboModels.concat(models)) {
     if (!model?.id || seenModelIds.has(model.id)) continue;
     seenModelIds.add(model.id);
     dedupedModels.push(model);

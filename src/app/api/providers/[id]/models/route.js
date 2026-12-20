@@ -19,13 +19,12 @@ import { resolveCodeartsModels } from "open-sse/shared/codearts/api.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { resolveCodeBuddyModels } from "open-sse/services/codebuddyModels.js";
 import { resolveXiaohuanxiongModels } from "open-sse/services/xiaohuanxiongModels.js";
-import { resolveOpencodeGoModels } from "open-sse/services/opencodeGoModels.js";
+import { loadOpencodeGoCatalog, pruneOpencodeGoCapabilityAccounts } from "@/lib/opencodeGoLiveCatalog";
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
-import { refreshCodebuddyToken, refreshCodebuddyIntlToken, refreshOpencodeToken } from "open-sse/services/tokenRefresh/providers.js";
+import { refreshCodebuddyToken, refreshCodebuddyIntlToken } from "open-sse/services/tokenRefresh/providers.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
 import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
-import { pruneLiveCapabilitiesAccounts } from "open-sse/providers/liveCapabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
 
@@ -613,34 +612,9 @@ export const PROVIDER_MODELS_CONFIG = {
   // the same resolver /v1/models uses keeps the dashboard picker on that list.
   "opencode-go": {
     customResolver: async (connection, { forceRefresh = false } = {}) => {
-      const proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
       const connections = await getProviderConnections().catch(() => []);
-      pruneLiveCapabilitiesAccounts(
-        "opencode-go",
-        new Set(connections.filter((c) => c?.provider === "opencode-go" && c?.id).map((c) => c.id)),
-      );
-      const result = await resolveOpencodeGoModels(connection, {
-        proxyOptions,
-        forceRefresh,
-        refreshAccessToken: (refreshToken) => refreshOpencodeToken(refreshToken, console, proxyOptions),
-        onCredentialsRefreshed: async (refreshed) => {
-          const providerSpecificData = refreshed.providerSpecificData;
-          await updateProviderCredentials(connection.id, {
-            accessToken: refreshed.accessToken,
-            refreshToken: refreshed.refreshToken || connection.refreshToken,
-            expiresIn: refreshed.expiresIn,
-            ...(providerSpecificData ? {
-              providerSpecificData,
-              existingProviderSpecificData: connection.providerSpecificData || {},
-            } : {}),
-          });
-          connection.accessToken = refreshed.accessToken;
-          if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
-          if (providerSpecificData) {
-            connection.providerSpecificData = { ...(connection.providerSpecificData || {}), ...providerSpecificData };
-          }
-        },
-      });
+      pruneOpencodeGoCapabilityAccounts(connections);
+      const result = await loadOpencodeGoCatalog(connection, { forceRefresh });
       if (result?.models?.length) {
         return {
           models: result.models.map((m) => ({

@@ -1,24 +1,94 @@
 import { NextResponse } from "next/server";
-import { getModelAliases, setModelAlias, getCustomModels } from "@/models";
+import { getModelAliases, setModelAlias, getCustomModels, getProviderConnections } from "@/models";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { AI_MODELS } from "@/shared/constants/models";
 import { getProviderAlias, ALIAS_TO_ID } from "@/shared/constants/providers";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
+import { catalogFetchInBackoff, clearCatalogFetchBackoff, noteCatalogFetchFailure } from "open-sse/services/catalogBackoff.js";
+import { OPENCODE_GO_PROVIDER_ID, loadOpencodeGoCatalog, pruneOpencodeGoCapabilityAccounts } from "@/lib/opencodeGoLiveCatalog";
+
+async function loadOpencodeGoModels() {
+  let connections = [];
+  try {
+    connections = await getProviderConnections();
+  } catch {
+    return null;
+  }
+  pruneOpencodeGoCapabilityAccounts(connections);
+  const connection = (connections || []).find(
+    (c) => c?.provider === OPENCODE_GO_PROVIDER_ID && c?.isActive !== false && c?.id,
+  );
+  if (!connection) return null;
+  const backoffKey = `${OPENCODE_GO_PROVIDER_ID}:${connection.id}`;
+  if (catalogFetchInBackoff(backoffKey)) return null;
+  try {
+    const result = await loadOpencodeGoCatalog(connection);
+    if (result?.models?.length) {
+      clearCatalogFetchBackoff(backoffKey);
+      return result.models;
+    }
+    noteCatalogFetchFailure(backoffKey);
+  } catch {
+    noteCatalogFetchFailure(backoffKey);
+  }
+  return null;
+}
+
+const capsForModel = (provider, model) => {
+  const c = getCapabilitiesForModel(provider, model);
+  return {
+    vision: c.vision,
+    search: c.search,
+    reasoning: c.reasoning,
+    contextWindow: c.contextWindow,
+    maxOutput: c.maxOutput,
+  };
+};
 
 // GET /api/models - Get models with aliases
 export async function GET() {
   try {
     const modelAliases = await getModelAliases();
     const disabled = await getDisabledModels();
+    const opencodeGoLive = await loadOpencodeGoModels();
 
     // Canonical alias storage is {alias → "provider/model"} (every other reader
     // filters by value — ModelSelectModal, /api/v1/models); index it once.
     const aliasByModel = {};
     for (const [a, full] of Object.entries(modelAliases)) aliasByModel[full] ??= a;
 
+    // When OpenCode Go's subscription catalog answers, it replaces the static
+    // registry rows (new models like iceman-contributor-free must appear here so
+    // combo caps stop falling back to 200k/64k, and retired ids leave).
+    const liveOpencodeGoModels = opencodeGoLive?.length
+      ? (() => {
+          const providerAlias = getProviderAlias(OPENCODE_GO_PROVIDER_ID) || OPENCODE_GO_PROVIDER_ID;
+          const disabledList = disabled[providerAlias] || disabled[OPENCODE_GO_PROVIDER_ID] || [];
+          return opencodeGoLive
+            .filter((m) => !disabledList.includes(m.id))
+            .map((m) => {
+              const fullModel = `${OPENCODE_GO_PROVIDER_ID}/${m.id}`;
+              const routedModel = `${providerAlias}/${m.id}`;
+              const thinkingLevels = getThinkingLevels(OPENCODE_GO_PROVIDER_ID, m.id);
+              return {
+                provider: OPENCODE_GO_PROVIDER_ID,
+                model: m.id,
+                name: m.name || m.id,
+                fullModel,
+                routedModel,
+                alias: aliasByModel[fullModel] || m.id,
+                ...(Array.isArray(thinkingLevels) && thinkingLevels.length > 0 ? { thinking_levels: thinkingLevels } : {}),
+                caps: capsForModel(OPENCODE_GO_PROVIDER_ID, m.id),
+              };
+            });
+        })()
+      : null;
+
     const models = AI_MODELS
       .filter((m) => {
+        const providerId = ALIAS_TO_ID[m.provider] || m.provider;
+        if (liveOpencodeGoModels && providerId === OPENCODE_GO_PROVIDER_ID) return false;
         const alias = getProviderAlias(m.provider) || m.provider;
         const list = disabled[alias] || disabled[m.provider] || [];
         return !list.includes(m.model);
@@ -27,7 +97,6 @@ export async function GET() {
         const fullModel = `${m.provider}/${m.model}`;
         const providerAlias = getProviderAlias(m.provider) || m.provider;
         const routedModel = `${providerAlias}/${m.model}`;
-        const c = getCapabilitiesForModel(m.provider, m.model);
         const thinkingLevels = getThinkingLevels(m.provider, m.model);
         return {
           ...m,
@@ -37,15 +106,10 @@ export async function GET() {
           // Same per-model set /v1/models already publishes, so CLI-tool cards can
           // seed thinking levels instead of guessing them (Pi, opencode).
           ...(Array.isArray(thinkingLevels) && thinkingLevels.length > 0 ? { thinking_levels: thinkingLevels } : {}),
-          caps: {
-            vision: c.vision,
-            search: c.search,
-            reasoning: c.reasoning,
-            contextWindow: c.contextWindow,
-            maxOutput: c.maxOutput,
-          },
+          caps: capsForModel(m.provider, m.model),
         };
       });
+    if (liveOpencodeGoModels) models.push(...liveOpencodeGoModels);
 
     // Custom models ride along; their stored caps override the name heuristic.
     // A custom row whose provider alias routes to an already-listed model is a
