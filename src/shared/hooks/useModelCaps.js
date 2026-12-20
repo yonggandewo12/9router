@@ -46,10 +46,16 @@ function loadModelCaps() {
 export function resolveCaps(byFull, byId, key) {
   if (!key) return null;
   if (byFull[key]) return byFull[key];
-  const bare = key.includes("/") ? key.slice(key.indexOf("/") + 1) : key;
+  const slash = key.indexOf("/");
+  const rawBare = slash >= 0 ? key.slice(slash + 1) : key;
+  // "/api/models" keys models by base id; a thinking-level seat ("model(high)")
+  // must still hit the same caps instead of falling down to the 200k defaults.
+  const bare = rawBare.replace(/\([^()]+\)\s*$/, "").trim() || rawBare;
+  const fullKey = slash >= 0 ? `${key.slice(0, slash + 1)}${bare}` : bare;
+  if (byFull[fullKey]) return byFull[fullKey];
+  if (byId[rawBare]) return byId[rawBare];
   if (byId[bare]) return byId[bare];
-  const alias = key.includes("/") ? key.slice(0, key.indexOf("/")) : null;
-  const provider = alias ? (ALIAS_TO_ID[alias] || alias) : null;
+  const provider = slash >= 0 ? (ALIAS_TO_ID[key.slice(0, slash)] || key.slice(0, slash)) : null;
   const c = getCapabilitiesForModel(provider, bare);
   return {
     vision: c.vision,

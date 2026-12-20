@@ -41,6 +41,13 @@ function mergeAccountReports(reports) {
       merged[key] = Math.min(...values);
       continue;
     }
+    if (values.every(Array.isArray)) {
+      // Advertise only options every observed account accepts (e.g. thinkingLevels).
+      const rest = values.slice(1).map((value) => new Set(value));
+      const shared = values[0].filter((item) => rest.every((set) => set.has(item)));
+      if (shared.length) merged[key] = shared;
+      continue;
+    }
     if (values.every((value) => typeof value === "boolean")) {
       // False is the safe intersection for capability flags: otherwise the
       // omitted conflict would revive a permissive static capability.

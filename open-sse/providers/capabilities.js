@@ -1252,7 +1252,10 @@ function resolveStaticCapabilities(provider, model, catalogProvider = provider) 
 export function getCapabilitiesForModel(provider, model, catalogProvider = provider) {
   const base = resolveStaticCapabilities(provider, model, catalogProvider);
   if (!provider || typeof model !== "string" || !model) return base;
-  const baseModel = model.includes("/") ? model.split("/").pop() : model;
+  const rawModel = model.includes("/") ? model.split("/").pop() : model;
+  // Live rows are keyed by the base id; a thinking suffix like "(high)" is
+  // request-local and must not hide the model's advertised capabilities.
+  const baseModel = rawModel.replace(/\([^()]+\)\s*$/, "").trim() || rawModel;
   // The same alias tolerance the static tables use: callers arrive with either the
   // provider id ("codebuddy-cn") or the wire alias ("cbcn"), and a miss here is exactly
   // the split brain this layer exists to close — advertised numbers right, routed numbers

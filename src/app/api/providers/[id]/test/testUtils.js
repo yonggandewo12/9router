@@ -1159,13 +1159,12 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
         return { valid: res.ok, error: res.ok ? null : "OpenCode free tier unavailable" };
       }
       case "opencode-go": {
-        const res = await fetchWithConnectionProxy("https://opencode.ai/inference/go/openai/v1/chat/completions", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${connection.apiKey}` },
-          body: JSON.stringify({ model: getDefaultModel("opencode-go"), messages: [{ role: "user", content: "ping" }], max_tokens: 1, stream: false }),
+        // Probe the catalog endpoint: it authenticates the key without a chat
+        // turn, needs no session header, and never names a retired model.
+        const res = await fetchWithConnectionProxy("https://opencode.ai/inference/go/v1/models", {
+          headers: { Authorization: `Bearer ${connection.apiKey}`, Accept: "application/json" },
         }, effectiveProxy);
-        const valid = res.status !== 401 && res.status !== 403;
-        return { valid, error: valid ? null : "Invalid API key" };
+        return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
       }
       case "xiaomi-mimo":
       case "xiaomi-tokenplan": {

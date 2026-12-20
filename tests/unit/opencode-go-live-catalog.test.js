@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: mocks.fetch }));
 
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
+import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
+import { applyThinking } from "open-sse/translator/concerns/thinkingUnified.js";
 import {
   clearLiveCapabilities,
   getLiveCapabilities,
@@ -109,6 +111,7 @@ describe("opencode-go live model catalog", () => {
         videoInput: false,
         reasoning: true,
         tools: true,
+        thinkingLevels: ["low", "medium", "high", "xhigh", "max"],
       },
     });
     expect(result.models[1].capabilities).toMatchObject({
@@ -153,6 +156,91 @@ describe("opencode-go live model catalog", () => {
     }
     expect(getLiveCapabilities("opencode-go", "jev-1.14")).toMatchObject({ contextWindow: 64000 });
     expect(getLiveCapabilities("opencode-go", "text-embedding-3-small")).toBeNull();
+  });
+
+  it("publishes live reasoning effort levels and clamps unsupported OpenAI efforts", async () => {
+    mocks.fetch.mockResolvedValueOnce(ok({
+      data: [
+        {
+          id: "gpt-5.6-luna",
+          name: "GPT-5.6 Luna",
+          type: "chat",
+          modalities: { input: ["text", "image/png"] },
+          capabilities: {
+            reasoning: { supported: true, effort: ["none", "low", "medium", "high", "xhigh", "max"] },
+            tools: { supported: true },
+          },
+          limit: { context: 1050000, output: 128000 },
+        },
+        {
+          id: "qwen4-max",
+          name: "Qwen4 Max",
+          type: "chat",
+          modalities: { input: ["text"] },
+          capabilities: {
+            reasoning: { supported: true, effort: ["low", "high", "xhigh"], toggle: true },
+            tools: { supported: true },
+          },
+          limit: { context: 1000000, output: 262144 },
+        },
+        {
+          id: "minimax-m3.1-flash",
+          name: "MiniMax M3.1 Flash",
+          type: "chat",
+          modalities: { input: ["text"] },
+          capabilities: {
+            reasoning: { supported: true, effort: ["low", "medium", "high", "xhigh", "max"] },
+            tools: { supported: true },
+          },
+          limit: { context: 1000000, output: 524288 },
+        },
+      ],
+    }));
+    await resolveOpencodeGoModels({ apiKey: "levels-key" });
+
+    expect(getThinkingLevels("opencode-go", "gpt-5.6-luna")).toEqual([
+      "none", "low", "medium", "high", "xhigh", "max",
+    ]);
+    // toggle:true exposes "none" ahead of the catalog's explicit effort list.
+    expect(getThinkingLevels("ocg", "qwen4-max")).toEqual(["none", "low", "high", "xhigh"]);
+    expect(getThinkingLevels("opencode-go", "minimax-m3.1-flash")).toEqual([
+      "low", "medium", "high", "xhigh", "max",
+    ]);
+    const minimaxBody = applyThinking("openai", "minimax-m3.1-flash", {
+      model: "minimax-m3.1-flash",
+      reasoning_effort: "high",
+      max_tokens: 100,
+    }, "opencode-go");
+    expect(minimaxBody).toMatchObject({
+      thinking: { type: "adaptive" },
+      reasoning_effort: "high",
+      reasoning_split: true,
+    });
+
+    // Live catalog says gpt-5.6-luna rejects "minimal" (400 live) but accepts "max".
+    const clamped = applyThinking("openai-responses", "gpt-5.6-luna", {
+      model: "gpt-5.6-luna",
+      reasoning_effort: "minimal",
+    }, "opencode-go");
+    expect(clamped.reasoning).toEqual({ effort: "low", summary: "auto" });
+
+    const keptMax = applyThinking("openai-responses", "gpt-5.6-luna", {
+      model: "gpt-5.6-luna",
+      reasoning_effort: "max",
+    }, "opencode-go");
+    expect(keptMax.reasoning).toEqual({ effort: "max", summary: "auto" });
+
+    // Qwen rejects max_completion_tokens <= thinking_budget; clamp below the cap.
+    const qwenBody = applyThinking("openai", "qwen4-max", {
+      model: "qwen4-max",
+      reasoning_effort: "high",
+      max_tokens: 1024,
+    }, "opencode-go");
+    expect(qwenBody).toMatchObject({
+      enable_thinking: true,
+      thinking_budget: 1023,
+      max_tokens: 1024,
+    });
   });
 
   it("does not publish rows without capabilities and never leaks the row id as a capability", async () => {
@@ -342,6 +430,20 @@ describe("opencode-go live model catalog", () => {
       }),
       proxyOptions,
     );
+  });
+
+  it("intersects live thinking levels across observed accounts", () => {
+    setLiveCapabilities("opencode-go", [{
+      id: "m",
+      capabilities: { thinkingLevels: ["low", "high", "max"] },
+    }], { accountId: "a" });
+    setLiveCapabilities("opencode-go", [{
+      id: "m",
+      capabilities: { thinkingLevels: ["high", "max", "xhigh"] },
+    }], { accountId: "b" });
+    expect(getLiveCapabilities("opencode-go", "m")).toEqual({
+      thinkingLevels: ["high", "max"],
+    });
   });
 
   it("prunes vanished accounts from the account-scoped overlay", async () => {

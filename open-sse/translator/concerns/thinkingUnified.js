@@ -178,8 +178,32 @@ function toLevel(cfg) {
   return null;
 }
 
-function normalizeOpenAILevel(level, supportedLevels) {
-  if (level !== "max" && level !== "ultra") return level;
+const OPENAI_LEVEL_RANK = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
+
+// Clamp a requested effort to the model's advertised levels. Upstreams reject
+// unsupported values outright (e.g. opencode-go gpt-5.6-luna returns 400 for
+// "minimal"), so pick the nearest accepted level (lower on ties) instead.
+function clampToSupportedLevel(level, supportedLevels) {
+  if (!Array.isArray(supportedLevels) || !supportedLevels.length) return level;
+  if (supportedLevels.includes(level)) return level;
+  if (!Object.hasOwn(OPENAI_LEVEL_RANK, level)) return level;
+  const candidates = supportedLevels.filter((candidate) => Object.hasOwn(OPENAI_LEVEL_RANK, candidate));
+  if (!candidates.length) return level;
+  const target = OPENAI_LEVEL_RANK[level];
+  let best = candidates[0];
+  for (const candidate of candidates) {
+    const diff = Math.abs(OPENAI_LEVEL_RANK[candidate] - target);
+    const bestDiff = Math.abs(OPENAI_LEVEL_RANK[best] - target);
+    if (diff < bestDiff || (diff === bestDiff && OPENAI_LEVEL_RANK[candidate] < OPENAI_LEVEL_RANK[best])) best = candidate;
+  }
+  return best;
+}
+
+function normalizeOpenAILevel(level, supportedLevels, clampUnsupported = false) {
+  if (level !== "max" && level !== "ultra") {
+    if (!clampUnsupported || !level || level === "none" || level === "auto") return level;
+    return clampToSupportedLevel(level, supportedLevels);
+  }
   if (supportedLevels?.includes(level)) return level;
   if (level === "ultra" && supportedLevels?.includes("max")) return "max";
   return "xhigh";
@@ -277,6 +301,9 @@ function stripAll(body) {
 function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "", budgetPassthrough = false) {
   const none = cfg.mode === "none";
   const canDisable = caps.thinkingCanDisable !== false;
+  // Only a live catalog advertises the upstream's exact accepted effort set;
+  // static tables rely on their existing per-format clamping.
+  const hasLiveLevels = Array.isArray(caps.thinkingLevels) && caps.thinkingLevels.length > 0;
   // Model cannot disable thinking → clamp "none" to minimal effort instead.
   const eff = none && !canDisable ? { mode: "level", level: "minimal" } : cfg;
 
@@ -284,7 +311,7 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "",
     case "openai": {
       if (none && canDisable) { body.reasoning_effort = "none"; break; }
       const level = toLevel(eff);
-      if (level) body.reasoning_effort = normalizeOpenAILevel(level, supportedLevels);
+      if (level) body.reasoning_effort = normalizeOpenAILevel(level, supportedLevels, hasLiveLevels);
       break;
     }
     case "openai-responses": {
@@ -297,7 +324,7 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "",
         const current = body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
           ? body.reasoning
           : {};
-        body.reasoning = { ...current, effort: normalizeOpenAILevel(level, supportedLevels) };
+        body.reasoning = { ...current, effort: normalizeOpenAILevel(level, supportedLevels, hasLiveLevels) };
         if (!body.reasoning.summary) body.reasoning.summary = "auto";
       }
       delete body.reasoning_effort;
@@ -364,7 +391,14 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "",
     case "qwen": {
       if (none && canDisable) { body.enable_thinking = false; break; }
       body.enable_thinking = true;
-      const budget = toBudget(eff, caps.thinkingRange);
+      let budget = toBudget(eff, caps.thinkingRange);
+      // Qwen's chat endpoint rejects max_completion_tokens <= thinking_budget
+      // (opencode-go qwen4-max: "max_completion_tokens [1024] must be greater
+      // than thinking_budget [8192]"). Clamp the budget below the client's cap.
+      const maxTokens = Number(body.max_completion_tokens ?? body.max_tokens);
+      if (Number.isFinite(budget) && budget > 0 && Number.isFinite(maxTokens) && maxTokens > 0 && budget >= maxTokens) {
+        budget = maxTokens - 1;
+      }
       if (Number.isFinite(budget) && budget > 0) body.thinking_budget = budget;
       break;
     }
@@ -397,6 +431,13 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "",
     case "minimax": {
       // M3 adaptive; M2.x cannot disable (handled via canDisable clamp).
       body.thinking = { type: none && canDisable ? "disabled" : "adaptive" };
+      // Newer MiniMax models (live opencode-go catalog) expose discrete effort
+      // levels; carry the requested level when the model advertises effort tokens.
+      const hasEffortLevels = hasLiveLevels && supportedLevels?.some((l) => Object.hasOwn(OPENAI_LEVEL_RANK, l));
+      if (hasEffortLevels && !(none && canDisable)) {
+        const level = toLevel(eff);
+        if (level && level !== "auto") body.reasoning_effort = clampToSupportedLevel(level, supportedLevels);
+      }
       break;
     }
     case "hunyuan": {

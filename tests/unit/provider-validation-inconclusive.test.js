@@ -122,4 +122,29 @@ describe("provider validation inconclusive responses", () => {
     const payload = await (await call(provider)).json();
     expect(payload).toEqual({ valid: true, error: null });
   });
+
+  it("validates opencode-go through the catalog endpoint instead of a retired chat model", async () => {
+    fetch.mockResolvedValueOnce(Response.json({ data: [] }, { status: 200 }));
+    const payload = await (await call("opencode-go")).json();
+    expect(payload).toEqual({ valid: true, error: null });
+    const [url, options] = fetch.mock.calls.at(-1);
+    expect(url).toBe("https://opencode.ai/inference/go/v1/models");
+    expect(options.method).toBeUndefined();
+    expect(options.headers).toMatchObject({
+      Authorization: "Bearer test-key",
+      Accept: "application/json",
+    });
+  });
+
+  it.each([401, 403])("rejects opencode-go HTTP %s keys as invalid", async (status) => {
+    fetch.mockResolvedValueOnce(new Response("", { status }));
+    const payload = await (await call("opencode-go")).json();
+    expect(payload).toEqual({ valid: false, error: "Invalid API key" });
+  });
+
+  it("marks opencode-go server errors as inconclusive", async () => {
+    fetch.mockResolvedValueOnce(new Response("", { status: 500 }));
+    const payload = await (await call("opencode-go")).json();
+    expect(payload).toMatchObject({ valid: false, inconclusive: true });
+  });
 });

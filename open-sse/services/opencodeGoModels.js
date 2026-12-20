@@ -53,6 +53,25 @@ const isAudio = (value) => value === "audio" || value.startsWith("audio/");
 const isVideo = (value) => value === "video" || value.startsWith("video/");
 const isPdf = (value) => value === "pdf" || value === "application/pdf";
 
+const VALID_THINKING_LEVELS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+// Live effort is the model's actual accepted set (e.g. gpt-5.6-luna rejects
+// "minimal" on /responses and accepts "max"); `toggle: true` means reasoning
+// can be switched off, so advertise "none" alongside the explicit effort list.
+function thinkingLevelsFrom(reasoning) {
+  if (!reasoning || typeof reasoning !== "object") return null;
+  const effort = Array.isArray(reasoning.effort)
+    ? reasoning.effort
+        .filter((value) => typeof value === "string")
+        .map((value) => value.trim().toLowerCase())
+        .filter((value) => VALID_THINKING_LEVELS.has(value))
+    : [];
+  if (!effort.length) return null;
+  const levels = [...new Set(effort)];
+  if (reasoning.toggle === true && !levels.includes("none")) levels.unshift("none");
+  return levels;
+}
+
 function mapModel(item) {
   const kind = kindForType(item?.type);
   if (!kind) return null;
@@ -65,6 +84,7 @@ function mapModel(item) {
     : null;
   const reasoning = providerCapabilities.reasoning?.supported;
   const tools = providerCapabilities.tools?.supported;
+  const thinkingLevels = thinkingLevelsFrom(providerCapabilities.reasoning);
   const capabilities = {
     ...(isPositive(limit.context) ? { contextWindow: limit.context } : {}),
     ...(isPositive(limit.output) ? { maxOutput: limit.output } : {}),
@@ -78,6 +98,7 @@ function mapModel(item) {
       : {}),
     ...(typeof reasoning === "boolean" ? { reasoning } : {}),
     ...(typeof tools === "boolean" ? { tools } : {}),
+    ...(thinkingLevels ? { thinkingLevels } : {}),
   };
   return {
     id,

@@ -140,10 +140,10 @@ export function getThinkingLevels(provider, model) {
   // PATTERN_THINKING entries are keyed by canonical registry id; callers may pass
   // any alias (ag, cgt, siwc, …), so normalize through the registry alias map.
   const normalizedProvider = ALIAS_TO_ID[provider] || provider;
-  if (normalizedProvider === "kiro" && resolveKiroEffortPath(model) === null) return null;
-  const caps = getCapabilitiesForModel(normalizedProvider, model);
-  if (!caps.reasoning) return null;
   const baseId = String(model || "").replace(/\([^()]+\)\s*$/, "");
+  if (normalizedProvider === "kiro" && resolveKiroEffortPath(model) === null) return null;
+  const caps = getCapabilitiesForModel(normalizedProvider, baseId);
+  if (!caps.reasoning) return null;
   const modelLevels = normalizedProvider === "codex"
     ? getProviderModels("cx").find((entry) => entry.id === baseId)?.thinkingLevels
     : null;
@@ -152,7 +152,12 @@ export function getThinkingLevels(provider, model) {
   const hit = PATTERN_THINKING.find((entry) =>
     (!entry.provider || entry.provider === levelProvider) && matchPattern(entry.pattern, model)
   );
-  let levels = modelLevels || hit?.levels
+  // A live catalog's reasoning.effort is the upstream's exact accepted set; it
+  // beats static guesses (e.g. gpt-5.6-luna rejects "minimal" and accepts "max").
+  const liveLevels = Array.isArray(caps.thinkingLevels) && caps.thinkingLevels.length > 0
+    ? caps.thinkingLevels
+    : null;
+  let levels = liveLevels || modelLevels || hit?.levels
     || (isOpenAICompatibleNode(normalizedProvider) && OPENAI_MAX_EFFORT_MODEL.test(baseId) ? CODEX_GPT_5_6_LEVELS : null)
     || FORMAT_LEVELS[caps.thinkingFormat] || L.base;
   if (caps.thinkingCanDisable === false) levels = levels.filter((l) => l !== "none");

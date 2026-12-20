@@ -183,6 +183,8 @@ describe("upstream stop sequences", () => {
   it.each([
     ["opencode-go", "muse-ember-1.1-free", true],
     ["opencode-go", "muse-ember-1.1-free(high)", true],
+    ["opencode-go", "muse-ember-1.1", true],
+    ["opencode-go", "muse-ember-1.1(high)", true],
     ["opencode-go", "glm-5.2", false],
     ["openai", "muse-ember-1.1-free", false],
   ])("handles stop for %s/%s", async (provider, model, rejectsStop) => {

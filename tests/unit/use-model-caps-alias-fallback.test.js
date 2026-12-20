@@ -33,4 +33,13 @@ describe("useModelCaps resolveCaps — alias → provider id in the fallback", (
     const caps = resolveCaps({}, {}, "kimi-k3");
     expect(caps.contextWindow).toBeGreaterThan(0);
   });
+
+  it("thinking-level suffixes hit the same server caps entry", () => {
+    const fed = { contextWindow: 1048576, maxOutput: 131072 };
+    expect(resolveCaps({ "ocg/beam-contributor": fed }, {}, "ocg/beam-contributor(high)")).toBe(fed);
+    expect(resolveCaps({}, { "beam-contributor": fed }, "ocg/beam-contributor(max)")).toBe(fed);
+    const fallback = resolveCaps({}, {}, "ocg/claude-haiku-5-5(high)");
+    expect(fallback.contextWindow).toBe(1000000);
+    expect(fallback.maxOutput).toBe(128000);
+  });
 });

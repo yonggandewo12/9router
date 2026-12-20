@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-import { PROVIDER_ID_TO_ALIAS as SERVER_TABLE } from "../../open-sse/config/providerModels.js";
+import REGISTRY from "../../open-sse/providers/registry/index.js";
 
 // The CLI package is CJS and cannot import open-sse, so modelSelector.js keeps a
-// hand-copied id→alias table. A stale copy hides a connected provider's models
-// from `9router-proxy connect`: /v1/models reports owned_by = alias, while the
-// picker's active-provider set is built from connection provider ids.
+// hand-copied id→alias table. /v1/models reports owned_by = uiAlias || alias
+// (shared getProviderAlias), and the picker's active-provider set is built from
+// connection provider ids, so a stale copy hides a connected provider's models.
 const CLI_FILE = new URL("../../cli/src/cli/utils/modelSelector.js", import.meta.url);
+const SERVER_TABLE = Object.fromEntries(REGISTRY.map((entry) => [entry.id, entry.uiAlias || entry.alias || entry.id]));
 
 function readCliTable() {
   const src = readFileSync(CLI_FILE, "utf8");
@@ -37,7 +38,7 @@ describe("CLI provider alias copy vs server table", () => {
   });
 
   it("still lists the aliases the merge added", () => {
-    for (const [id, alias] of [["bedrock", "br"], ["bedrock-xai", "brx"], ["minimax-code", "mm"], ["minimax-code-global", "mmg"]]) {
+    for (const [id, alias] of [["bedrock", "br"], ["bedrock-xai", "brx"], ["minimax-code", "mm"], ["minimax-code-global", "mmg"], ["opencode-go", "ocg"], ["commandcode", "cmc"]]) {
       expect(cli[id], `${id} missing from the CLI alias table`).toBe(alias);
     }
   });

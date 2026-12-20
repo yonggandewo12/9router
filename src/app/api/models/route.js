@@ -49,9 +49,11 @@ const capsForModel = (provider, model) => {
 // GET /api/models - Get models with aliases
 export async function GET() {
   try {
-    const modelAliases = await getModelAliases();
-    const disabled = await getDisabledModels();
-    const opencodeGoLive = await loadOpencodeGoModels();
+    const [modelAliases, disabled, opencodeGoLive] = await Promise.all([
+      getModelAliases(),
+      getDisabledModels(),
+      loadOpencodeGoModels(),
+    ]);
 
     // Canonical alias storage is {alias → "provider/model"} (every other reader
     // filters by value — ModelSelectModal, /api/v1/models); index it once.

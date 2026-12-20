@@ -4,7 +4,7 @@ const { clearScreen } = require("./display");
 
 // Provider alias order: OAuth first, then Free, then API Key
 const PROVIDER_ALIAS_ORDER = [
-  "cc", "ag", "cx", "if", "qw", "gc", "gh", "kr", "oc",
+  "cc", "ag", "cx", "if", "qw", "gc", "gh", "kr", "oc", "ocg",
   "openrouter", "glm", "kimi", "minimax", "openai", "anthropic", "gemini"
 ];
 
@@ -20,6 +20,7 @@ const PROVIDER_ALIAS_NAMES = {
   kr: "Kiro AI",
   oc: "OpenCode Free",
   opencode: "OpenCode Free",
+  ocg: "OpenCode Go",
   openrouter: "OpenRouter",
   glm: "Zai GLM Coding",
   kimi: "Kimi Coding",
@@ -30,56 +31,91 @@ const PROVIDER_ALIAS_NAMES = {
 };
 
 // Provider id -> the short alias /v1/models reports as `owned_by` (the registry
-// `alias`, everything else keeps alias = id and needs no entry here). Mirrors
-// PROVIDER_ID_TO_ALIAS in open-sse/config/providerModels.js — the CLI package is
+// `uiAlias` wins over `alias`; identity ids need no entry here). Mirrors the
+// shared getProviderAlias() table built from the registry — the CLI package is
 // CJS and does not import open-sse, so this copy has to be kept in sync. Stale
 // values silently hide a connected provider's models from the picker, because
 // the group filter below matches on owned_by, not on the provider id.
 const PROVIDER_ID_TO_ALIAS = {
-  xiaohuanxiong: "xhx",
   antigravity: "ag",
   "api-airforce": "af",
+  assemblyai: "aai",
   "aws-polly": "polly",
   baidu: "qianfan",
   bazaarlink: "bzl",
   bedrock: "br",
   "bedrock-xai": "brx",
+  "black-forest-labs": "bfl",
+  blackbox: "bb",
   bluesminds: "bm",
   "brave-search": "brave",
-  claude: "cc",
+  byteplus: "bpm",
   chatgpt: "cgt",
+  chutes: "ch",
+  claude: "cc",
   cline: "cl",
+  "cloudflare-ai": "cf",
   codearts: "ca",
   "codebuddy-cn": "cbcn",
   "codebuddy-intl": "cbai",
   codex: "cx",
+  commandcode: "cmc",
   cursor: "cu",
+  deepgram: "dg",
+  deeprelay: "dr",
+  deepseek: "ds",
   deveco: "dv",
   elevenlabs: "el",
+  "fal-ai": "fal",
+  featherless: "fl",
   "fish-audio": "fish",
   "gemini-cli": "gc",
   github: "gh",
   "google-ai-plan": "gaip",
   "google-pse": "gpse",
   "grok-cli": "gcli",
+  "grok-web": "gw",
+  huggingface: "hf",
+  hyperbolic: "hyp",
   iflow: "if",
   "jina-ai": "jina",
   joyagent: "ja",
   "kilo-gateway": "kgw",
   kilocode: "kc",
   kiro: "kr",
+  miaoshou: "ms",
   "minimax-code": "mm",
   "minimax-code-global": "mmg",
-  miaoshou: "ms",
+  nanobanana: "nb",
   opencode: "oc",
+  "opencode-go": "ocg",
   "opencode-zen": "ocz",
+  "opendesign-go": "odg",
+  perplexity: "pplx",
+  "perplexity-agent": "pa",
+  "perplexity-web": "pw",
+  poolside: "ps",
   qoder: "qd",
   "qoder-cn": "qdcn",
+  qwencloud: "qc",
+  runcrate: "rc",
+  runwayml: "runway",
   sambanova: "samba",
+  "stability-ai": "stability",
+  synthetic: "syn",
   tencent: "hunyuan",
   "trae-enterprise": "te",
   "uc-web": "uc",
   "veoaifree-web": "veo-free",
+  "vercel-ai-gateway": "vercel",
+  vertex: "vx",
+  "vertex-partner": "vxp",
+  "volcengine-ark": "ark",
+  "voyage-ai": "voyage",
+  xiaohuanxiong: "xhx",
+  "xiaomi-mimo": "mimo",
+  "xiaomi-tokenplan": "xmtp",
+  zcode: "zc",
   zed: "zd",
 };
 

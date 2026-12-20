@@ -46,7 +46,7 @@ Nothing is hardcoded: a Claude tier the server leaves unset is left unset,
 and a non-Claude tool with no model anywhere is skipped. Flags override:
 
   npx 9router-proxy connect http://<server-host>:20128 --tools claude --sonnet cc/claude-sonnet-5-5
-  npx 9router-proxy connect http://<server-host>:20128 --tools codex,opencode --model ocg/deepseek-flash
+  npx 9router-proxy connect http://<server-host>:20128 --tools codex,opencode --model ocg/deepseek-v4.1-flash
 `;
 
 function parseArgs(argv) {

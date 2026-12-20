@@ -545,19 +545,13 @@ export async function POST(request) {
         }
 
         case "opencode-go": {
-          // ponytail: session id derived from key hash so validate looks like a normal session; upgrade path = per-request session from executor
-          const sessionId = "validate-" + (await import("node:crypto")).createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
-          const res = await fetch("https://opencode.ai/inference/go/openai/v1/chat/completions", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}`, "x-opencode-session": sessionId },
-            body: JSON.stringify({
-              model: getDefaultModel("opencode-go"),
-              messages: [{ role: "user", content: "ping" }],
-              max_tokens: 1,
-              stream: false,
-            }),
-          });
-          applyValidationResult(authProbeResult(res.status, { acceptedStatuses: [400] }));
+          // The Go catalog endpoint validates the credential itself and needs no
+          // chat model (the old default deepseek-flash is retired from the plan).
+          const proxyOptions = await resolveConnectionProxyConfig(providerSpecificData || {});
+          const res = await proxyAwareFetch("https://opencode.ai/inference/go/v1/models", {
+            headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+          }, proxyOptions);
+          applyValidationResult(authProbeResult(res.status));
           break;
         }
 
