@@ -1,3 +1,29 @@
+# v0.6.62 (2027-01-01)
+
+Merged upstream `decolua/9router` v0.6.5 (`e6214d74`, 33 commits since v0.6.3) and ran a full post-merge audit. Upstream brings encrypted thinking replay persistence for Claude/Codex (plus Gemini signature recovery), the shared provider model-catalog sync/discovery pipeline (scheduled per-provider catalogs), CodeBuddy product-config metadata with thinking levels, per-API-key usage reporting, nested combo capability ordering, Antigravity PKCE account eligibility checks, OpenRouter quotas, Jina Search, refreshed model/pricing catalogs and the chat/translator hardening shipped with them.
+
+## Merge & integration
+
+- **Fork surface kept** — release/tests pipelines only (no upstream workflows), package identity (`9router-app` / `9router-proxy`), request log still derived from usageHistory (no `appendRequestLog`), the `parseSSEEvent` passthrough in `stream.js`, fork custom resolvers (OpenCode Go live catalog + overlay, Xiaohuanxiong, CodeArts, Trae Enterprise, proxy/TLS wiring) and the dual-mode CodeBuddy service (upstream live metadata + fork probing/routers).
+- **Capabilities** — `capabilities.js` merges both provider tables: alias-aware lookups, the TRAE SOLO / live-overlay rules and the CodeBuddy snapshot tables from product-config; NVIDIA keeps bare ids with `upstreamModelId`; `thinkingLevels` combines live effort sets with static fallbacks and cross-provider pattern matching.
+- **Model catalogs** — `/v1/models`, `/api/models` and `/api/providers/[id]/models` share the scheduler's saved catalogs with direct-resolver fallbacks. OpenCode Go stays on its direct resolver so the live capability overlay (free-seat 1M/128k limits) is always published; Xiaohuanxiong and OpenCode Go gained discovery resolvers for scheduled syncs, and `/api/providers?include=models` serves their live models. CodeBuddy uses the product-config metadata path while the fork's probed catalog stays available.
+- **Usage** — image success rows record `status: "success"` so zero-token image requests stay visible in recent activity; zero-token non-image rows are kept only when their status names a failure.
+
+## Post-merge review fixes
+
+- **Provider detail catalogs** — providers outside the explicit resolver table (registry model endpoints and the wider live-catalog list) fall back to discovery/sync instead of answering 400; plain-http providers read the saved catalog on GET (no upstream `/models` request per page mount) and persist forced POST refreshes; responses include `syncedAt`; "import models" buttons send `forceRefresh=1`.
+- **Usage SSE** — no longer leaks global `statsEmitter` listeners when the client disconnects while the initial stats load, and errors the stream controller on fatal failures so EventSource reconnects.
+- **Thinking levels / replay** — empty live level arrays no longer shadow static/pattern fallbacks; live effort fallbacks clamp to supported levels; `modelMaxOutput` is computed only for Claude-source translations; `applyThinking` reuses one capability lookup (`precomputedCaps`); issuer-signature lookups are memoized per request; Codex Base retries no longer re-prepare reasoning input (stable replay anchor); Gemini signed-turn handling skips rebuilding clean turns; Fusion's single-answer path releases its abort controller.
+- **Misc** — duplicate `THINKING` schema key removed; NVIDIA zero-price override matches the bare registry id; `getProviderCatalog(force=true)` no longer joins a non-forced pending sync; redundant `customPrompt` validation removed.
+- **Test drift** — updated stale expectations for upstream's new defaults (golden request snapshot after signature restoration moved to chatCore, OpenCode Go model list / qwen4-max `/messages` lane, muse-ember Responses lane, CodeBuddy catalog guards, `hy4flash-free` snapshot limits).
+
+## Tests
+
+- Full suite: 658 files, **6,947 passed / 0 failed** (14 expected fail, 103 skipped, 1 todo).
+- Gates: ESLint correctness rules 0 errors; `npm run build` (Next.js 16.5.3 webpack) green, 155/155 static pages.
+
+---
+
 # v0.6.61 (2026-12-20)
 
 Follow-up on v0.6.60: combos still showed live-only OpenCode Go free seats (`iceman-contributor-free`, `subq-savant-1.4-free`) at 200k/64k because `/api/models` never hydrated the live catalog, and the first `/v1/models` computed combo limits before the live overlay existed. An end-to-end audit of the OpenCode Go chain against live probes then fixed reasoning-effort drift, a stale stop rule, broken connection probes and a stale CLI alias copy.
