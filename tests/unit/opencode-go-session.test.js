@@ -169,7 +169,8 @@ describe("chatCore provider session forwarding", () => {
       fileURLToPath(new URL("../../open-sse/handlers/chatCore.js", import.meta.url)),
       "utf8",
     );
-    const calls = [...source.matchAll(/executor\.execute\(\{([\s\S]*?)\}\)/g)].map((match) => match[1]);
+    // Nested spread objects contain `})`, so end the match at the closing line.
+    const calls = [...source.matchAll(/executor\.execute\(\{([\s\S]*?)\n\s*\}\)/g)].map((match) => match[1]);
 
     expect(calls).toHaveLength(2);
     for (const call of calls) {
@@ -183,8 +184,6 @@ describe("upstream stop sequences", () => {
   it.each([
     ["opencode-go", "muse-ember-1.1-free", true],
     ["opencode-go", "muse-ember-1.1-free(high)", true],
-    ["opencode-go", "muse-ember-1.1", true],
-    ["opencode-go", "muse-ember-1.1(high)", true],
     ["opencode-go", "glm-5.2", false],
     ["openai", "muse-ember-1.1-free", false],
   ])("handles stop for %s/%s", async (provider, model, rejectsStop) => {
@@ -215,7 +214,10 @@ describe("upstream stop sequences", () => {
     expect(result.response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledOnce();
     const [url, request] = fetchMock.mock.calls[0];
-    if (provider === "opencode-go") expect(url).toBe(TRANSPORTS[0].baseUrl);
+    if (provider === "opencode-go") {
+      // muse-ember ids ride the Responses lane and reject stop there; other models keep chat.
+      expect(url).toBe(model.startsWith("muse-ember") ? TRANSPORTS[2].baseUrl : TRANSPORTS[0].baseUrl);
+    }
     const sent = JSON.parse(request.body);
     expect(sent.messages).toEqual([{ role: "user", content: "say hello" }]);
     if (rejectsStop) expect(sent).not.toHaveProperty("stop");

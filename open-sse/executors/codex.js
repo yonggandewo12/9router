@@ -9,6 +9,7 @@ import { normalizeResponsesInput } from "../translator/formats/responsesApi.js";
 import { fetchImageAsBase64 } from "../translator/concerns/image.js";
 import { getModelUpstreamId, getProviderModels } from "../config/providerModels.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
+import { CODEX_PERSISTENT } from "../providers/registry/codex.js";
 import { DEFAULT_RETRY_CONFIG, HTTP_STATUS, STREAM_FIRST_CHUNK_TIMEOUT_MS, resolveRetryEntry } from "../config/runtimeConfig.js";
 import { dbg } from "../utils/debugLog.js";
 import { readWithTimeout } from "../utils/streamRead.js";
@@ -16,6 +17,28 @@ import { resolveSessionId } from "../utils/sessionManager.js";
 import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
 import { readResponsesJsonChunk, ResponsesJsonIdleTimeoutError } from "../utils/responsesJsonIdleTimeout.js";
 import { RESPONSES_EVENT } from "../translator/schema/streamEvents.js";
+import { RESPONSES_ITEM } from "../translator/schema/index.js";
+import { captureReasoning, prepareReasoningInput, reasoningScope, rejectReasoningInput } from "../services/codexThinkingStore.js";
+
+const REASONING_SCOPE = Symbol("codexReasoningScope");
+const ENCRYPTED_REASONING = "reasoning.encrypted_content";
+const INVALID_REASONING = "invalid_encrypted_content";
+const MAX_DIAGNOSTIC_CHARS = 2000;
+
+function rejectedReasoning(error) {
+  if (error?.code === INVALID_REASONING) return true;
+  const message = typeof error === "string" ? error : error?.message;
+  return typeof message === "string" && /encrypted[ _]content.{0,200}(?:could not be (?:verified|decrypted)|was not issued to this caller)/i.test(message.slice(0, MAX_DIAGNOSTIC_CHARS));
+}
+
+async function rejectedHttpReasoning(response) {
+  try {
+    const payload = await response.clone().json();
+    return rejectedReasoning(payload?.error || payload);
+  } catch {
+    return false;
+  }
+}
 
 // SSE error patterns inside 200-OK bodies. Some retry same account first; capacity rotates accounts.
 const CODEX_SSE_RETRY_PATTERNS = ["server_is_overloaded", "service_unavailable_error"];
@@ -176,6 +199,9 @@ function resolveCacheSessionId(body, credentials) {
 
 function normalizeReasoningEffort(model, value) {
   const supportedLevels = getThinkingLevels("codex", model);
+  if (value === CODEX_PERSISTENT.level) {
+    return supportedLevels?.includes(value) ? CODEX_PERSISTENT.wireEffort : undefined;
+  }
   if (supportedLevels?.includes(value)) return value;
   if (isCodexResponsesLiteModel(model) && (value === "none" || value === "minimal")) return "low";
   if (value === "ultra" && supportedLevels?.includes("max")) return "max";
@@ -273,6 +299,7 @@ function classifyCodexBootstrapFrame(frame) {
   const eventType = lines.find((line) => line.startsWith("event:"))?.slice(6).trim() || payload?.type || "";
   const errorBody = extractCodexBootstrapErrorBody(payload, eventType);
   if (errorBody || eventType === "error" || eventType === "response.failed") {
+    if (rejectedReasoning(errorBody)) return { kind: INVALID_REASONING };
     const matched = codexOverloadPattern(errorBody);
     if (matched) return { kind: "overload", matched, message: extractSseErrorMessage(frame, matched) };
     return { kind: "terminal" };
@@ -287,7 +314,7 @@ function codexSseErrorResponse(status, message) {
     error: {
       message,
       type: status >= 500 ? "server_error" : "invalid_request_error",
-      code: status === HTTP_STATUS.SERVICE_UNAVAILABLE ? "service_unavailable" : "upstream_error",
+      code: message === INVALID_REASONING ? INVALID_REASONING : status === HTTP_STATUS.SERVICE_UNAVAILABLE ? "service_unavailable" : "upstream_error",
     }
   }), {
     status,
@@ -355,9 +382,9 @@ export class CodexExecutor extends BaseExecutor {
   async prefetchImages(body) {
     if (!Array.isArray(body?.input)) return;
     for (const item of body.input) {
-      if (!Array.isArray(item.content)) continue;
+      if (!Array.isArray(item?.content)) continue;
       const pending = item.content.map(async (c) => {
-        if (c.type !== "image_url") return c;
+        if (c?.type !== "image_url") return c;
         const url = typeof c.image_url === "string" ? c.image_url : c.image_url?.url;
         const detail = c.image_url?.detail || "auto";
         if (!url) return c;
@@ -370,15 +397,20 @@ export class CodexExecutor extends BaseExecutor {
   }
 
   async execute(args) {
-    const imgCount = Array.isArray(args.body?.input) ? args.body.input.reduce((n, it) => n + (Array.isArray(it.content) ? it.content.filter(c => c.type === "image_url").length : 0), 0) : 0;
-    const inputLen = Array.isArray(args.body?.input) ? args.body.input.length : 0;
+    const scope = args.reasoningScope || reasoningScope(args);
+    const body = { ...args.body };
+    if (Array.isArray(body.input)) {
+      body.input = body.input.map(item => item && typeof item === "object" && !Array.isArray(item) ? { ...item } : item);
+    }
+    const imgCount = Array.isArray(body.input) ? body.input.reduce((n, it) => n + (Array.isArray(it?.content) ? it.content.filter(c => c?.type === "image_url").length : 0), 0) : 0;
+    const inputLen = Array.isArray(body.input) ? body.input.length : 0;
     dbg("CODEX", `execute start | inputItems=${inputLen} | images=${imgCount}`);
     if (imgCount > 0) {
       const t0 = Date.now();
-      await this.prefetchImages(args.body);
+      await this.prefetchImages(body);
       dbg("CODEX", `prefetchImages done | ${Date.now() - t0}ms`);
     } else {
-      await this.prefetchImages(args.body);
+      await this.prefetchImages(body);
     }
 
     // BaseExecutor calls buildUrl *before* transformRequest, so a flag derived from the
@@ -390,7 +422,10 @@ export class CodexExecutor extends BaseExecutor {
     // A 401-refresh retry re-enters execute() with this same body, so the marker has to
     // stay readable after the request is built — non-enumerable keeps it out of the
     // serialized request while keeping the compaction endpoint on the retry.
-    if (isCompact) Object.defineProperty(args.body, "_compact", { value: true, enumerable: false, configurable: true });
+    if (isCompact) {
+      Object.defineProperty(args.body, "_compact", { value: true, enumerable: false, configurable: true });
+      Object.defineProperty(body, "_compact", { value: true, enumerable: false, configurable: true });
+    }
     const hookCtx = { isCompact };
 
     // Retry loop for SSE-level overloaded errors (200 OK body contains event: error)
@@ -404,8 +439,13 @@ export class CodexExecutor extends BaseExecutor {
     const accountCount = args.credentials?.availableAccountCount;
     const singleAccount = accountCount != null && Number(accountCount) <= 1;
     let attempt = 0;
+    let recovered = false;
     while (true) {
-      const result = await super.execute({ ...args, hookCtx });
+      const nextBody = { ...body, [REASONING_SCOPE]: recovered ? { ...scope, replay: false, allowHistory: false } : scope };
+      if (Array.isArray(body.tools)) nextBody.tools = body.tools.map(tool => tool && typeof tool === "object" ? { ...tool } : tool);
+      if (body.reasoning && typeof body.reasoning === "object") nextBody.reasoning = { ...body.reasoning };
+      if (body._compact) Object.defineProperty(nextBody, "_compact", { value: true, enumerable: false, configurable: true });
+      const result = await super.execute({ ...args, body: nextBody, hookCtx });
       let peek;
       try {
         peek = await this._peekSseTransientError(result.response, args.signal, args.clientRequestedStreaming === false);
@@ -419,6 +459,22 @@ export class CodexExecutor extends BaseExecutor {
         result.response = codexSseErrorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, peek.timeoutError.message);
         return result;
       }
+      const rejected = result.response?.status === HTTP_STATUS.BAD_REQUEST && await rejectedHttpReasoning(result.response);
+      if (peek.matched === INVALID_REASONING || rejected) {
+        const input = result.transformedBody?.input || nextBody.input;
+        if (!result.response.bodyUsed) {
+          await result.response.body?.cancel().catch(() => args.log?.debug?.("CODEX", "Rejected response already closed"));
+        }
+        if (!recovered && scope.policy.recovery === "retry" && !body._compact && !args.signal?.aborted && Array.isArray(input)
+          && input.some(item => item?.type === RESPONSES_ITEM.REASONING && item.encrypted_content)) {
+          rejectReasoningInput(input, scope);
+          recovered = true;
+          args.log?.warn?.("CODEX", "Retrying once without rejected encrypted reasoning");
+          continue;
+        }
+        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, INVALID_REASONING);
+        return result;
+      }
       if (!peek.matched) {
         // Replace body with re-assembled stream (prefix bytes already read + rest)
         if (peek.replacementBody) {
@@ -428,6 +484,7 @@ export class CodexExecutor extends BaseExecutor {
             headers: result.response.headers,
           });
         }
+        if (!body._compact) result.response = captureReasoning(result.response, scope);
         return result;
       }
       if (peek.startupOverload && !singleAccount) {
@@ -488,6 +545,7 @@ export class CodexExecutor extends BaseExecutor {
           if (isSse) {
             const tail = bootstrapState.pending + decoder.decode();
             const classified = tail.trim() ? classifyCodexBootstrapFrame(tail) : null;
+            if (classified?.kind === INVALID_REASONING) matched = INVALID_REASONING;
             if (classified?.kind === "overload") {
               matched = classified.matched;
               message = classified.message;
@@ -505,6 +563,11 @@ export class CodexExecutor extends BaseExecutor {
           for (const frame of splitSseFrames(bootstrapState, decoded)) {
             if (!frame.trim()) continue;
             const classified = classifyCodexBootstrapFrame(frame);
+            if (classified.kind === INVALID_REASONING) {
+              matched = INVALID_REASONING;
+              release = true;
+              break;
+            }
             if (classified.kind === "overload") {
               matched = classified.matched;
               message = classified.message;
@@ -631,7 +694,23 @@ export class CodexExecutor extends BaseExecutor {
     hookCtx.sessionId = sessionId;
     // Convert string input to array format (Codex API requires input as array)
     const normalized = normalizeResponsesInput(body.input);
-    if (normalized) body.input = normalized;
+    if (normalized) {
+      // BaseExecutor retries reuse the same transformed body object. Re-running
+      // prepareReasoningInput would hash the already-mutated history (different
+      // tools/instructions/ids), move scope.prefix off the captured anchor and lose
+      // replay, so prepare each body object once per execute() call.
+      const preparedBodies = (hookCtx.preparedReasoningBodies ||= new WeakSet());
+      if (!preparedBodies.has(body)) {
+        const scope = body[REASONING_SCOPE] || reasoningScope({ model, body, credentials });
+        body.input = prepareReasoningInput(normalized, scope, body);
+        preparedBodies.add(body);
+      }
+    }
+    if (body.reasoning && typeof body.reasoning === "object") {
+      delete body.reasoning.encrypted_content;
+      delete body.reasoning.signature;
+      delete body.reasoning.thoughtSignature;
+    }
     const upstreamModel = getModelUpstreamId("cx", body.model || model);
     // Register hosted search before choosing transport; Lite cannot execute it.
     const autoWebSearch = body._autoCodexWebSearch === true;
@@ -740,7 +819,8 @@ export class CodexExecutor extends BaseExecutor {
 
     // Include reasoning encrypted content (required by Codex backend for reasoning models)
     if (body.reasoning && body.reasoning.effort && body.reasoning.effort !== 'none') {
-      body.include = ["reasoning.encrypted_content"];
+      const include = Array.isArray(body.include) ? body.include : [];
+      body.include = include.includes(ENCRYPTED_REASONING) ? include : [...include, ENCRYPTED_REASONING];
     }
 
     // Remove unsupported parameters for Codex API

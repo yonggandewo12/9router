@@ -48,6 +48,10 @@ vi.mock("open-sse/services/opencodeGoModels.js", () => ({
 }));
 vi.mock("open-sse/services/codebuddyModels.js", () => ({
   resolveCodeBuddyModels: mocks.codebuddy,
+  // The metadata source hook installed by the route calls this on every lookup;
+  // a null result keeps the static capability table in these wiring tests.
+  getCodeBuddyModelMetadata: () => null,
+  clearCodeBuddyModelCache: () => {},
 }));
 vi.mock("open-sse/services/qoderModels.js", () => ({
   resolveQoderModels: mocks.qoder,

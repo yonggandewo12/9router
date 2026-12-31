@@ -38,6 +38,7 @@
 // model spec); set `search` from vendor docs (Claude 4.x+, GPT-5.x/4o, Gemini
 // 2.0+, Grok, Perplexity). Verify with: curl -s https://models.dev/api.json
 
+import { AG_HELIUM_MODELS } from "../config/models.js";
 import { matchPattern } from "./pricing.js";
 import { getLiveCapabilities } from "./liveCapabilities.js";
 import { looksLikeVisionModel } from "./visionPatterns.js";
@@ -53,6 +54,10 @@ for (const entry of REGISTRY) {
   if (entry.alias) PROVIDER_ID_BY_ALIAS.set(entry.alias, entry.id);
   for (const alias of entry.aliases || []) PROVIDER_ID_BY_ALIAS.set(alias, entry.id);
 }
+import {
+  CODEBUDDY_STATIC_CAPABILITIES,
+  normalizeCodeBuddyProvider,
+} from "./codebuddyCatalog.js";
 
 /**
  * Safe floor — every resolved result is merged over this so consumers
@@ -76,7 +81,7 @@ export const DEFAULT_CAPABILITIES = {
   thinkingFormat: null,
   thinkingCanDisable: true,  // false → model cannot turn thinking off (clamp to min instead of disable)
   thinkingRange: null,       // { min, max } for budget formats; null = no clamp
-  thinkingEffortSupported: false, // zai format only: model accepts a reasoning_effort level (GLM-5.2+; older GLM ignores it)
+  thinkingEffortSupported: false, // Accepts explicit effort on endpoints that normally drop it.
   // limits (tokens)
   contextWindow: 200000,
   maxOutput: 64000,
@@ -96,6 +101,10 @@ const SERVICE_KIND_CAPABILITIES = {
 export function capabilitiesFromServiceKind(kind) {
   return SERVICE_KIND_CAPABILITIES[kind] || null;
 }
+
+const CLAUDE_5_6_CAPS = { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000, thinkingCanDisable: false, forcedToolChoice: false };
+const GEMINI_LONG_DECODE_CAPS = { vision: true, pdf: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536, longDecode: true };
+const AG_HELIUM_CAPS = { ...GEMINI_LONG_DECODE_CAPS, contextWindow: 524288, longDecode: false };
 
 /**
  * Canonical exact-id overrides — used for exceptions that patterns would
@@ -136,6 +145,8 @@ export const MODEL_CAPABILITIES = {
   "claude-opus-5.5-agentic":           { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000, thinkingCanDisable: false, forcedToolChoice: false },
   "claude-opus-5.5-thinking-agentic":  { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000, thinkingCanDisable: false, forcedToolChoice: false },
   "claude-sonnet-5.5":                 { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000, thinkingOffType: "between_tools", forcedToolChoice: false },
+  "claude-opus-5-6": CLAUDE_5_6_CAPS,
+  "claude-sonnet-5-6": CLAUDE_5_6_CAPS,
   // Opus 5.5 rejects thinking.type "disabled" and forced tool_choice (any/tool) with 400.
   "claude-opus-5-5":                   { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000, thinkingCanDisable: false, forcedToolChoice: false },
   "claude-opus-5-5-thinking":          { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000, thinkingCanDisable: false, forcedToolChoice: false },
@@ -287,6 +298,23 @@ const CODEX_EXTENDED_CAPS = { ...CODEX_GPT_56_DEFAULT_CAPS, contextWindow: 87200
 // the generic pattern rather than merging with it.
 const DEVIN_CLI_GPT_CAPS = { vision: true, reasoning: true, search: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 128000 };
 
+const FULL_EFFORT = ["low", "medium", "high", "xhigh", "max"];
+const SPARSE_EFFORT = ["low", "high", "max"];
+const QWEN_EFFORT = ["none", "low", "high", "xhigh"];
+const OPTIONAL_SPARSE_EFFORT = ["none", ...SPARSE_EFFORT];
+const EFFORT_WITH_MINIMAL = ["minimal", ...FULL_EFFORT];
+const VISION_1M_CAPS = { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 1048576 };
+const VIDEO_1M_CAPS = { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 524288 };
+const GPT_6_API_CAPS = { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "openai", contextWindow: 1050000, maxOutput: 128000, thinkingCanDisable: false, thinkingLevels: FULL_EFFORT };
+const GPT_6_OPTIONAL_CAPS = { ...GPT_6_API_CAPS, thinkingCanDisable: true, thinkingLevels: ["none", ...FULL_EFFORT] };
+const MUSE_EMBER_CAPS = { vision: true, audioInput: true, videoInput: true, pdf: true, reasoning: true, thinkingFormat: "openai-responses", thinkingCanDisable: false, thinkingLevels: EFFORT_WITH_MINIMAL, contextWindow: 1048576, maxOutput: 524288 };
+const MINIMAX_M4_CAPS = { vision: true, videoInput: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 262144 };
+const OPENCODE_FAST_CAPS = {
+  "deepseek-v4.1-flash-fast": { vision: true, reasoning: true, thinkingFormat: "openai", thinkingLevels: OPTIONAL_SPARSE_EFFORT, contextWindow: 1000000, maxOutput: 384000 },
+  "glm-5.3-fast": { reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: SPARSE_EFFORT, contextWindow: 1000000, maxOutput: 131072 },
+  "kimi-k3.1-pro-fast": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: SPARSE_EFFORT, contextWindow: 1048576, maxOutput: 1048576 },
+};
+
 /**
  * Provider-specific capability overrides. Keyed by provider alias/id.
  */
@@ -379,11 +407,135 @@ export const PROVIDER_CAPABILITIES = {
     "MiniMax-M3": { reasoning: true, vision: false, contextWindow: 200000, maxOutput: 4096 },
     "Qwen3.5-397B-A17B": { reasoning: true, vision: false, contextWindow: 100000, maxOutput: 4096 },
   },
+  gemini: {
+    "gemini-4-carbon": { ...GEMINI_LONG_DECODE_CAPS, nonStreamingHopTokens: 32768 },
+    "gemini-4-neon": GEMINI_LONG_DECODE_CAPS,
+  },
+  antigravity: {
+    "gemini-helium": AG_HELIUM_CAPS,
+    ...Object.fromEntries(AG_HELIUM_MODELS.map(({ id }) => [id, AG_HELIUM_CAPS])),
+  },
+  "openai": {
+    "gpt-6.3-astra": { ...GPT_6_API_CAPS, audioInput: true },
+    "gpt-6.2-astra": GPT_6_API_CAPS,
+    "gpt-6.2-sol": GPT_6_API_CAPS,
+    "gpt-6.1-terra": GPT_6_OPTIONAL_CAPS,
+    "gpt-6.1-sol": GPT_6_API_CAPS,
+    "gpt-6-luna": GPT_6_OPTIONAL_CAPS,
+  },
+  "muse": {
+    "muse-ember-1.1": MUSE_EMBER_CAPS,
+    "muse-ember-1.0": MUSE_EMBER_CAPS,
+    "muse-wonder-1.0": { ...MUSE_EMBER_CAPS, maxOutput: 131072 },
+  },
+  "opencode-zen": {
+    ...OPENCODE_FAST_CAPS,
+    "gpt-6.3-astra": { ...GPT_6_API_CAPS, audioInput: true, thinkingFormat: "openai-responses" },
+    "muse-ember-1.1": { ...MUSE_EMBER_CAPS, audioInput: false, maxOutput: 270000 },
+    "grok-4.7": { vision: true, reasoning: true, thinkingFormat: "openai-responses", thinkingCanDisable: false, thinkingLevels: ["low", "medium", "high", "xhigh"], contextWindow: 500000, maxOutput: 500000 },
+    "amazon-ergo-1.0": { reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: FULL_EFFORT, contextWindow: 1048576, maxOutput: 131072 },
+  },
+  "cloudflare-ai": {
+    "@cf/thinkingmachines/inkling-2-small": VISION_1M_CAPS,
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1214": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 384000 },
+  },
+  "alicode": {
+    "qwen3.7-plus": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "qwen", contextWindow: 1000000, maxOutput: 131072 },
+    "qwen3.6-plus": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "qwen", contextWindow: 1000000, maxOutput: 65536 },
+  },
+  "alims-intl": {
+    "qwen4-max": { vision: true, videoInput: true, pdf: true, reasoning: true, thinkingFormat: "qwen", contextWindow: 1000000, maxOutput: 262144 },
+    "glm-5.4": { vision: true, reasoning: true, thinkingFormat: "zai", thinkingEffortSupported: true, thinkingCanDisable: false, thinkingLevels: SPARSE_EFFORT, contextWindow: 1048576, maxOutput: 131072 },
+    "kimi-k3.1-pro": { vision: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 1048576 },
+    "deepseek-v4.1-flash-1214": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 1000000, maxOutput: 393216 },
+  },
+  "volcengine-ark": {
+    "doubao-seed-2.1-pro": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 262144 },
+    "doubao-seed-2.1-lite": { vision: true, videoInput: true, audioInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 262144 },
+    "glm-5.4": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+    "deepseek-v4.1-flash-1214": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 393216 },
+    "kimi-k3.1-pro": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 1048576 },
+  },
+  "cerebras": {
+    "inkling-2-small": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 262144, maxOutput: 40960 },
+    "qwen-3.8-27b": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 131072, maxOutput: 40960 },
+  },
+  "groq": {
+    "qwen/qwen3.8-27b": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 131072, maxOutput: 16384 },
+  },
+  "sambanova": {
+    "MiniMax-M3.1-Flash": VISION_1M_CAPS,
+    "GLM-5.3": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 1048576 },
+  },
+  "fireworks": {
+    "accounts/fireworks/models/deepseek-v4p1-flash-1214": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 384000 },
+    "accounts/fireworks/models/kimi-k3p1-pro": VISION_1M_CAPS,
+    "accounts/fireworks/models/minimax-m3p1-flash": VIDEO_1M_CAPS,
+  },
+  "together": {
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 384000 },
+    "stepfun-ai/Step-5": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 65536 },
+    "thinkingmachines/Inkling-2-Small": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 262144 },
+    "moonshotai/Kimi-K3.1-Pro": VISION_1M_CAPS,
+    "MiniMaxAI/MiniMax-M3.1-Flash": VIDEO_1M_CAPS,
+  },
+  "synthetic": {
+    "hf:Amazon-FMR/Ergo": { reasoning: true, thinkingCanDisable: false, thinkingLevels: FULL_EFFORT, thinkingFormat: "openai", contextWindow: 524288, maxOutput: 65536 },
+    "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": { vision: true, reasoning: true, thinkingLevels: ["none", "low", "high", "xhigh", "max"], thinkingFormat: "openai", contextWindow: 524288, maxOutput: 65536 },
+    "hf:moonshotai/Kimi-K3.1-Pro": { vision: true, reasoning: true, thinkingCanDisable: false, thinkingLevels: SPARSE_EFFORT, thinkingFormat: "openai", contextWindow: 524288, maxOutput: 65536 },
+  },
+  "featherless": {
+    "Amazon-FMR/Ergo": { reasoning: true, thinkingFormat: "openai", contextWindow: 262144, maxOutput: 32768 },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": { reasoning: true, thinkingFormat: "openai", contextWindow: 262144, maxOutput: 32768 },
+    "moonshotai/Kimi-K3.1-Pro": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 262144 },
+    "Qwen/Qwen4-35B-A3B": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 32768 },
+  },
+  "morph": {
+    "morph-ergo": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+    "morph-dsv41flash-1214": VISION_1M_CAPS,
+    "morph-kimik31": VISION_1M_CAPS,
+    "morph-qwen4-35b-a3b": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+  },
+  "deeprelay": {
+    "glm-5.4": { vision: true, reasoning: true, search: true, thinkingCanDisable: false, thinkingLevels: EFFORT_WITH_MINIMAL, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+    "deepseek-v4.1-flash-1214": { vision: true, reasoning: true, search: true, thinkingLevels: ["none", ...EFFORT_WITH_MINIMAL], thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 393216 },
+  },
+  "runcrate": {
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": VISION_1M_CAPS,
+    "Qwen/Qwen3.8-27B": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 262144, maxOutput: 235929 },
+    "MiniMaxAI/minimax-m3-1-flash": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 1000000 },
+  },
+  "bazaarlink": {
+    "deepseek-v4.1-flash-1214": { vision: true, reasoning: true, thinkingLevels: OPTIONAL_SPARSE_EFFORT, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 943718 },
+    "qwen4-35b-a3b": { vision: true, videoInput: true, reasoning: true, thinkingLevels: QWEN_EFFORT, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 65536 },
+    "qwen4-max": { vision: true, videoInput: true, reasoning: true, thinkingLevels: QWEN_EFFORT, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 131072 },
+    "kimi-k3.1-pro": { vision: true, videoInput: true, reasoning: true, thinkingLevels: OPTIONAL_SPARSE_EFFORT, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 943718 },
+    "gpt-6.3-astra": { vision: true, audioInput: true, pdf: true, reasoning: true, thinkingCanDisable: false, thinkingLevels: FULL_EFFORT, thinkingFormat: "openai", contextWindow: 1050000, maxOutput: 128000 },
+    "minimax-m3.1-flash": { vision: true, videoInput: true, reasoning: true, thinkingCanDisable: false, thinkingLevels: FULL_EFFORT, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 524288 },
+  },
+  "llm7": {
+    "ergo": { reasoning: true, thinkingFormat: "openai", contextWindow: 1000000 },
+    "glm-5.4": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000 },
+    "gpt-6.3-astra": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1050000 },
+    "kimi-k3.1-pro": { reasoning: true, thinkingFormat: "openai", contextWindow: 1000000 },
+    "minimax-m3.1-flash": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 975000 },
+  },
+  "kilo-gateway": {
+    "prime-intellect/intellect-4:free": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+    "recursive/flint-v1.1:free": { reasoning: true, thinkingFormat: "openai", contextWindow: 262144, maxOutput: 235929 },
+    "nvidia/nemotron-3.5-super-vl:free": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 131072 },
+    "nvidia/nemotron-3.5-lightning:free": { reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 65536 },
+  },
   minimax: {
-    "MiniMax-M4": { tools: true, vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 262144 },
+    "MiniMax-M4": MINIMAX_M4_CAPS,
+    "MiniMax-M4-Highspeed": MINIMAX_M4_CAPS,
+    "DeepSeek-Flash": { vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 393216 },
   },
   // Native /v1/models resolves latest to Large 4 (2026-11-13); older Large IDs and resellers keep their own limits.
   "mistral": {
+    "mistral-5-nano": { vision: true, pdf: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 256000 },
+    "mistral-5-flash": { vision: true, pdf: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 256000 },
+    "zai-glm-5-4": { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: SPARSE_EFFORT, contextWindow: 1048576, maxOutput: 128000 },
     "mistral-large-latest": { vision: true, contextWindow: 1048576 },
     "mistral-large-4": { vision: true, contextWindow: 1048576 },
     "mistral-large-4-0": { vision: true, contextWindow: 1048576 },
@@ -394,6 +546,13 @@ export const PROVIDER_CAPABILITIES = {
     "nemotron-3.5-bolt-e4b": { tools: true, contextWindow: 128000, maxOutput: 8192 },
     "nemotron-3.5-lightning-30b-a3b": { tools: false, reasoning: true, thinkingFormat: "openai", contextWindow: 128000, maxOutput: 8192 },
     "nemotron-3-nano-omni-30b-a3b-reasoning": { tools: false, reasoning: true, thinkingFormat: "openai", contextWindow: 128000, maxOutput: 8192 },
+    "qwen/qwen4-35b-a3b": VISION_1M_CAPS,
+    "stepfun-ai/step-5-preview": VISION_1M_CAPS,
+    "thinkingmachines/inkling-2-mini": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 65536 },
+    "thinkingmachines/inkling-2-small": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+    "nemotron-3.5-super-vl-120b-a12b": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+    "moonshotai/kimi-k3.1-pro": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 65536 },
+    "z-ai/glm-5.3-flash": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 131072 },
     // Hosted endpoint accepted 1,000,057 prompt tokens and the streamed Read/Edit/Read fixture (2026-11-13).
     "nemotron-3-ultra-550b-a55b": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 8192 },
     "poolside/laguna-xs-2.1": { tools: true, contextWindow: 200000, maxOutput: 32000 },
@@ -441,6 +600,14 @@ export const PROVIDER_CAPABILITIES = {
   // `thinking` object (400: unknown field "thinking") and wants reasoning_effort.
   // Overrides the global entry, whose z.ai shape is correct for z.ai itself.
   "opencode-go": {
+    ...OPENCODE_FAST_CAPS,
+    "step-5": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: FULL_EFFORT, contextWindow: 1000000, maxOutput: 65536 },
+    "glm-5.4": { vision: true, pdf: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: SPARSE_EFFORT, contextWindow: 1000000, maxOutput: 131072 },
+    "minimax-m4": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: FULL_EFFORT, contextWindow: 1000000, maxOutput: 262144 },
+    "qwen4-max": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingLevels: QWEN_EFFORT, contextWindow: 1000000, maxOutput: 262144 },
+    // OpenCode Go caps Muse Ember output at 270000 (models.dev opencode-go entry) instead of
+    // Meta's 524288. Stated in full because the provider override short-circuits the catalog overlay.
+    "muse-ember-1.1": { vision: true, videoInput: true, pdf: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 270000 },
     "glm-5.3-flash": { vision: true, videoInput: true, pdf: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 131072 },
     // hy4-flash is not in the registry (users add it as a custom model), so without
     // this row the 200k floor is published for a 1M window. Measured 2026-12-08:
@@ -487,6 +654,14 @@ export const PROVIDER_CAPABILITIES = {
   // is not supported for this model (live probe). Limits are stated because this override
   // short-circuits the catalog overlay; they match the synced catalog's github entry.
   "github": {
+    "gpt-6.3-astra": GPT_6_API_CAPS,
+    "gpt-6.2-astra": GPT_6_API_CAPS,
+    "gpt-6.2-sol": GPT_6_API_CAPS,
+    "gpt-6.1-terra": GPT_6_OPTIONAL_CAPS,
+    "mai-code-2": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1050000, maxOutput: 128000 },
+    "mai-code-2-flash": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1050000, maxOutput: 128000 },
+    "kimi-k3.1-pro": VISION_1M_CAPS,
+    "grok-4.7": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 500000, maxOutput: 128000 },
     "claude-haiku-5.5": { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
   },
   // Upstream's same-id row for `opencode` also declares vision/audioInput/videoInput.
@@ -584,71 +759,35 @@ export const PROVIDER_CAPABILITIES = {
     "gpt-5.5-medium": DEVIN_CLI_GPT_CAPS,
     "gpt-5.5-low": DEVIN_CLI_GPT_CAPS,
   },
-  // CodeBuddy.cn — authoritative per-model metadata from the gateway's model
-  // config (contextWindow=maxInputTokens, maxOutput=maxOutputTokens, vision=
-  // supportsImages). Every model reasons via OpenAI-style reasoning_effort
-  // (see registry thinkingFormat). For thinkingCanDisable use the server's
-  // reasoning.canDisableThinking flag — see the note in the codebuddy-cn block
-  // below; it is NOT the inverse of onlyReasoning.
+  // CodeBuddy (CN/intl) — generated from the gateway's product-config payload
+  // (maxInputTokens/maxOutputTokens, supportsImages/supportsReasoning,
+  // reasoning.canDisableThinking/supportedEfforts). Both domains mirror the
+  // same model lineup. The live reader in open-sse/services/codebuddyModels.js
+  // overlays fresher values at runtime; this table is the fallback.
   "codebuddy-cn": {
-    "glm-5.2":            { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 131072 },
-    // thinkingRequired: the gateway 400s code 11150 ("the reasoning effort value is not
-    // supported by the current model") when the request carries NO reasoning_effort, so
-    // executors/codebuddy-cn.js injects "low" for a client that asked for nothing.
-    // Probed 2026-11-06: bare → 400/11150, effort=low → 200 with 657 chars of
-    // reasoning_content. Neither id is in the account's /v3/config table, so the refresh
-    // cannot learn this and it is pinned here.
-    "glm-5.1":            { vision: true, reasoning: true, thinkingFormat: "openai", thinkingRequired: true, contextWindow: 200000, maxOutput: 48000 },
-    "glm-5.0-turbo":      { vision: true, reasoning: true, thinkingFormat: "openai", thinkingRequired: true, contextWindow: 200000, maxOutput: 48000 },
-    // table (the old 38000 had no source and truncated output).
+    ...CODEBUDDY_STATIC_CAPABILITIES,
+    // Legacy ids the gateway still accepts but no longer publishes.
+    "glm-5.1":            { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 48000, thinkingRequired: true },
+    "glm-5.0-turbo":      { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 200000, maxOutput: 48000, thinkingRequired: true },
     "minimax-m3":         { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 512000, maxOutput: 524288 },
-    // Per-model values mirror the server's product-config payload (the plugin
-    // fetches it from copilot.tencent.com; the `models[]` entries carry
-    // maxInputTokens/maxOutputTokens/supportsImages). contextWindow =
-    // maxInputTokens, maxOutput = maxOutputTokens. Where the server and the
-    // plugin-baked fallback disagree, the server table wins.
-    // ⚠️ thinkingCanDisable maps to the server's reasoning.canDisableThinking —
-    // it is NOT the inverse of onlyReasoning. onlyReasoning means "thinking is
-    // on by default"; canDisableThinking means "it CAN be turned off". glm-5.3
-    // and glm-5.3-flash are onlyReasoning:true BUT canDisableThinking:true, so
-    // their thinking is switchable; the hy* models are forced always-on.
-    "hy3":                { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 192000, maxOutput: 64000 },
     "hy4-preview":        { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 64000 },
-    // The live catalog publishes this id without the hyphen ("hy4flash-free"),
-    // which the static tables missed: the account listing said 1M while the combo
-    // path fell back to the 200k floor. Mirrors the server product-config row.
-    "hy4flash-free":      { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 64000 },
-    "glm-5.3":            { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 131072 },
-    "glm-5.3-flash":      { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 131072 },
-    "kimi-k3-1":          { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 1048576 },
-    // Longest window the gateway offers, not its client-side default: supportedLengths
-    // is a desktop-app history budget, not a wire parameter, and a 493,746-token prompt
-    // was accepted with no opt-in (measured 2026-11-06). The model's real ceiling is a
-    // bit below the published number and the gateway refuses past it with 11115 → 413.
-    "kimi-k2.8-preview":  { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 131072 },
-    "deepseek-v4-pro":    { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 393216 },
-    // deepseek-v4.1-flash replaced v4-flash on the server list. The 2026-09-30
-    // snapshot raised maxOutput to 393216 (matching v4-pro) and changed the
-    // published efforts from low/high/xhigh to low/high/max.
-    "deepseek-v4.1-flash": { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 393216 },
-
-    // Gateway-side routers. contextWindow/maxOutput come from the server's own
-    // product-config row for the id (auto 256K/32K, the three WorkBuddy tiers
-    // 300K/48K); `default` publishes no row at all, so it borrows auto's
-    // conservative floor. vision:true is probed, not inferred: every router
-    // answers image parts, whatever backend it happens to choose that turn
-    // (seen serving images: mimo-v2.6-flash-free, deepseek-v4.1-flash,
-    // glm-5.3-flash, kimi-k3 — the routing is not stable, so no per-backend
-    // ceiling is knowable and the published row is the only honest number).
-    // thinkingCanDisable is false for all five — the router rows publish no
-    // canDisableThinking, and executors/codebuddy-cn.js drops
-    // reasoning_effort:"none" on the way out (the gateway has no "none"), so
-    // thinking cannot actually be switched off.
+    "hy3":                { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 192000, maxOutput: 64000 },
+    "hy3-preview":        { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 192000, maxOutput: 64000 },
+    // Gateway-side routers: not fixed models — the server picks the backend per
+    // request and echoes it in the streamed `model` field. All answer image parts
+    // and take tools; `default` publishes no row so it borrows auto's floor.
     "auto":           { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 256000, maxOutput: 32000 },
     "default":        { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 256000, maxOutput: 32000 },
     "fast-model":     { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 300000, maxOutput: 48000 },
     "balanced-model": { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 300000, maxOutput: 48000 },
     "deep-model":     { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 300000, maxOutput: 48000 },
+  },
+  "codebuddy-intl": {
+    ...CODEBUDDY_STATIC_CAPABILITIES,
+    "glm-5.1":            { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 48000, thinkingRequired: true },
+    "glm-5.0-turbo":      { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 200000, maxOutput: 48000, thinkingRequired: true },
+    "minimax-m3":         { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 512000, maxOutput: 524288 },
+    "hy3-preview":        { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 192000, maxOutput: 64000 },
   },
   // Poolside Laguna — OpenAI-compatible, all reasoning-capable (32K max output).
   "poolside": {
@@ -663,6 +802,12 @@ export const PROVIDER_CAPABILITIES = {
   // openai-to-ollama.js drops it. Wire a "think" format when thinking on
   // Ollama Cloud is actually needed.
   "ollama": {
+    "glm-5.4": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+    "ergo": { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 },
+    "kimi-k3.1-pro": VISION_1M_CAPS,
+    "deepseek-v4.1-flash:1214": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 1048576, maxOutput: 384000 },
+    "minimax-m3.1-flash": { vision: true, videoInput: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 524288 },
+    "inkling-2-small": { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 262144 },
     "deepseek-v4.1-flash:cloud": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 1000000, maxOutput: 384000 },
   },
   // Alibaba Token Plan — same infrastructure as QwenCloud, same model specs.
@@ -699,6 +844,8 @@ export const PROVIDER_CAPABILITIES = {
   // magpie's minimax plugin static catalog (live probes pending). M2.7 pair
   // always thinks and takes no effort knob in MiniMax Code itself.
   "minimax-code": {
+    "MiniMax-M4": { ...MINIMAX_M4_CAPS, contextWindow: 400000, maxOutput: 128000 },
+    "MiniMax-M3.1-Flash": { ...MINIMAX_M4_CAPS, contextWindow: 512000, maxOutput: 128000 },
     "MiniMax-M3.1-Flash-Preview": { vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 512000, maxOutput: 128000 },
     "MiniMax-M3":                 { vision: true, reasoning: true, thinkingFormat: "claude-adaptive", contextWindow: 512000, maxOutput: 128000 },
     "MiniMax-M2.7":               { reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 200000, maxOutput: 128000 },
@@ -716,15 +863,6 @@ export const PROVIDER_CAPABILITIES = {
     "stealth/missingno":                { tools: true, reasoning: true, thinkingFormat: "nous", contextWindow: 262144, maxOutput: 131072 },
   },
 };
-
-// Intl and CN are the same OpenAI-compatible gateway family. Reuse only the rows
-// whose model ids are actually published by intl; aliasing the whole CN table
-// advertised retired CN-only ids and left intl-only ids on vendor-native defaults.
-PROVIDER_CAPABILITIES["codebuddy-intl"] = Object.fromEntries(
-  ["glm-5.2", "glm-5.1", "glm-5.0-turbo", "minimax-m3", "deepseek-v4-pro", "deepseek-v4.1-flash"]
-    .map((id) => [id, PROVIDER_CAPABILITIES["codebuddy-cn"][id]])
-    .filter(([, caps]) => caps)
-);
 
 // Qoder model capability table. The model ids are opaque (`dmodel`, `kmodel`,
 // `qmodel_38max`), so the name heuristics in PATTERN_CAPABILITIES match none of
@@ -760,6 +898,15 @@ PROVIDER_CAPABILITIES["qoder"] = {
 // Qoder CN serves the identical model catalog from the CN gateway, so it shares
 // the intl Qoder capability table verbatim (vision/reasoning/contextWindow).
 PROVIDER_CAPABILITIES["qoder-cn"] = PROVIDER_CAPABILITIES["qoder"];
+PROVIDER_CAPABILITIES["alicode-intl"] = PROVIDER_CAPABILITIES.alicode;
+PROVIDER_CAPABILITIES.gh = PROVIDER_CAPABILITIES.github;
+PROVIDER_CAPABILITIES.ocz = PROVIDER_CAPABILITIES["opencode-zen"];
+PROVIDER_CAPABILITIES.mm = PROVIDER_CAPABILITIES["minimax-code"];
+PROVIDER_CAPABILITIES.mmg = PROVIDER_CAPABILITIES["minimax-code"];
+PROVIDER_CAPABILITIES.kgw = PROVIDER_CAPABILITIES["kilo-gateway"];
+PROVIDER_CAPABILITIES.bzl = PROVIDER_CAPABILITIES.bazaarlink;
+PROVIDER_CAPABILITIES.samba = PROVIDER_CAPABILITIES.sambanova;
+PROVIDER_CAPABILITIES.ag = PROVIDER_CAPABILITIES.antigravity;
 PROVIDER_CAPABILITIES.cx = PROVIDER_CAPABILITIES.codex;
 PROVIDER_CAPABILITIES.devin = PROVIDER_CAPABILITIES["devin-cli"];
 // The global mcode site serves the same catalog — share the capability table.
@@ -810,7 +957,8 @@ export const PATTERN_CAPABILITIES = [
   // Gemini 4 Hydrogen: text/image/video/audio/PDF in, 1M unified window, 64K per request
   // (models/gemini-4-hydrogen: inputTokenLimit 1048576, outputTokenLimit 65536). Levels in thinkingLevels.js.
   // longDecode: a max_tokens above 64K runs CONTINUATION hops up to 1M (utils/geminiLongDecode.js).
-  { pattern: "*gemini-4-hydrogen*", caps: { vision: true, pdf: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536, longDecode: true } },
+  { pattern: "*gemini-4-hydrogen*", caps: GEMINI_LONG_DECODE_CAPS },
+  { pattern: "*gemini-helium*", caps: GEMINI_LONG_DECODE_CAPS },
   // Gemini 4 (Carbon/Argon): no "minimal" tier (400) and no thinkingBudget — LOW/MEDIUM/HIGH only, cannot disable.
   { pattern: "*gemini-4*",      caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
   { pattern: "*gemini-3.8*",    caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
@@ -927,6 +1075,8 @@ export const PATTERN_CAPABILITIES = [
   // read from a PNG). v4-pro / v4-flash-0731 accept image blocks but ignore
   // them (answered "Unknown"), so vision stays scoped to v4.* dotted releases.
   { pattern: "*deepseek-v4.*",  caps: { vision: true, reasoning: true, thinkingFormat: "deepseek", thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 128000 } },
+  { pattern: "*deepseek-v4-1*", caps: { vision: true, reasoning: true, thinkingFormat: "deepseek", thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 128000 } },
+  { pattern: "*deepseek-v41*",  caps: { vision: true, reasoning: true, thinkingFormat: "deepseek", thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 128000 } },
   { pattern: "*deepseek-v4*",   caps: { reasoning: true, thinkingFormat: "deepseek", thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 384000 } },
   { pattern: "*reasoner*",      caps: { reasoning: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000 } },
   { pattern: "*deepseek-r*",    caps: { reasoning: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000 } },
@@ -977,6 +1127,8 @@ export const PATTERN_CAPABILITIES = [
 
 
   // ── OpenCode Free Muse Spark (multimodal text+image; OpenAI Responses reasoning supports up to xhigh) ─
+  // ── Meta Muse Ember (models.dev: 1048576 context, 524288 output, image/video/pdf input, reasoning) ─
+  { pattern: "*muse*ember*",    caps: { vision: true, videoInput: true, pdf: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 524288 } },
   { pattern: "*muse*spark*",    caps: { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 131072 } },
   // ── Others ───────────────────────────────────────────────────────
   { pattern: "*hunyuan*",       caps: { reasoning: true, thinkingFormat: "hunyuan", contextWindow: 262144, maxOutput: 262144 } },
@@ -1094,6 +1246,56 @@ function getCustomCapsSource() {
   return globalThis.__9rCustomCapsSource || null;
 }
 
+// Live provider metadata (CodeBuddy's product-config catalog) is fetched on the
+// server and installed here the same way. It overlays authoritative fields on
+// the static table and keeps this module free of node:fs / network access.
+let providerCapsSource = null;
+
+export function setProviderCapsSource(source) {
+  providerCapsSource = source;
+  if (typeof globalThis !== "undefined") globalThis.__9rProviderCapsSource = source;
+}
+
+function getProviderCapsSource() {
+  if (typeof globalThis === "undefined") return providerCapsSource;
+  return globalThis.__9rProviderCapsSource || null;
+}
+
+function declaredCapsFor(provider, catalogProvider, model) {
+  const source = getCustomCapsSource();
+  if (!source) return null;
+  const direct = source.getDeclaredCaps(provider, model);
+  if (direct) return direct;
+  // Only CodeBuddy aliases (cbcn/cbai) resolve to a canonical provider id.
+  if (normalizeCodeBuddyProvider(provider) && catalogProvider && catalogProvider !== provider) {
+    return source.getDeclaredCaps(catalogProvider, model);
+  }
+  return null;
+}
+
+// Provider-table short-circuits skip refine(); CodeBuddy still needs its
+// declared custom-model caps applied there. Other providers keep the old path.
+function applyDeclaredCaps(result, provider, catalogProvider, model) {
+  if (!normalizeCodeBuddyProvider(provider)) return result;
+  const declared = declaredCapsFor(provider, catalogProvider, model);
+  if (!declared) return result;
+  for (const key of Object.keys(declared)) {
+    if (typeof result[key] === "boolean") result[key] = true;
+  }
+  return result;
+}
+
+function getRemoteCaps(provider, catalogProvider, model, baseModel = model) {
+  if (!normalizeCodeBuddyProvider(provider)) return null;
+  const source = getProviderCapsSource();
+  if (!source) return null;
+  return source.getCaps(provider, model)
+    || source.getCaps(provider, baseModel)
+    || (catalogProvider && catalogProvider !== provider ? source.getCaps(catalogProvider, model) : null)
+    || (catalogProvider && catalogProvider !== provider ? source.getCaps(catalogProvider, baseModel) : null)
+    || null;
+}
+
 // Apply the synced catalog, the declared caps and the name heuristic on top of a
 // table-resolved result. Strictly additive: a capability already true stays
 // true, and a false one only flips when an outside source positively declares
@@ -1120,7 +1322,7 @@ function refine(base, catalogProvider, model, provider) {
   // A custom model's id says nothing about what its endpoint accepts. What the
   // user ticked for it only ever turns a capability on: an explicit true is the
   // declaration, and only booleans the result already carries can flip.
-  const declared = getCustomCapsSource()?.getDeclaredCaps(provider, model);
+  const declared = declaredCapsFor(provider, catalogProvider, model);
   if (declared) {
     for (const key of Object.keys(declared)) {
       if (typeof result[key] === "boolean") result[key] = true;
@@ -1181,13 +1383,27 @@ function resolveStaticCapabilities(provider, model, catalogProvider = provider) 
   // Canonical exact lookup strips vendor prefix: "anthropic/claude-opus-4.7" -> "claude-opus-4.7".
   const baseModel = model.includes("/") ? model.split("/").pop() : model;
 
+  // Callers sometimes pass the short dashboard alias (cbcn/cbai), e.g. combos;
+  // normalize those to the provider id the capability tables are keyed by.
+  const codebuddyProvider = normalizeCodeBuddyProvider(provider);
+  if (codebuddyProvider) provider = codebuddyProvider;
+  const codebuddyCatalogProvider = normalizeCodeBuddyProvider(catalogProvider);
+  if (codebuddyCatalogProvider) catalogProvider = codebuddyCatalogProvider;
+
   // CommandCode wire is /alpha/generate for every model. Family patterns
   // (deepseek-v4 → thinkingFormat:deepseek, vision:false) must not win here.
   if (provider === "commandcode" || provider === "cmc") {
     const providerCaps = PROVIDER_CAPABILITIES.commandcode;
-    if (providerCaps?.[model]) return { ...DEFAULT_CAPABILITIES, ...providerCaps[model] };
-    if (providerCaps?.[baseModel]) return { ...DEFAULT_CAPABILITIES, ...providerCaps[baseModel] };
-    return {
+    if (providerCaps?.[model] || providerCaps?.[baseModel]) {
+      const entry = providerCaps[model] || providerCaps[baseModel];
+      return applyDeclaredCaps(
+        { ...DEFAULT_CAPABILITIES, ...entry },
+        provider,
+        catalogProvider,
+        model
+      );
+    }
+    const result = {
       ...DEFAULT_CAPABILITIES,
       reasoning: true,
       thinkingFormat: "commandcode",
@@ -1200,6 +1416,22 @@ function resolveStaticCapabilities(provider, model, catalogProvider = provider) 
       // rejects, so advertise the cap the route actually enforces (#5268).
       maxOutput: 200000,
     };
+    return applyDeclaredCaps(result, provider, catalogProvider, model);
+  }
+
+  // Live provider metadata (CodeBuddy product config) is authoritative and
+  // includes the complete set of fields for the model, so it must not inherit
+  // unrelated modality/search flags from a name pattern.
+  if (normalizeCodeBuddyProvider(provider)) {
+    const remoteCaps = getRemoteCaps(provider, catalogProvider, model, baseModel);
+    if (remoteCaps) {
+      return applyDeclaredCaps(
+        { ...DEFAULT_CAPABILITIES, ...remoteCaps },
+        provider,
+        catalogProvider,
+        model
+      );
+    }
   }
 
   // Trae's SOLO remote-agent wire (consumer + enterprise) posts a plain-text
@@ -1218,8 +1450,15 @@ function resolveStaticCapabilities(provider, model, catalogProvider = provider) 
       ? [PROVIDER_CAPABILITIES[provider], PROVIDER_CAPABILITIES[canonical]]
       : [PROVIDER_CAPABILITIES[provider]];
     for (const caps of tables) {
-      if (caps?.[model]) return { ...DEFAULT_CAPABILITIES, ...caps[model] };
-      if (caps?.[baseModel]) return { ...DEFAULT_CAPABILITIES, ...caps[baseModel] };
+      const providerEntry = caps?.[model] || caps?.[baseModel];
+      if (providerEntry) {
+        return applyDeclaredCaps(
+          { ...DEFAULT_CAPABILITIES, ...providerEntry },
+          provider,
+          catalogProvider,
+          model
+        );
+      }
     }
   }
 
@@ -1230,8 +1469,13 @@ function resolveStaticCapabilities(provider, model, catalogProvider = provider) 
   if (exact) return refine(exact, catalogProvider, model, provider);
 
   // 3. Pattern match (first match wins), refined by catalog + name heuristic
+  const patternModel = normalizedModel.replace(/[\s_]+/g, "-");
   for (const { pattern, caps } of PATTERN_CAPABILITIES) {
-    if (matchPattern(pattern, normalizedModel) || matchPattern(pattern, model)) {
+    if (
+      matchPattern(pattern, normalizedModel) ||
+      matchPattern(pattern, model) ||
+      (patternModel !== normalizedModel && matchPattern(pattern, patternModel))
+    ) {
       return refine(caps, catalogProvider, model, provider);
     }
   }
@@ -1272,5 +1516,5 @@ export function getCapabilitiesForModel(provider, model, catalogProvider = provi
 
 // Gemini 4 (Hydrogen/Carbon/Argon) drops sampling params and requires functionResponse-last merged user turns.
 export function isGemini4Model(model) {
-  return /(?:^|\/)gemini-4(?:$|[-.])/i.test(String(model || ""));
+  return /(?:^|\/)gemini-(?:4|helium)(?:$|[-.(])/i.test(String(model || ""));
 }

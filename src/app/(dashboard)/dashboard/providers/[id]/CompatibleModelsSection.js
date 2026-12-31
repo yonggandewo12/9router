@@ -215,7 +215,6 @@ export default function CompatibleModelsSection({ providerStorageAlias, provider
               onDeleteAlias={() => source === "custom" ? onDeleteCustomModel(id) : onDeleteAlias(alias)}
               onTest={connections.length > 0 ? () => handleTestModel(id) : undefined}
               testResult={modelTestResults[id]}
-
               isTesting={testingModelId === id}
             />
           ))}

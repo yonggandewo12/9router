@@ -77,8 +77,7 @@ export async function PATCH(request) {
         })),
       };
     }
-    if ((body.customPromptEnabled !== undefined && typeof body.customPromptEnabled !== "boolean") ||
-        (body.customPrompt !== undefined && typeof body.customPrompt !== "string")) {
+    if (body.customPromptEnabled !== undefined && typeof body.customPromptEnabled !== "boolean") {
       return NextResponse.json({ error: "Invalid custom prompt settings" }, { status: 400 });
     }
 

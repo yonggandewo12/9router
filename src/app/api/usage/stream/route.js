@@ -10,11 +10,13 @@ export const dynamic = "force-dynamic";
 const LIGHT_PUSH_MIN_MS = 250;
 const FULL_REFRESH_MIN_MS = 2000;
 
-export async function GET() {
+export async function GET(request) {
+  const signal = request?.signal;
   const encoder = new TextEncoder();
   const state = {
     closed: false,
     keepalive: null,
+    onAbort: null,
     send: null,
     sendPending: null,
     sendActivity: null,
@@ -37,6 +39,7 @@ export async function GET() {
   const close = () => {
     if (state.closed) return;
     state.closed = true;
+    signal?.removeEventListener("abort", state.onAbort);
     for (const timer of state.timers) clearTimeout(timer);
     state.timers.clear();
     clearInterval(state.keepalive);
@@ -47,14 +50,40 @@ export async function GET() {
     if (state.sendActivity) statsEmitter.off("activity", state.sendActivity);
   };
 
+  // A fatal stream failure must error the controller (not just stop writing):
+  // an open-but-idle stream leaves EventSource hanging forever without reconnecting.
+  const fail = (error) => {
+    close();
+    try {
+      controllerRef?.error?.(error instanceof Error ? error : new Error(String(error || "Usage stream failed")));
+    } catch {
+      // already closed or cancelled
+    }
+  };
+
+  let controllerRef = null;
   const stream = new ReadableStream({
     async start(controller) {
+      controllerRef = controller;
+      // Next.js can signal a disconnect without calling the stream's cancel().
+      state.onAbort = () => {
+        if (state.closed) return;
+        close();
+        try {
+          controller.close();
+        } catch {
+          // already closed
+        }
+      };
+      if (signal?.aborted) return state.onAbort();
+      signal?.addEventListener("abort", state.onAbort, { once: true });
+
       const emit = (payload) => {
         if (state.closed) return;
         try {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-        } catch {
-          close();
+        } catch (error) {
+          fail(error);
         }
       };
 
@@ -63,8 +92,8 @@ export async function GET() {
         if (state.closed) return;
         try {
           controller.enqueue(encoder.encode(`event: activity\ndata: ${JSON.stringify(getActiveProviders())}\n\n`));
-        } catch {
-          close();
+        } catch (error) {
+          fail(error);
         }
       };
       statsEmitter.on("activity", state.sendActivity);
@@ -124,8 +153,8 @@ export async function GET() {
           const stats = await getUsageStats();
           state.cachedStats = stats;
           emit(stats);
-        } catch {
-          close();
+        } catch (error) {
+          fail(error);
         } finally {
           state.fullInFlight = false;
         }
@@ -145,10 +174,14 @@ export async function GET() {
         state.cachedStats = stats;
         state.lastFullAt = Date.now();
         emit(stats);
-      } catch {
-        close();
+      } catch (error) {
+        fail(error);
         return;
       }
+
+      // The client may have disconnected while the initial stats were loading;
+      // registering now would leak two global listeners for the process lifetime.
+      if (state.closed) return;
 
       statsEmitter.on("update", state.send);
       statsEmitter.on("pending", state.sendPending);
@@ -160,8 +193,8 @@ export async function GET() {
         }
         try {
           controller.enqueue(encoder.encode(": ping\n\n"));
-        } catch {
-          close();
+        } catch (error) {
+          fail(error);
         }
       }, 25000);
     },

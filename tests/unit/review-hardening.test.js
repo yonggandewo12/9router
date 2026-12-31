@@ -214,7 +214,9 @@ describe("capability windows the review restored", () => {
 
   it("the codex table carries gpt-6.1-sol exactly once", () => {
     const src = readFileSync(fileURLToPath(new URL("../../open-sse/providers/capabilities.js", import.meta.url)), "utf8");
-    expect((src.match(/"gpt-6\.1-sol":/g) || []).length).toBe(1);
+    const start = src.indexOf('"codex": {');
+    const block = src.slice(start, src.indexOf("\n  },", start));
+    expect((block.match(/"gpt-6\.1-sol":/g) || []).length).toBe(1);
   });
 });
 

@@ -11,7 +11,7 @@ import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS,
 import { parseSearchQuery, matchesSearch } from "@/shared/utils/modelSearchFilter";
 import { getDeactivatedProviderIds } from "@/shared/utils/connectionStatus";
 import { translate } from "@/i18n/runtime";
-import { NO_AUTH_PROVIDER_IDS, TYPED_KINDS, buildStandardProviderModels } from "@/shared/utils/selectableModels";
+import { NO_AUTH_PROVIDER_IDS, LIVE_CATALOG_PROVIDERS as SELECTABLE_LIVE_CATALOG_PROVIDERS, TYPED_KINDS, buildStandardProviderModels } from "@/shared/utils/selectableModels";
 
 // Provider order: OAuth first, then Free Tier, then API Key (matches dashboard/providers)
 const PROVIDER_ORDER = [
@@ -21,70 +21,16 @@ const PROVIDER_ORDER = [
   ...Object.keys(APIKEY_PROVIDERS),
 ];
 
-// Providers whose picker list comes from the per-account live catalog via
-// /api/providers/[id]/models; the static registry stays as the fallback when the
-// fetch fails or answers empty. Sourced from the shared constant so cbcn/cbci and
-// commandcode cannot show on one list and be missing from the other (#4244 hid
-// Zed, and cbcn/hy4free is hidden the same way today). cline/ClinePass have
-// resolvers too but sit outside the shared set — unioned here rather than forking
-// a second list (the provider page keeps its explicit import button instead).
-// claude carries a live OAuth catalog (upstream 43bc940e); antigravity stays on the
-// provider page only, matching upstream's split.
-const LIVE_CATALOG_PROVIDERS = [...new Set([...SHARED_LIVE_CATALOG_PROVIDERS, "cline", "clinepass", "claude"])];
-
-// Fetch every live catalog in one pass, keyed by provider id. Adding a provider is
-// then a single change to the shared constant; a per-provider hook plus a lookup
-// ternary here is exactly what let the lists drift. Entries collapse by model id on
-// purpose: two connections of the same provider produce the same picker value
-// (`alias/id`), so keeping the first avoids duplicate rows. A provider with nothing
-// live is left out of the map so callers keep the static fallback.
-function useLiveCatalogModels(isOpen, connectionIdsByProvider) {
-  const [modelsByProvider, setModelsByProvider] = useState({});
-  const idsKey = useMemo(() => JSON.stringify(connectionIdsByProvider), [connectionIdsByProvider]);
-
-  useEffect(() => {
-    if (!isOpen) {
-      setModelsByProvider({});
-      return undefined;
-    }
-
-    const targets = Object.entries(JSON.parse(idsKey)).filter(([, ids]) => ids.length > 0);
-    if (targets.length === 0) {
-      setModelsByProvider({});
-      return undefined;
-    }
-
-    let cancelled = false;
-    Promise.all(targets.map(async ([providerId, connectionIds]) => {
-      const lists = await Promise.all(connectionIds.map(async (connectionId) => {
-        try {
-          const response = await fetch(`/api/providers/${connectionId}/models`, { cache: "no-store" });
-          if (!response.ok) return [];
-          const data = await response.json();
-          return Array.isArray(data.models) ? data.models : [];
-        } catch (error) {
-          // Do not hide the static fallback when the account catalog is unavailable.
-          console.warn(`Unable to load ${providerId} models for selector:`, error);
-          return [];
-        }
-      }));
-      const seen = new Set();
-      return [providerId, lists.flat().filter((model) => {
-        if (!model?.id || seen.has(model.id)) return false;
-        seen.add(model.id);
-        return true;
-      })];
-    }))
-      .then((entries) => {
-        if (cancelled) return;
-        setModelsByProvider(Object.fromEntries(entries.filter(([, models]) => models.length > 0)));
-      });
-
-    return () => { cancelled = true; };
-  }, [isOpen, idsKey]);
-
-  return modelsByProvider;
-}
+// Providers whose picker list comes from the live catalog served by
+// /api/providers?include=models; the static registry stays as the fallback when
+// the catalog is empty or unavailable. Sourced from the shared constant so
+// cbcn/cbci, commandcode and xiaohuanxiong cannot show on one list and be missing
+// from the other (#4244 hid Zed, and cbcn/hy4free is hidden the same way today).
+// cline/ClinePass have resolvers too but sit outside the shared set — unioned
+// here rather than forking a second list (the provider page keeps its explicit
+// import button instead). claude carries a live OAuth catalog; antigravity stays
+// on the provider page only, matching upstream's split.
+const LIVE_CATALOG_PROVIDERS = [...new Set([...SHARED_LIVE_CATALOG_PROVIDERS, ...SELECTABLE_LIVE_CATALOG_PROVIDERS, "cline", "clinepass", "claude"])];
 
 export default function ModelSelectModal({
   isOpen,
@@ -106,16 +52,19 @@ export default function ModelSelectModal({
 }) {
   // Live-fetched connections on modal open, fallback to activeProviders prop
   const [fetchedConnections, setFetchedConnections] = useState(null);
+  const [liveModelsByProvider, setLiveModelsByProvider] = useState({});
 
   const fetchConnections = async () => {
     try {
-      const res = await fetch("/api/providers");
+      const res = await fetch("/api/providers?include=models", { cache: "no-store" });
       if (!res.ok) throw new Error(`Failed to fetch providers: ${res.status}`);
       const data = await res.json();
       setFetchedConnections(data.connections || []);
+      setLiveModelsByProvider(data.liveModels || {});
     } catch (error) {
       console.error("Error fetching providers in ModelSelectModal:", error);
       setFetchedConnections([]);
+      setLiveModelsByProvider({});
     }
   };
 
@@ -149,25 +98,6 @@ export default function ModelSelectModal({
   const [providerNodes, setProviderNodes] = useState([]);
   const [customModels, setCustomModels] = useState([]);
   const [disabledModels, setDisabledModels] = useState({});
-  // One map keyed by LIVE_CATALOG_PROVIDERS so the constant cannot drift from the
-  // fetch below; the connection lists stay referentially stable unless
-  // activeProviders itself changes. Providers that do not list the active kind are
-  // left out because groupedModels ignores their catalog anyway — without this the
-  // media pickers would pay for account catalogs they cannot show.
-  const liveConnectionIdsByProvider = useMemo(() => {
-    const map = Object.fromEntries(
-      LIVE_CATALOG_PROVIDERS
-        .filter((id) => listsProviderCatalog(id, kindFilter))
-        .map((id) => [id, []])
-    );
-    for (const p of filteredActiveProviders) {
-      if (p?.id && Object.prototype.hasOwnProperty.call(map, p.provider)) map[p.provider].push(p.id);
-    }
-    return map;
-  }, [filteredActiveProviders, kindFilter]);
-
-  const liveModelsByProvider = useLiveCatalogModels(isOpen, liveConnectionIdsByProvider);
-
   const fetchCombos = async () => {
     try {
       const res = await fetch("/api/combos");
@@ -237,7 +167,7 @@ export default function ModelSelectModal({
   // Group models by provider with priority order
   const groupedModels = useMemo(() => {
     const groups = {};
-    // liveModelsByProvider is the outer map from useLiveCatalogModels (keyed by
+    // liveModelsByProvider comes from /api/providers?include=models (keyed by
     // provider id), so a provider added to LIVE_CATALOG_PROVIDERS needs no ternary here.
 
     // Kinds where the provider IS the model (no per-model selection needed)
@@ -308,6 +238,8 @@ export default function ModelSelectModal({
         return;
       }
 
+      const live = LIVE_CATALOG_PROVIDERS.includes(providerId) && liveModelsByProvider[providerId];
+      const catalog = live?.length ? live : getModelsByProviderId(providerId);
       if (providerInfo.passthroughModels) {
         const aliasModels = Object.entries(modelAliases)
           .filter(([, fullModel]) => fullModel.startsWith(`${alias}/`))
@@ -327,9 +259,10 @@ export default function ModelSelectModal({
           }));
 
         // A passthrough provider in LIVE_CATALOG_PROVIDERS (commandcode) resolves its picker
-        // list live; without this the fetch above would be paid for and then ignored. Other
-        // passthrough providers have no live catalog, so this falls back to the registry.
-        const liveModels = liveModelsByProvider[providerId] || [];
+        // list live; without this the catalog returned by /api/providers?include=models would
+        // be ignored. Other passthrough providers have no live catalog, so this falls back to
+        // the registry.
+        const liveModels = live || [];
         const catalogModels = liveModels.length > 0 ? liveModels : getModelsByProviderId(providerId);
 
         // For typed kinds, only include hardcoded typed models (aliases are typically LLM-only and lack type info)
@@ -423,12 +356,7 @@ export default function ModelSelectModal({
           hasModels: mergedModels.length > 0,
         };
       } else {
-        const liveModels = liveModelsByProvider[providerId] || [];
-        const hardcodedModels = !listsKind(providerId)
-          ? []
-          : liveModels.length > 0
-            ? liveModels
-            : getModelsByProviderId(providerId);
+        const hardcodedModels = !listsKind(providerId) ? [] : catalog;
         let allModels = buildStandardProviderModels({
           alias, hardcodedModels, customModels, modelAliases, kindFilter,
         });

@@ -231,11 +231,14 @@ describe("opencode-go live model catalog", () => {
     expect(keptMax.reasoning).toEqual({ effort: "max", summary: "auto" });
 
     // Qwen rejects max_completion_tokens <= thinking_budget; clamp below the cap.
+    // opencode-go's curated qwen4-max now rides the Anthropic /messages lane
+    // (claude-adaptive), so exercise the qwen chat-lane clamp on the provider that
+    // still publishes the qwen thinkingFormat for this id.
     const qwenBody = applyThinking("openai", "qwen4-max", {
       model: "qwen4-max",
       reasoning_effort: "high",
       max_tokens: 1024,
-    }, "opencode-go");
+    }, "qwencloud");
     expect(qwenBody).toMatchObject({
       enable_thinking: true,
       thinking_budget: 1023,

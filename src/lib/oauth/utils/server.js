@@ -1479,7 +1479,13 @@ export function registerGoogleAiPlanSession({ state, codeVerifier, redirectUri, 
 }
 
 export function getGoogleAiPlanSessionStatus(state) {
-  return googleAiPlanSessions.get(state) || null;
+  const session = googleAiPlanSessions.get(state);
+  if (!session) return null;
+  if (Date.now() - session.createdAt > GOOGLE_AI_PLAN_PROXY_TIMEOUT_MS && !session.completion) {
+    clearGoogleAiPlanSession(state);
+    return null;
+  }
+  return session;
 }
 
 export function clearGoogleAiPlanSession(state) {
@@ -1507,6 +1513,53 @@ async function saveGoogleAiPlanReconnect(connectionId, tokenData) {
   return updated || existing;
 }
 
+// Both the loopback listener and the dashboard paste use the registered
+// attempt and share the same in-flight exchange (authorization codes are single-use).
+export async function completeGoogleAiPlanSession(state, code) {
+  const session = getGoogleAiPlanSessionStatus(state);
+  if (!session) throw new Error("Google AI Ultra sign-in expired. Start sign-in again.");
+  if (session.status === "done") return session;
+  if (session.status === "error") throw new Error(session.error);
+  if (!code) throw new Error("No authorization code received");
+  if (!session.completion) {
+    session.completion = (async () => {
+      try {
+        const { exchangeTokens } = await import("../providers.js");
+        const { createProviderConnection } = await import("@/models");
+        const { proxyPoolId, proxyOptions } = await resolveOAuthProxySelection("google-ai-plan");
+        const tokenData = proxyOptions
+          ? await exchangeTokens("google-ai-plan", code, session.redirectUri, session.codeVerifier, state, { proxyOptions })
+          : await exchangeTokens("google-ai-plan", code, session.redirectUri, session.codeVerifier, state);
+        const expiresAt = tokenData.expiresIn
+          ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
+          : null;
+        const connection = session.reconnectConnectionId
+          ? await saveGoogleAiPlanReconnect(session.reconnectConnectionId, { ...tokenData, expiresAt })
+          : await createProviderConnection({
+              provider: "google-ai-plan",
+              authType: "oauth",
+              ...tokenData,
+              expiresAt,
+              testStatus: "active",
+            });
+        await persistOAuthProxyPool(connection, proxyPoolId, "google-ai-plan");
+        session.status = "done";
+        session.connectionId = connection.id;
+        session.email = connection.email;
+        return session;
+      } catch (err) {
+        session.status = "error";
+        session.error = err.message;
+        throw err;
+      } finally {
+        delete session.completion;
+        delete session.codeVerifier;
+      }
+    })();
+  }
+  return session.completion;
+}
+
 export function startGoogleAiPlanProxy() {
   return new Promise((resolve) => {
     if (googleAiPlanProxyServer) {
@@ -1531,7 +1584,7 @@ export function startGoogleAiPlanProxy() {
       const code = url.searchParams.get("code");
       const state = url.searchParams.get("state");
       const errorParam = url.searchParams.get("error");
-      const session = state ? googleAiPlanSessions.get(state) : null;
+      const session = state ? getGoogleAiPlanSessionStatus(state) : null;
 
       // A stray prefetch or a superseded attempt must not settle the live flow.
       if (!session) {
@@ -1557,35 +1610,7 @@ export function startGoogleAiPlanProxy() {
         if (errorParam) throw new Error(url.searchParams.get("error_description") || errorParam);
         if (!code) throw new Error("No authorization code received");
 
-        const { exchangeTokens } = await import("../providers.js");
-        const { createProviderConnection } = await import("@/models");
-        const { proxyPoolId, proxyOptions } = await resolveOAuthProxySelection("google-ai-plan");
-
-        const tokenData = await exchangeTokens(
-          "google-ai-plan",
-          code,
-          session.redirectUri,
-          session.codeVerifier,
-          state,
-          proxyOptions ? { proxyOptions } : undefined
-        );
-        const expiresAt = tokenData.expiresIn
-          ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
-          : null;
-        const connection = session.reconnectConnectionId
-          ? await saveGoogleAiPlanReconnect(session.reconnectConnectionId, { ...tokenData, expiresAt })
-          : await createProviderConnection({
-              provider: "google-ai-plan",
-              authType: "oauth",
-              ...tokenData,
-              expiresAt,
-              testStatus: "active",
-            });
-        await persistOAuthProxyPool(connection, proxyPoolId, "google-ai-plan");
-
-        session.status = "done";
-        session.connectionId = connection.id;
-        session.email = connection.email;
+        await completeGoogleAiPlanSession(state, code);
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(renderCodexResultPage(true, "You can close this window."));
         stopGoogleAiPlanProxy();

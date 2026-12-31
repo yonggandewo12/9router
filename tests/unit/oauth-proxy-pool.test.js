@@ -11,14 +11,23 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 // Antigravity now onboards accounts that have no Cloud Code project (upstream's
 // first-use 403 fix): the mock settles that poll on the first attempt so the test
 // still asserts threading, not the retry schedule.
-const proxyAwareFetch = vi.fn(async (url) => ({
-  ok: true,
-  status: 200,
-  json: async () => (String(url).includes("onboardUser")
-    ? { done: true, response: { cloudaicompanionProject: { id: "proj-1" } } }
-    : {}),
-  text: async () => "{}",
-}));
+const proxyAwareFetch = vi.fn(async (url) => {
+  const target = String(url);
+  const payload = target.includes("oauth2.googleapis.com/token")
+    ? { access_token: "tok", refresh_token: "ref", expires_in: 3600 }
+    : target.includes("userinfo")
+      ? { verified_email: true, email: "user@example.com", id: "123456789012345678901" }
+      : target.includes("loadCodeAssist")
+        ? {
+            cloudaicompanionProject: { id: "proj-12345" },
+            paidTier: { id: "tier-1" },
+            allowedTiers: [{ id: "tier-1", isDefault: true }],
+          }
+        : target.includes("onboardUser")
+          ? { done: true, response: { cloudaicompanionProject: { id: "proj-12345" } } }
+          : {};
+  return { ok: true, status: 200, json: async () => payload, text: async () => "{}" };
+});
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch,
@@ -59,7 +68,13 @@ describe("gemini-cli OAuth proxy threading", () => {
 describe("antigravity OAuth proxy threading", () => {
   it("exchangeToken forwards meta.proxyOptions to proxyAwareFetch", async () => {
     const { default: antigravity } = await import("../../src/lib/oauth/providers/antigravity.js");
-    await antigravity.exchangeToken(antigravity.config, "code", "http://redirect", "verifier", "state", { proxyOptions: PROXY_OPTIONS });
+    const { generateCodeChallenge } = await import("../../src/lib/oauth/utils/pkce.js");
+    // PKCE sign-in state has to be registered by buildAuthUrl before the exchange.
+    const verifier = "v".repeat(43);
+    const state = "state-ag-proxy-exchange";
+    antigravity.buildAuthUrl(antigravity.config, "http://redirect", state, generateCodeChallenge(verifier));
+    const tokens = await antigravity.exchangeToken(antigravity.config, "code", "http://redirect", verifier, state, { proxyOptions: PROXY_OPTIONS });
+    expect(tokens.access_token).toBe("tok");
     allCallsCarryOptions();
   });
 

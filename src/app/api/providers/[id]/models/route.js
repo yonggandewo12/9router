@@ -18,6 +18,8 @@ import { resolveTraeEnterpriseModels } from "open-sse/shared/trae/enterprise.js"
 import { resolveCodeartsModels } from "open-sse/shared/codearts/api.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { resolveCodeBuddyModels } from "open-sse/services/codebuddyModels.js";
+import { installCodeBuddyMetadataSource } from "open-sse/providers/codebuddyMetadataOverride.js";
+import { supportsLiveCatalog } from "@/shared/utils/selectableModels";
 import { resolveXiaohuanxiongModels } from "open-sse/services/xiaohuanxiongModels.js";
 import { loadOpencodeGoCatalog, pruneOpencodeGoCapabilityAccounts } from "@/lib/opencodeGoLiveCatalog";
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
@@ -193,25 +195,48 @@ const buildOAuthResolver = ({ refreshFn, fetchFn, parseFn, errorLabel }) => asyn
 // that a client's /v1/models poll must never block on. A 401/403 refreshes and persists
 // like every other OAuth lane, then retries once.
 const buildCodeBuddyResolver = (providerId, refreshFn) => async (connection) => {
-  if (!connection?.accessToken) return { error: "No valid token found", status: 401 };
-  // resolveCodeBuddyModels defaults fetchFn to bare globalThis.fetch, which
+  if (!connection?.accessToken && !connection?.apiKey) {
+    return { error: "No valid token found", status: 401 };
+  }
+  installCodeBuddyMetadataSource();
+  // resolveCodeBuddyModels defaults fetchImpl to bare globalThis.fetch, which
   // ignores the connection's proxy — on a strict-proxy account the catalog
-  // fetch and every probe would leave over the direct interface. Thread the
-  // resolved proxy through, same shape the codearts resolver already uses.
+  // fetch would leave over the direct interface. Thread the resolved proxy
+  // through, same shape the codearts resolver already uses.
   const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
-  const proxyOptions = {
-    connectionProxyEnabled: proxy.connectionProxyEnabled === true,
-    connectionProxyUrl: proxy.connectionProxyUrl || "",
-    connectionNoProxy: proxy.connectionNoProxy || "",
-    vercelRelayUrl: proxy.vercelRelayUrl || "",
-    strictProxy: proxy.strictProxy === true,
-  };
-  const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
-  const fetchFn = (url, opts) => proxyAwareFetch(url, opts, proxyOptions);
-  const run = (token) => resolveCodeBuddyModels({ providerId, accessToken: token, accountId: connection.id, wait: true, log: console, fetchFn });
+  const hasProxyPolicy = proxy?.connectionProxyEnabled === true
+    || Boolean(proxy?.connectionProxyUrl)
+    || Boolean(proxy?.vercelRelayUrl)
+    || proxy?.strictProxy === true
+    || Boolean(proxy?.tlsCa)
+    || proxy?.tlsInsecure === true;
+  let fetchFn = (url, opts) => fetch(url, opts);
+  if (hasProxyPolicy) {
+    const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+    fetchFn = (url, opts) => proxyAwareFetch(url, opts, proxy);
+  }
+  const proxyOptions = proxy;
+  const run = (token) => resolveCodeBuddyModels(
+    { ...connection, providerId, accessToken: token, fetchFn },
+    providerId,
+    {
+      fetchImpl: fetchFn,
+      log: console,
+      refreshAccessToken: (refreshToken) => refreshFn(refreshToken, console, proxyOptions),
+      onCredentialsRefreshed: async (refreshed) => {
+        await updateProviderCredentials(connection.id, {
+          accessToken: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken || connection.refreshToken,
+          expiresIn: refreshed.expiresIn,
+        });
+        connection.accessToken = refreshed.accessToken;
+        if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
+      },
+    },
+  );
 
-  let result = await run(connection.accessToken);
-  if (!result.models.length && /HTTP 40[13]/.test(result.warning || "")) {
+  let result = await run(connection.accessToken || connection.apiKey);
+  if (!result?.models?.length && /HTTP 40[13]/.test(result?.warning || "") && connection.refreshToken) {
     const refreshed = await refreshFn(connection.refreshToken, console, proxyOptions).catch(() => null);
     if (refreshed?.accessToken) {
       await updateProviderCredentials(connection.id, {
@@ -225,7 +250,7 @@ const buildCodeBuddyResolver = (providerId, refreshFn) => async (connection) => 
     }
   }
 
-  if (result.models.length) {
+  if (result?.models?.length) {
     return {
       models: result.models,
       warning: result.dropped?.length
@@ -234,8 +259,8 @@ const buildCodeBuddyResolver = (providerId, refreshFn) => async (connection) => 
     };
   }
   return {
-    models: getStaticProviderModels(providerId),
-    warning: result.warning || "CodeBuddy returned no live models; falling back to static catalog.",
+    models: [],
+    warning: result?.warning || "CodeBuddy returned no models; falling back to static catalog.",
   };
 };
 
@@ -812,17 +837,31 @@ export const PROVIDER_MODELS_CONFIG = {
   }
 };
 
+
+const PREFIXED_MODEL_PROVIDERS = ["nous", "qoder", "qoder-cn"];
+const withProviderPrefix = (provider, models) => (
+  PREFIXED_MODEL_PROVIDERS.includes(provider)
+    ? models.map((model) => (
+        model.id.startsWith(`${provider}/`) ? model : { ...model, id: `${provider}/${model.id}` }
+      ))
+    : models
+);
+
 /**
  * GET /api/providers/[id]/models - Get models list from provider
  */
-export async function GET(request, { params }) {
+async function listModels(request, { params }, forceRefreshOverride = null) {
   try {
     const { id } = await params;
-    const forceRefresh = new URL(request.url).searchParams.get("forceRefresh") === "1";
+    const forceRefresh = forceRefreshOverride ?? (new URL(request.url).searchParams.get("forceRefresh") === "1");
     const connection = await getProviderConnectionById(id);
 
     if (!connection) {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
+    }
+
+    if (connection.isActive === false) {
+      return NextResponse.json({ error: "No active catalog for this account" }, { status: 400 });
     }
 
     if (isOpenAICompatibleProvider(connection.provider)) {
@@ -867,6 +906,7 @@ export async function GET(request, { params }) {
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
+        syncedAt: Date.now(),
         models: withModelCapabilities(connection.provider, models)
       });
     }
@@ -919,16 +959,54 @@ export async function GET(request, { params }) {
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
+        syncedAt: Date.now(),
         models: withModelCapabilities(connection.provider, models)
       });
     }
 
     const config = PROVIDER_MODELS_CONFIG[connection.provider];
     if (!config) {
-      return NextResponse.json(
-        { error: `Provider ${connection.provider} does not support models listing` },
-        { status: 400 }
-      );
+      // Providers covered by the shared model catalog (REGISTRY_MODEL_ENDPOINTS and
+      // the other live-catalog providers) resolve through the sync/discovery
+      // pipeline instead of answering 400.
+      const result = supportsLiveCatalog(connection)
+        ? await (await import("@/lib/modelCatalog/sync")).getProviderCatalog(connection.provider, forceRefresh)
+        : await (await import("@/lib/modelCatalog/discovery")).discoverConnectionModels(connection);
+      if (result?.error) {
+        return NextResponse.json({ error: result.error }, { status: result.status || 502 });
+      }
+      const models = withProviderPrefix(connection.provider, result.models || []);
+      return NextResponse.json({
+        provider: connection.provider,
+        connectionId: connection.id,
+        syncedAt: result.syncedAt ?? Date.now(),
+        ...(result.unsaved ? { unsaved: true } : {}),
+        ...(result.warning ? { warning: result.warning } : {}),
+        models: withModelCapabilities(connection.provider, models),
+      });
+    }
+
+    // Plain registry/HTTP configs (no per-provider resolver) read the scheduler's
+    // saved catalog on GET: the page mounts this route for every live provider,
+    // and hitting each upstream /models endpoint on every mount wastes requests.
+    if (typeof config.customResolver !== "function" && !forceRefresh) {
+      try {
+        const { readProviderCatalogs } = await import("@/lib/db/repos/connectionsRepo.js");
+        const saved = (await readProviderCatalogs(new Set([connection.provider]))).get(connection.provider);
+        if (saved?.models?.length) {
+          return NextResponse.json({
+            provider: connection.provider,
+            connectionId: connection.id,
+            syncedAt: saved.syncedAt || Date.now(),
+            models: withModelCapabilities(
+              connection.provider,
+              withProviderPrefix(connection.provider, saved.models),
+            ),
+          });
+        }
+      } catch (error) {
+        console.warn("Could not load saved provider catalog", error.name);
+      }
     }
 
     // Config-driven custom resolver path (OAuth refresh, non-OpenAI shape, etc.)
@@ -940,6 +1018,7 @@ export async function GET(request, { params }) {
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
+        syncedAt: Date.now(),
         models: withModelCapabilities(connection.provider, result.models),
         ...(result.warning ? { warning: result.warning } : {})
       });
@@ -987,13 +1066,44 @@ export async function GET(request, { params }) {
     const data = await response.json();
     const models = config.parseResponse(data);
 
+    if (forceRefresh) {
+      try {
+        const { saveProviderCatalog } = await import("@/lib/db/repos/connectionsRepo.js");
+        // Stored catalogs keep base ids (nous/qoder ids carry the provider prefix only on the wire).
+        const stored = PREFIXED_MODEL_PROVIDERS.includes(connection.provider)
+          ? models.map((model) => ({
+              ...model,
+              id: model.id.startsWith(`${connection.provider}/`)
+                ? model.id.slice(connection.provider.length + 1)
+                : model.id,
+            }))
+          : models;
+        await saveProviderCatalog(connection, {
+          provider: connection.provider,
+          models: stored,
+          syncedAt: Date.now(),
+        });
+      } catch (error) {
+        console.warn("Could not save refreshed provider catalog", error.name);
+      }
+    }
+
     return NextResponse.json({
       provider: connection.provider,
       connectionId: connection.id,
+      syncedAt: Date.now(),
       models: withModelCapabilities(connection.provider, models)
     });
   } catch (error) {
     console.log("Error fetching provider models:", error);
     return NextResponse.json({ error: "Failed to fetch models" }, { status: 500 });
   }
+}
+
+export function GET(request, context) {
+  return listModels(request, context);
+}
+
+export function POST(request, context) {
+  return listModels(request, context, true);
 }

@@ -62,7 +62,7 @@ export {
 // Usage
 export {
   statsEmitter, trackPendingRequest, getActiveRequests, getActiveProviders,
-  saveRequestUsage, getUsageHistory, getUsageStats, getChartData,
+  saveRequestUsage, getUsageHistory, getUsageStats, getKeyUsage, getChartData,
   getRecentLogs,
 } from "./repos/usageRepo.js";
 
@@ -128,7 +128,7 @@ export async function importDb(payload) {
     db.run(`DELETE FROM combos`);
     // disabledModels belongs in the wipe: import replaces the database, and a
     // scope left behind keeps hiding models the restored backup never mentioned.
-    db.run(`DELETE FROM kv WHERE scope IN ('modelAliases', 'customModels', 'mitmAlias', 'pricing', 'disabledModels')`);
+    db.run(`DELETE FROM kv WHERE scope IN ('modelAliases', 'customModels', 'mitmAlias', 'pricing', 'disabledModels', 'providerModels')`);
 
     // Settings
     if (payload.settings) {

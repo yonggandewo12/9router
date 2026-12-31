@@ -661,20 +661,22 @@ describe("live capability overlay reaches the router", () => {
 
   it("publishes the verified rows so getCapabilitiesForModel uses them", async () => {
     const table = [
-      row({ id: "hunyuan-chat", supportsReasoning: false, supportsImages: false, maxInputTokens: 200000, maxOutputTokens: 8192 }),
+      // An id the static snapshot does not know: the name pattern guesses reasoning
+      // on, while the live row says otherwise — exactly what the overlay must fix.
+      row({ id: "hunyuan-new", supportsReasoning: false, supportsImages: false, maxInputTokens: 200000, maxOutputTokens: 8192 }),
       row({ id: "step-5-preview", supportsImages: true, maxInputTokens: 1000000, maxOutputTokens: 64000 }),
     ];
     const fetchFn = async (url, opts = {}) => {
       if (url.endsWith("/v3/config")) return { ok: true, status: 200, json: async () => ({ code: 0, data: { models: table, agents: [] } }), text: async () => "" };
       return chatReply(JSON.parse(opts.body).model);
     };
-    const before = getCapabilitiesForModel("codebuddy-cn", "hunyuan-chat");
+    const before = getCapabilitiesForModel("codebuddy-cn", "hunyuan-new");
     expect(before.reasoning).toBe(true);        // heuristic guess
     expect(before.maxOutput).not.toBe(8192);
 
     await resolveCodeBuddyModels({ providerId: "codebuddy-cn", accessToken: "T", fetchFn });
 
-    const after = getCapabilitiesForModel("codebuddy-cn", "hunyuan-chat");
+    const after = getCapabilitiesForModel("codebuddy-cn", "hunyuan-new");
     expect(after.reasoning).toBe(false);        // the table's own answer
     expect(after.maxOutput).toBe(8192);
     expect(getCapabilitiesForModel("codebuddy-cn", "step-5-preview").contextWindow).toBe(1000000);
